@@ -11,7 +11,8 @@ use cadre_kernel::{Kernel, KernelConfig, SessionToken, TickFinding};
 use cadre_packet::PacketRequest;
 use cadre_types::{
     Actor, Clock, Commitment, CommitmentStatus, EndReason, ErrorCode, Id, MessageKind, NewMessage,
-    ReadModel, Seat, Session, SessionStatus, StartSession, SystemClock, Taint, Timestamp,
+    ReadModel, Seat, Session, SessionStatus, SessionUsage, StartSession, SystemClock, Taint,
+    Timestamp,
 };
 
 use crate::sandbox::{self, Sandbox};
@@ -180,6 +181,20 @@ impl DispatchState {
                             usage.cache_read_tokens,
                             usage.cache_write_tokens
                         ));
+                        if let Some(cost) = usage.cost_usd {
+                            detail.push_str(&format!("，${cost:.2}"));
+                        }
+                        // 用量进账本，简报按它算花费。记不上只少一条用量，不影响收尾。
+                        if let Err(e) = self.kernel.record_usage(SessionUsage {
+                            session: id.clone(),
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cache_read_tokens: usage.cache_read_tokens,
+                            cache_write_tokens: usage.cache_write_tokens,
+                            cost_usd: usage.cost_usd,
+                        }) {
+                            detail.push_str(&format!("，用量没记进账本：{e}"));
+                        }
                     }
                     detail
                 }

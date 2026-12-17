@@ -606,6 +606,29 @@ impl Kernel {
         })
     }
 
+    /// 记下运行器报告的会话用量（`session.usage`）。会话通常已经结束（release 在进程退出之前），
+    /// 所以不看会话状态，只要求会话存在；不改投影，简报按事件汇总。
+    pub fn record_usage(&self, usage: SessionUsage) -> Result<Event> {
+        self.write(|cx| {
+            let s = q::session(cx.conn, &usage.session)?;
+            if usage.cost_usd.is_some_and(|c| !c.is_finite() || c < 0.0) {
+                return Err(invalid(
+                    "美元成本必须是非负有限数",
+                    "运行器给不出成本时 cost_usd 留空，不要填估算值",
+                ));
+            }
+            cx.emit(
+                Draft::new(
+                    &s.id,
+                    kinds::SESSION_USAGE,
+                    &kernel_actor("runner"),
+                    to_value(&usage)?,
+                )
+                .epoch(Some(s.epoch)),
+            )
+        })
+    }
+
     pub fn send_message(
         &self,
         from: &Actor,

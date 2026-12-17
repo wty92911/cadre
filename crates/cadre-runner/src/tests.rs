@@ -406,7 +406,7 @@ fn usage_from_last_result_ignores_noise() {
         &log,
         r#"{"type":"result","usage":{"input_tokens":1,"output_tokens":2}}
 stderr
-{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":24835,"cache_read_input_tokens":17988,"output_tokens":4,"cache_creation":{"ephemeral_1h_input_tokens":24835}}}
+{"type":"result","total_cost_usd":0.1834,"usage":{"input_tokens":3,"cache_creation_input_tokens":24835,"cache_read_input_tokens":17988,"output_tokens":4,"cache_creation":{"ephemeral_1h_input_tokens":24835}}}
 {"type":"turn.completed","usage":{"input_tokens":15220,"cached_input_tokens":9472,"cache_write_input_tokens":7,"output_tokens":5,"reasoning_output_tokens":0}}
 {"bad json"#,
     )
@@ -417,7 +417,8 @@ stderr
             input_tokens: 3,
             output_tokens: 4,
             cache_read_tokens: 17988,
-            cache_write_tokens: 24835
+            cache_write_tokens: 24835,
+            cost_usd: Some(0.1834)
         })
     );
     assert_eq!(
@@ -426,7 +427,8 @@ stderr
             input_tokens: 15220,
             output_tokens: 5,
             cache_read_tokens: 9472,
-            cache_write_tokens: 7
+            cache_write_tokens: 7,
+            cost_usd: None
         })
     );
     fs::write(&log, r#"{"type":"result"}"#).unwrap();
@@ -448,7 +450,8 @@ fn usage_without_cache_fields_defaults_to_zero() {
             input_tokens: 5,
             output_tokens: 6,
             cache_read_tokens: 0,
-            cache_write_tokens: 0
+            cache_write_tokens: 0,
+            cost_usd: None
         })
     );
 }

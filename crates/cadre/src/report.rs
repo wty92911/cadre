@@ -6,15 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use cadre_types::kinds::SESSION_USAGE;
 use cadre_types::{Event, Timestamp, kinds};
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::style::{Mark, Style};
-
-/// 用量事件（`session.usage`）：runner 报告的会话用量，一个会话可以有多条，按条累加。
-/// 字段与 runner 的 `Usage` 一致；`cost_usd` 只有 runner 给出时才有。
-pub const SESSION_USAGE: &str = "session.usage";
 
 /// 半开时间窗 `[since, until)`，毫秒时间戳。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -482,29 +479,25 @@ fn spend_line(sp: &Spend) -> String {
         return "花费：没有会话".to_string();
     }
     let mut s = format!("花费：{} 个会话", sp.sessions);
-    match &sp.usage {
-        None => s.push_str("；token 和美元成本拿不到，账本里没有用量记录"),
-        Some(x) => {
-            if sp.with_usage < sp.sessions {
-                let _ = write!(s, "，{}/{} 个有用量记录", sp.with_usage, sp.sessions);
-            }
-            let _ = write!(s, "；{}", usage_text(x));
-            match sp.cost_cents {
-                None => s.push_str("；美元成本拿不到"),
-                Some(c) if sp.with_cost < sp.sessions => {
-                    let _ = write!(
-                        s,
-                        "；{}（{}/{} 个会话有成本）",
-                        dollars(c),
-                        sp.with_cost,
-                        sp.sessions
-                    );
-                }
-                Some(c) => {
-                    let _ = write!(s, "；{}", dollars(c));
-                }
+    let Some(x) = &sp.usage else {
+        s.push_str("；token 和美元成本拿不到，账本里没有用量记录");
+        return s;
+    };
+    // 只汇总有记录的会话；拿不到的单独计数并说出来，不估算。
+    match sp.cost_cents {
+        None => s.push_str("；美元成本拿不到"),
+        Some(c) => {
+            let _ = write!(s, "；{}", dollars(c));
+            let no_cost = sp.with_usage - sp.with_cost;
+            if no_cost > 0 {
+                let _ = write!(s, "（另有 {no_cost} 个会话只有 token，美元成本拿不到）");
             }
         }
+    }
+    let _ = write!(s, "；{}", usage_text(x));
+    let missing = sp.sessions - sp.with_usage;
+    if missing > 0 {
+        let _ = write!(s, "；{missing} 个会话拿不到用量，没算进去");
     }
     s
 }
@@ -687,8 +680,9 @@ pub fn render(r: &Report, st: &Style) -> String {
         for x in r.spend.per_session.iter().take(LIST_CAP) {
             let used = match (&x.usage, x.cost_cents) {
                 (None, _) => "用量拿不到".to_string(),
-                (Some(u), None) => format!("{}；美元成本拿不到", usage_text(u)),
-                (Some(u), Some(c)) => format!("{}；{}", usage_text(u), dollars(c)),
+                // 美元在前：窄终端截断时先丢 token 明细。
+                (Some(u), None) => format!("美元成本拿不到；{}", usage_text(u)),
+                (Some(u), Some(c)) => format!("{}；{}", dollars(c), usage_text(u)),
             };
             let right = [x.scope.as_str(), x.model.as_str()]
                 .iter()
@@ -923,12 +917,10 @@ mod tests {
         assert_eq!(r.spend.with_usage, 1);
         assert_eq!(r.spend.cost_cents, Some(123));
         assert_eq!(r.headline.asks, "要你做：1 件事等你拍板");
-        assert!(
-            r.headline.spend.contains("1/2 个有用量记录"),
-            "{}",
-            r.headline.spend
+        assert_eq!(
+            r.headline.spend,
+            "花费：2 个会话；$1.23；输入 1.2 万、输出 678、缓存读 0、缓存写 0 token；1 个会话拿不到用量，没算进去"
         );
-        assert!(r.headline.spend.contains("$1.23（1/2 个会话有成本）"));
     }
 
     #[test]
@@ -955,6 +947,64 @@ mod tests {
             iso,
         );
         assert_eq!(r.pending.len(), 2);
+    }
+
+    /// C-25：多条用量按会话累加；只有 token 的会话和完全拿不到的会话都单独计数，不估算。
+    #[test]
+    fn spend_sums_ledger_usage_and_names_what_is_missing() {
+        let mut l = ledger();
+        let n = l.len();
+        l.push(ev(
+            n,
+            "S-3",
+            kinds::SESSION_STARTED,
+            1_200,
+            json!({"session":{"id":"S-3","scope":"C-1","model":"m3"}}),
+        ));
+        // S-1 第二条用量（例如续跑），S-3 的运行器给不出美元成本。
+        l.push(ev(
+            n + 1,
+            "S-1",
+            SESSION_USAGE,
+            2_800,
+            json!({"session":"S-1","input_tokens":5,"output_tokens":2,"cost_usd":0.5}),
+        ));
+        l.push(ev(
+            n + 2,
+            "S-3",
+            SESSION_USAGE,
+            2_900,
+            json!({"session":"S-3","input_tokens":100,"output_tokens":10,"cache_read_tokens":7,"cache_write_tokens":3}),
+        ));
+        let r = build(
+            &l,
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
+        assert_eq!(r.spend.sessions, 3);
+        assert_eq!(r.spend.with_usage, 2);
+        assert_eq!(r.spend.with_cost, 1);
+        assert_eq!(r.spend.cost_cents, Some(173));
+        let u = r.spend.usage.clone().unwrap();
+        assert_eq!(
+            (
+                u.input_tokens,
+                u.output_tokens,
+                u.cache_read_tokens,
+                u.cache_write_tokens
+            ),
+            (12_450, 690, 7, 3)
+        );
+        assert_eq!(
+            r.headline.spend,
+            "花费：3 个会话；$1.73（另有 1 个会话只有 token，美元成本拿不到）；输入 1.2 万、输出 690、缓存读 7、缓存写 3 token；1 个会话拿不到用量，没算进去"
+        );
+        let out = render(&r, &Style::plain(80));
+        assert!(out.contains("用量拿不到"), "{out}");
+        assert!(out.contains("美元成本拿不到"), "{out}");
     }
 
     #[test]

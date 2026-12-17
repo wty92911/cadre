@@ -87,6 +87,88 @@ fn verified_takes_precedence_over_process_exit_code() {
     );
 }
 
+/// 把真实进程的退出结果换成带用量的，模拟 claude 这类会报用量的运行器。
+struct ReportsUsage(Box<dyn RunningSession>, crate::Usage);
+
+impl RunningSession for ReportsUsage {
+    fn pid(&self) -> u32 {
+        self.0.pid()
+    }
+    fn try_wait(&mut self) -> anyhow::Result<Option<SessionExit>> {
+        Ok(self.0.try_wait()?.map(|exit| match exit {
+            SessionExit::Exited { code, .. } => SessionExit::Exited {
+                code,
+                usage: Some(self.1.clone()),
+            },
+            killed => killed,
+        }))
+    }
+    fn kill(&mut self) -> anyhow::Result<()> {
+        self.0.kill()
+    }
+}
+
+struct Placeholder;
+
+impl RunningSession for Placeholder {
+    fn pid(&self) -> u32 {
+        0
+    }
+    fn try_wait(&mut self) -> anyhow::Result<Option<SessionExit>> {
+        Ok(None)
+    }
+    fn kill(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// C-25：会话已经 release（通常如此），进程退出后运行器报告的用量仍要进账本。
+#[test]
+fn usage_reported_by_runner_lands_in_ledger_after_release() -> Result<()> {
+    let project = Project::new();
+    let (mut state, _commitment) = fixture(&project, "exit 0")?;
+    run_once(&mut state)?;
+    let id = state.shifts.keys().next().unwrap().clone();
+    let shift = state.shifts.get_mut(&id).unwrap();
+    let real = std::mem::replace(&mut shift.process, Box::new(Placeholder));
+    shift.process = Box::new(ReportsUsage(
+        real,
+        crate::Usage {
+            input_tokens: 3,
+            output_tokens: 4,
+            cache_read_tokens: 17_988,
+            cache_write_tokens: 24_835,
+            cost_usd: Some(0.18),
+        },
+    ));
+    state.kernel.end_session(&id, EndReason::Released)?;
+    let logs = drain(&mut state)?;
+    assert!(logs.iter().any(|l| l.contains("$0.18")), "{logs:?}");
+    let events = state.kernel.events(Some(&id), None, 100)?;
+    let usage: Vec<SessionUsage> = events
+        .iter()
+        .filter(|e| e.kind == cadre_types::kinds::SESSION_USAGE)
+        .map(|e| serde_json::from_value(e.payload.clone()))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        usage,
+        vec![SessionUsage {
+            session: id.clone(),
+            input_tokens: 3,
+            output_tokens: 4,
+            cache_read_tokens: 17_988,
+            cache_write_tokens: 24_835,
+            cost_usd: Some(0.18),
+        }]
+    );
+    assert_eq!(
+        state.kernel.session(&id)?.end_reason,
+        Some(EndReason::Released),
+        "记用量不改结束原因"
+    );
+    Ok(())
+}
+
 fn fixture(project: &Project, script: &str) -> Result<(DispatchState, Commitment)> {
     let mut state = DispatchState::new(DispatchConfig {
         db: project.root.join("ledger.db"),
