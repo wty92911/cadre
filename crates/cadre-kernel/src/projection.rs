@@ -63,6 +63,9 @@ pub(crate) struct CommitmentUpdated {
     /// 为什么改（例如评审要求修改而重开）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// 因变更请求的 head 离开验收提交而自动重开时，那个 head（同一个 head 只自动重开一次）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift_head: Option<String>,
 }
 
 fn payload<T: DeserializeOwned>(e: &Event) -> Result<T> {
