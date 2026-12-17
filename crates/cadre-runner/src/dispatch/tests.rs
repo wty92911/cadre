@@ -1,5 +1,5 @@
 use super::*;
-use crate::tests::Project;
+use crate::tests::{Project, git};
 use cadre_types::{GoalMode, NewCheckpoint, NewCommitment, NewGoal, Risk};
 
 #[test]
@@ -263,4 +263,159 @@ fn lease_expiry_keeps_kernel_end_reason_and_cleans_tree() -> Result<()> {
         Some(EndReason::LeaseLost)
     );
     Ok(())
+}
+
+// ---- 现场抢救（CON-8）：复现自用记录 001，会话在改了文件、没提交时崩溃。
+
+fn drain(state: &mut DispatchState) -> Result<Vec<String>> {
+    let max = state.config.max_concurrency;
+    state.config.max_concurrency = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut logs = Vec::new();
+    while !state.shifts.is_empty() {
+        assert!(Instant::now() < deadline, "{logs:?}");
+        std::thread::sleep(state.config.poll_interval);
+        logs.extend(run_once(state)?);
+    }
+    state.config.max_concurrency = max;
+    Ok(logs)
+}
+
+fn only_shift(state: &DispatchState) -> (Id, PathBuf) {
+    let (id, shift) = state.shifts.first_key_value().expect("没有派出班次");
+    (id.clone(), shift.sandbox.workdir.clone())
+}
+
+fn rescue_message(state: &DispatchState, commitment: &Id) -> Result<String> {
+    let messages = state.kernel.pending_messages(commitment)?;
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0].kind, MessageKind::Actionable);
+    let body = messages[0].body.clone();
+    assert!(body.contains("未经验证"), "{body}");
+    assert!(body.contains("先看清再决定沿用还是推倒"), "{body}");
+    Ok(body)
+}
+
+/// 再派一班，确认分支没被旧 worktree 占着，且新班次看得到抢救下来的文件。
+fn redispatch_sees_work(state: &mut DispatchState, project: &Project) -> Result<()> {
+    state
+        .env
+        .insert("CADRE_SCRIPT".into(), "cat work.txt".into());
+    let logs = run_once(state)?;
+    assert_eq!(state.shifts.len(), 1, "再派工失败：{logs:?}");
+    let (id, _) = only_shift(state);
+    drain(state)?;
+    assert_eq!(
+        state.kernel.session(&id)?.end_reason,
+        Some(EndReason::Released)
+    );
+    let log = std::fs::read_to_string(project.root.join(format!("{id}.log")))?;
+    assert_eq!(log.trim(), "wip");
+    Ok(())
+}
+
+#[test]
+fn crash_with_dirty_tree_is_rescued_pushed_and_redispatched() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (id, dir) = only_shift(&state);
+    let logs = drain(&mut state)?;
+    assert!(!dir.exists(), "{logs:?}");
+    assert_eq!(
+        state.kernel.session(&id)?.end_reason,
+        Some(EndReason::Crashed)
+    );
+    let origin = project.repo.parent().unwrap().join("origin.git");
+    let sha = git(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
+    let subject = git(&origin, &["log", "-1", "--format=%s", &sha]);
+    assert!(subject.starts_with("WIP（抢救）"), "{subject}");
+    assert!(
+        subject.contains(id.as_str()) && subject.contains("崩溃"),
+        "{subject}"
+    );
+    let files = git(&origin, &["show", "--name-only", "--format=", &sha]);
+    assert_eq!(files, "work.txt");
+    let body = rescue_message(&state, &commitment.id)?;
+    assert!(body.contains(&sha) && body.contains("已推送"), "{body}");
+    redispatch_sees_work(&mut state, &project)
+}
+
+#[test]
+fn failed_push_keeps_dir_but_releases_branch() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    let missing = project.root.join("没有这个远端.git");
+    git(
+        &project.repo,
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let logs = drain(&mut state)?;
+    assert!(dir.exists(), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("推送失败")), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("已释放")), "{logs:?}");
+    assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
+    let body = rescue_message(&state, &commitment.id)?;
+    assert!(body.contains("推送失败"), "{body}");
+    redispatch_sees_work(&mut state, &project)
+}
+
+#[test]
+fn shift_cap_kill_without_remote_rescues_locally() -> Result<()> {
+    let project = Project::new();
+    git(&project.repo, &["remote", "remove", "origin"]);
+    let (mut state, commitment) = fixture(&project, "echo wip > work.txt; sleep 30")?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (id, dir) = only_shift(&state);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("work.txt").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(state.config.poll_interval);
+    }
+    state.config.max_concurrency = 0;
+    state.config.shift_max = Duration::ZERO;
+    state.config.shift_grace = Duration::ZERO;
+    let logs = run_once(&mut state)?;
+    assert!(state.shifts.is_empty());
+    assert!(!dir.exists(), "{logs:?}");
+    let subject = git(&project.repo, &["log", "-1", "--format=%s", &branch]);
+    assert!(
+        subject.contains(id.as_str()) && subject.contains("超过班次上限"),
+        "{subject}"
+    );
+    let body = rescue_message(&state, &commitment.id)?;
+    assert!(body.contains("没有远端"), "{body}");
+    state.config.max_concurrency = 1;
+    state.config.shift_max = Duration::from_secs(60);
+    redispatch_sees_work(&mut state, &project)
+}
+
+#[test]
+fn clean_crash_sends_no_rescue_message() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "exit 1")?;
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    drain(&mut state)?;
+    assert!(!dir.exists());
+    assert!(state.kernel.pending_messages(&commitment.id)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn only_abnormal_endings_are_rescued() {
+    for reason in [
+        EndReason::Crashed,
+        EndReason::Killed,
+        EndReason::LeaseLost,
+        EndReason::ShiftCap,
+    ] {
+        assert!(reason_label(&reason).is_some(), "{reason:?}");
+    }
+    assert!(reason_label(&EndReason::Released).is_none());
+    assert!(reason_label(&EndReason::Completed).is_none());
 }

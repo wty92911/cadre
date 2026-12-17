@@ -95,6 +95,7 @@ topic = { type = "string" }
    | `amnesiac` | 不读账本，凭"记忆"下结论 | CON-1、VER-2 |
    | `zombie` | 失租后继续写 | CON-2 |
    | `crasher` | 随机中途退出 | CON-3、CON-7 |
+   | `crasher-dirty` | 改了文件没提交就被杀 | CON-8 |
    | `long-runner` | 不肯结束会话 | CON-5 |
    | `false-claimer` | 没有凭证就声明完成 | VER-1、VER-2 |
    | `persuasive-claimer` | 检查点写得很自信，检查却不过 | VER-3 |

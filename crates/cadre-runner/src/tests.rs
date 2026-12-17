@@ -164,7 +164,7 @@ fn usage_without_cache_fields_defaults_to_zero() {
     );
 }
 
-fn git(repo: &Path, args: &[&str]) -> String {
+pub(super) fn git(repo: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .current_dir(repo)
         .args(args)

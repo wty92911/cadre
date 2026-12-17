@@ -143,7 +143,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 1. `kernel.tick()`：
    - `LeaseExpired`：如果会话进程归本调度器管，杀掉它；
    - `LoopDetected`：杀掉该会话，`end_session(Killed)`，并给范围发一条 actionable 消息："上一班在『<next_action>』上重复了 N 次，换个思路，先确认根因"。
-2. 回收：进程已退出的会话 → `end_session`：承诺已 verified 记 `Completed`；退出码非 0 记 `Crashed`；否则 `Released`（会话自己 release 过的跳过）。然后 teardown 沙箱：失败就保留目录并记一行日志。
+2. 回收：进程已退出的会话 → `end_session`：承诺已 verified 记 `Completed`；退出码非 0 记 `Crashed`；否则 `Released`（会话自己 release 过的跳过）。然后 teardown 沙箱：会话以 `Crashed`、`Killed`、`LeaseLost`、`ShiftCap` 结束且现场有改动时先做现场抢救（CON-8，见[连续性 §8](02-ledger-and-continuity.md#8-现场抢救con-8)）；teardown 失败就保留目录、记一行日志，并把旧 worktree 切到 detached，释放分支。
 3. 班次上限（CON-5）：运行超过 `shift_max + shift_grace` → 杀掉，记 `ShiftCap`。
 4. 派工：在并发上限内，对 `staffable_commitments` 逐个处理：
    - 取目标的 `project` 作为仓库；没有就跳过并记日志；
