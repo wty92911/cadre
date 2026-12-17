@@ -485,6 +485,12 @@ fn head_drift(conn: &Connection, c: &Commitment, ev: &WatchEvent) -> Result<Opti
     let Some(head) = nonempty(ev.head_sha.as_deref()) else {
         return Ok(None);
     };
+    // 迟到的旧事件：已经见过外部发生时间更晚的 change.*，不做漂移判断（审计 004 B2）。
+    if let Some(t) = ev.occurred_at
+        && newer_change_seen(conn, &c.id, t)?
+    {
+        return Ok(None);
+    }
     Ok(match verified_sha(conn, &c.id)? {
         Some(v) if v != head => Some(Drift {
             head: head.to_string(),
@@ -492,6 +498,20 @@ fn head_drift(conn: &Connection, c: &Commitment, ev: &WatchEvent) -> Result<Opti
         }),
         _ => None,
     })
+}
+
+/// 承诺上是否已落账外部发生时间晚于 `t` 的 change.* 事件。
+fn newer_change_seen(conn: &Connection, commitment: &str, t: i64) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events
+           WHERE stream = ?1 AND kind = ?2
+             AND json_extract(payload, '$.type') IN
+                 ('change.opened', 'change.updated', 'change.closed', 'change.merged')
+             AND json_extract(payload, '$.occurred_at') > ?3)",
+        rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, t],
+        |r| r.get(0),
+    )
+    .st()
 }
 
 /// head 漂移：同一个 head 第一次出现就重开承诺、发 actionable 消息；
@@ -691,20 +711,41 @@ fn changed_commitments(conn: &Connection, plugin: &str) -> Result<Vec<Id>> {
 /// 承诺上变更请求当前的 head：最近一次落账的 `plugin` 报的 change.* 事件的 `head_sha`，
 /// 与最近一次声明的 sha，取较新的那个。
 fn current_head(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
-    let observed: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT pos, json_extract(payload, '$.head_sha') FROM events
+    // 按落账顺序取最新的；迟到的旧事件（外部发生时间早于已知的）不覆盖更新的 head（审计 004 B2）。
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT pos, json_extract(payload, '$.head_sha'), json_extract(payload, '$.occurred_at')
+             FROM events
              WHERE stream = ?1 AND kind = ?2
                AND json_extract(payload, '$.source') = ?3
                AND json_extract(payload, '$.type') IN
                    ('change.opened', 'change.updated', 'change.closed', 'change.merged')
                AND json_extract(payload, '$.head_sha') IS NOT NULL
-             ORDER BY pos DESC LIMIT 1",
-            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+             ORDER BY pos",
         )
-        .optional()
         .st()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let mut latest: Option<(i64, String, Option<i64>)> = None;
+    for row in rows {
+        let stale = matches!((&latest, row.2), (Some((_, _, Some(seen))), Some(t)) if t < *seen);
+        if !stale {
+            latest = Some(row);
+        }
+    }
+    let observed = latest.map(|(pos, head, _)| (pos, head));
     let claimed: Option<(i64, String)> = conn
         .query_row(
             "SELECT pos, json_extract(payload, '$.sha') FROM events
@@ -1391,6 +1432,24 @@ mod tests {
         );
         assert!(updates(&k, &c.id).is_empty());
         assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+    }
+
+    #[test]
+    fn late_older_change_event_does_not_override_newer_head() {
+        // 审计 004 B2：先收到 t=200 的 sha1（验收提交），再迟到收到 t=100 的 sha2：不重开，
+        // 当前 head 仍是 sha1（同 head 的检查照常归属）。
+        let (k, c) = verified_with_change("sha1");
+        let mut now = change_event("n", ExternalKind::ChangeUpdated, "sha1");
+        now.occurred_at = Some(200);
+        let mut late = change_event("o", ExternalKind::ChangeUpdated, "sha2");
+        late.occurred_at = Some(100);
+        poll(&k, vec![now]);
+        let p = poll(&k, vec![late]);
+        assert!(!p.wakes[0].reopened);
+        assert!(updates(&k, &c.id).is_empty());
+        let mut ev = change_event("k1", ExternalKind::CheckCompleted, "sha1");
+        ev.data = json!({ "conclusion": "success" });
+        assert_eq!(poll(&k, vec![ev]).unrouted, 0);
     }
 
     #[test]
