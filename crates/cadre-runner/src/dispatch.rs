@@ -509,10 +509,16 @@ impl DispatchState {
             let pid = std::fs::read_to_string(&pid_file)
                 .ok()
                 .and_then(|p| p.trim().parse::<u32>().ok());
+            let Some(pid) = pid else {
+                logs.push(format!(
+                    "{} 没有进程号记录，无法确认进程已停，不回收 {}",
+                    session.id,
+                    dir.display()
+                ));
+                continue;
+            };
             #[cfg(unix)]
-            if let Some(pid) = pid
-                && !matches!(crate::group_alive(pid), Ok(false))
-            {
+            if !matches!(crate::group_alive(pid), Ok(false)) {
                 logs.push(format!(
                     "{} 的进程组 {pid} 可能仍在运行，不回收 {}",
                     session.id,
