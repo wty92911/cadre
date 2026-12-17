@@ -232,7 +232,7 @@ impl DispatchState {
         }
     }
 
-    /// 现场抢救（CON-8）：把现场提交成抢救提交并推送，拆掉 worktree，通知下一班。
+    /// 现场抢救（CON-8）：把现场在本地提交成抢救提交（不推送），拆掉 worktree，通知下一班。
     /// 任何一步失败都保留目录、记日志，并释放分支。
     fn salvage(&self, session: &Session, reason: &str, shift: &Shift, logs: &mut Vec<String>) {
         let id = &session.id;

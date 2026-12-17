@@ -175,11 +175,11 @@ pub struct Rescued {
     pub sha: String,
     /// 是否新建了一条 `WIP（抢救）` 提交（否则只是推送已有的提交）。
     pub committed: bool,
-    /// 推送结果；没有 `origin` 时为 None。
+    /// 推送结果。抢救不再推送，恒为 None；字段保留给以后带检查的发布路径。
     pub push: Option<Result<(), String>>,
 }
 
-/// 把 worktree 里未提交的改动提交为一条抢救提交，有 `origin` 就推送分支。
+/// 把 worktree 里未提交的改动提交为一条抢救提交，只在本地保全，不推送。
 /// 现场没有改动也没有未推送的提交时返回 None。不拆 worktree。
 pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
     let dir = &sandbox.workdir;
@@ -202,19 +202,9 @@ pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
         return Ok(None);
     }
     let sha = git(dir, &["rev-parse", "HEAD"])?;
-    let push = if run_git(dir, &["remote", "get-url", "origin"])?
-        .status
-        .success()
-    {
-        let refspec = format!("HEAD:refs/heads/{}", sandbox.branch);
-        Some(
-            git(dir, &["push", "-q", "-u", "origin", &refspec])
-                .map(|_| ())
-                .map_err(|e| format!("{e:#}")),
-        )
-    } else {
-        None
-    };
+    // 抢救只在本地保全，不推送：现场里可能有未忽略的敏感文件或大文件，
+    // 推到远端（尤其是公开仓库）就无法收回。见独立审计 2026-12-17 第 1 项。
+    let push = None;
     Ok(Some(Rescued {
         sha,
         committed,

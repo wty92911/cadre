@@ -14,7 +14,8 @@ cadre-kernel = { path = "crates/cadre-kernel" }
 cadre-packet = { path = "crates/cadre-packet" }
 cadre-runner = { path = "crates/cadre-runner" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# float_roundtrip：浮点数解析后再序列化必须逐字节一致，否则哈希链校验会误报（审计 2026-12-17 第 2 项）。
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 anyhow = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }

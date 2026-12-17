@@ -315,7 +315,7 @@ fn redispatch_sees_work(state: &mut DispatchState, project: &Project) -> Result<
 }
 
 #[test]
-fn crash_with_dirty_tree_is_rescued_pushed_and_redispatched() -> Result<()> {
+fn crash_with_dirty_tree_is_rescued_locally_never_pushed_and_redispatched() -> Result<()> {
     let project = Project::new();
     let (mut state, commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
     let branch = commitment.branch.clone().unwrap();
@@ -327,25 +327,40 @@ fn crash_with_dirty_tree_is_rescued_pushed_and_redispatched() -> Result<()> {
         state.kernel.session(&id)?.end_reason,
         Some(EndReason::Crashed)
     );
-    let origin = project.repo.parent().unwrap().join("origin.git");
-    let sha = git(&origin, &["rev-parse", &format!("refs/heads/{branch}")]);
-    let subject = git(&origin, &["log", "-1", "--format=%s", &sha]);
+    // 抢救提交落在本地分支上
+    let sha = git(
+        &project.repo,
+        &["rev-parse", &format!("refs/heads/{branch}")],
+    );
+    let subject = git(&project.repo, &["log", "-1", "--format=%s", &sha]);
     assert!(subject.starts_with("WIP（抢救）"), "{subject}");
     assert!(
         subject.contains(id.as_str()) && subject.contains("崩溃"),
         "{subject}"
     );
-    let files = git(&origin, &["show", "--name-only", "--format=", &sha]);
+    let files = git(&project.repo, &["show", "--name-only", "--format=", &sha]);
     assert_eq!(files, "work.txt");
+    // 有远端也绝不推送：现场里可能有敏感文件
+    let origin = project.repo.parent().unwrap().join("origin.git");
+    let remote = std::process::Command::new("git")
+        .args([
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/heads/{branch}"),
+        ])
+        .current_dir(&origin)
+        .output()?;
+    assert!(!remote.status.success(), "抢救提交不应出现在远端");
     let body = rescue_message(&state, &commitment.id)?;
-    assert!(body.contains(&sha) && body.contains("已推送"), "{body}");
+    assert!(body.contains(&sha) && !body.contains("已推送"), "{body}");
     redispatch_sees_work(&mut state, &project)
 }
 
 #[test]
-fn failed_push_keeps_dir_but_releases_branch() -> Result<()> {
+fn unreachable_remote_does_not_affect_local_rescue() -> Result<()> {
     let project = Project::new();
-    let (mut state, commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
+    let (mut state, _commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
     run_once(&mut state)?;
     let (_, dir) = only_shift(&state);
     let missing = project.root.join("没有这个远端.git");
@@ -354,12 +369,8 @@ fn failed_push_keeps_dir_but_releases_branch() -> Result<()> {
         &["remote", "set-url", "origin", missing.to_str().unwrap()],
     );
     let logs = drain(&mut state)?;
-    assert!(dir.exists(), "{logs:?}");
-    assert!(logs.iter().any(|l| l.contains("推送失败")), "{logs:?}");
-    assert!(logs.iter().any(|l| l.contains("已释放")), "{logs:?}");
-    assert_eq!(git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]), "HEAD");
-    let body = rescue_message(&state, &commitment.id)?;
-    assert!(body.contains("推送失败"), "{body}");
+    assert!(!dir.exists(), "{logs:?}");
+    assert!(!logs.iter().any(|l| l.contains("推送失败")), "{logs:?}");
     redispatch_sees_work(&mut state, &project)
 }
 

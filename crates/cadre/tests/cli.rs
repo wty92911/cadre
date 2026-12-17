@@ -1412,3 +1412,19 @@ fn mcp_evidence_tool_records_reported_evidence() {
     );
     assert!(err);
 }
+
+/// 审计 2026-12-17 第 2 项：命令输出里的浮点数进了凭证，哈希链必须仍然校验通过。
+#[test]
+fn float_output_keeps_hash_chain_intact() {
+    let env = Env::new();
+    let (_g, c) = env.goal_and_commitment(&[]);
+    let token = env.join(&c);
+    let out = env.exec(
+        Some(&token),
+        &env.repo,
+        &["run", "--", r#"echo '{"n":0.12345678901200014,"m":1e-7,"k":3.0}'"#],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let verify = env.p(&["verify"]);
+    assert_eq!(verify.code, 0, "{} {}", verify.stdout, verify.stderr);
+}
