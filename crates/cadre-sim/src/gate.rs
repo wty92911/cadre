@@ -141,7 +141,6 @@ fn no_checks_still_requires_a_success() -> Result<()> {
 
 // M0 的幂等键是全账本共享的。这里记录其与声明闸门组合后的误报风险。
 #[test]
-#[ignore = "BUG: 跨承诺复用幂等键，空凭证声明拿到另一承诺的通过结果"]
 fn replay_must_not_report_another_commitment_as_passed() -> Result<()> {
     let (k, clock, a) = fixture()?;
     let b = open(&k, &a.goal, &[CHECK])?;

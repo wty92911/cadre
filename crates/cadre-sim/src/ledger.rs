@@ -52,7 +52,6 @@ fn hash_chain_locates_every_corrupted_payload() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BUG: schema 从 i64 截断为 u16，增加 65536 后哈希校验仍通过"]
 fn hash_chain_rejects_schema_overflow() -> Result<()> {
     let (_dir, k, sql) = disk()?;
     goals(&k)?;

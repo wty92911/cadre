@@ -58,6 +58,11 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 
 带 `idempotency_key` 的写入：同一个 key 已存在 → 不写新事件，直接返回第一次写入产生的对象。
 
+- key 绑定请求内容：写入时把 `blake3(种类、会话范围、请求输入)` 记进事件 payload 的 `request_hash`（受哈希链保护，重放重建不丢）。同一个 key 带着相同指纹重试 → 返回第一次的对象；种类或指纹不同 → `INVALID_INPUT`，不写事件。
+- 会话范围参与指纹（消息除外，消息的目的地已在内容里），所以跨承诺复用 key 不会拿到别的承诺的结果。
+- 没有 `request_hash` 的旧事件只比较种类。
+- 读出事件时 `schema` 必须落在 u16 内，否则按账本损坏（`STORAGE`）处理，`verify_chain` 会报告。
+
 ### 查询
 
 - `staffable_commitments`：状态 open 或 active、没有租约（或租约已被 tick 收回）、所属目标 open，按 ID 序号排序。
