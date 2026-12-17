@@ -112,8 +112,16 @@ pub struct WatchEvent {
     pub id: String,
     #[serde(rename = "type")]
     pub kind: ExternalKind,
-    /// 平台上的 URL 或 ID。
+    /// 事件自身的链接或 ID（例如一条评审、一次检查运行），只供人看和去重之外的追溯，不用于路由。
     pub external_ref: String,
+    /// 所属变更请求的稳定引用（例如"仓库#编号"），与 change.open 执行结果的 `change` 同一写法。
+    /// 内核按它把事件路由到承诺；没有时退回用 `external_ref`（旧插件的 change.* 事件）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    /// 事件对应的提交 SHA：`check.completed` 是被检查的提交，`change.*` 是变更请求当时的 head。
+    /// 检查结果只有与变更当前 head 一致才落到承诺上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
     pub actor: ExternalActor,
     /// 正文。非 Principal 写的一律不可信（AUT-4）。
     #[serde(default)]
@@ -283,6 +291,9 @@ pub struct EffectOutcome {
     /// 平台上的引用（URL 或 ID），之后 `effect.observe` 用它查。
     #[serde(default)]
     pub external_ref: Option<String>,
+    /// change.open 开出的变更请求的稳定引用（与事件的 `change` 同一写法），内核按它路由事件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
     #[serde(default)]
     pub detail: serde_json::Value,
 }

@@ -2,8 +2,12 @@
 //! 负责人批准或拒绝待拍板的副作用。
 //!
 //! 规则都在内核里、只认中性类型：
-//! - 事件的 `external_ref` 等于某个承诺上 change.open 的执行结果，就落到那个承诺上；
-//!   对不上的事件不落账（只推进游标）。
+//! - 事件按所属变更请求路由：事件的 `change`（没有时退回 `external_ref`）等于某个承诺上
+//!   change.open 执行结果的 `change`（没有时退回 `external_ref`），就落到那个承诺上。
+//!   事件自身的链接（评审、运行的地址）不参与路由。
+//! - `check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近一次落账的
+//!   change.* 事件或过闸门声明里的 sha，取较新的）。没带 `change` 的检查按 head 找变更。
+//! - 对不上的事件不落账（只推进游标）。
 //! - `review.submitted` 且 `data.verdict = request_changes`、`check.completed` 且
 //!   `data.conclusion = failure`：已验收的承诺重开为 active（可派工），并发 actionable 消息；
 //!   其余事件发 fyi 消息。
@@ -11,7 +15,7 @@
 //!   或在最近一次过闸门之后收到 `review.submitted(approve)`，就申请 git.merge。门级按静态表。
 
 use cadre_types::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
 use crate::external::{effect_state, observe_batch};
@@ -74,7 +78,7 @@ impl Kernel {
             let plugin = trust.plugin.clone();
             let mut unrouted = 0;
             let recorded = observe_batch(cx, trust, expected_cursor, poll, &mut |conn, ev| {
-                let owner = change_owner(conn, &plugin, &ev.external_ref)?;
+                let owner = route_owner(conn, &plugin, ev)?;
                 if owner.is_none() {
                     unrouted += 1;
                 }
@@ -310,7 +314,98 @@ fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Resul
     })
 }
 
-/// 外部引用 `r` 是哪个承诺上由 `plugin` 开出的变更请求。
+fn nonempty(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// 事件该落到哪个承诺：按所属变更请求找；检查结果还要核对当前 head。
+fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Option<Id>> {
+    let change = nonempty(ev.change.as_deref());
+    if ev.kind != ExternalKind::CheckCompleted {
+        let key = change.or(nonempty(Some(&ev.external_ref)));
+        return match key {
+            Some(k) => change_owner(conn, plugin, k),
+            None => Ok(None),
+        };
+    }
+    // 检查结果：没有提交 SHA 就无从核对，不路由。
+    let Some(sha) = nonempty(ev.head_sha.as_deref()) else {
+        return Ok(None);
+    };
+    let candidates = match change {
+        Some(k) => change_owner(conn, plugin, k)?.into_iter().collect(),
+        None => changed_commitments(conn, plugin)?,
+    };
+    for c in candidates {
+        if current_head(conn, &c, plugin)?.as_deref() == Some(sha) {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
+/// 由 `plugin` 开出过变更请求的承诺，最近的在前。
+fn changed_commitments(conn: &Connection, plugin: &str) -> Result<Vec<Id>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.id') FROM events
+             WHERE kind = ?1 ORDER BY pos DESC",
+        )
+        .st()?;
+    let ids = stmt
+        .query_map([kinds::EFFECT_EXECUTED], |row| row.get::<_, String>(0))
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let mut out: Vec<Id> = Vec::new();
+    for id in ids {
+        let st = effect_state(conn, &id)?;
+        if st.record.request.plugin == plugin
+            && st.record.request.kind == EffectKind::ChangeOpen
+            && !out.contains(&st.record.scope)
+            && q::find_commitment(conn, &st.record.scope)?.is_some()
+        {
+            out.push(st.record.scope);
+        }
+    }
+    Ok(out)
+}
+
+/// 承诺上变更请求当前的 head：最近一次落账的 `plugin` 报的 change.* 事件的 `head_sha`，
+/// 与最近一次声明的 sha，取较新的那个。
+fn current_head(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
+    let observed: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT pos, json_extract(payload, '$.head_sha') FROM events
+             WHERE stream = ?1 AND kind = ?2
+               AND json_extract(payload, '$.source') = ?3
+               AND json_extract(payload, '$.type') IN
+                   ('change.opened', 'change.updated', 'change.closed', 'change.merged')
+               AND json_extract(payload, '$.head_sha') IS NOT NULL
+             ORDER BY pos DESC LIMIT 1",
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .st()?;
+    let claimed: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT pos, json_extract(payload, '$.sha') FROM events
+             WHERE stream = ?1 AND kind = ?2 AND json_extract(payload, '$.sha') IS NOT NULL
+             ORDER BY pos DESC LIMIT 1",
+            rusqlite::params![commitment, kinds::CLAIM_SUBMITTED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .st()?;
+    Ok(match (observed, claimed) {
+        (Some(a), Some(b)) => Some(if a.0 > b.0 { a.1 } else { b.1 }),
+        (a, b) => a.or(b).map(|x| x.1),
+    })
+}
+
+/// 稳定引用 `r` 是哪个承诺上由 `plugin` 开出的变更请求。执行结果没写 `change` 的
+/// （旧插件），按它的 `external_ref` 对。
 fn change_owner(conn: &Connection, plugin: &str, r: &str) -> Result<Option<Id>> {
     if r.trim().is_empty() {
         return Ok(None);
@@ -318,7 +413,9 @@ fn change_owner(conn: &Connection, plugin: &str, r: &str) -> Result<Option<Id>> 
     let mut stmt = conn
         .prepare_cached(
             "SELECT json_extract(payload, '$.id') FROM events
-             WHERE kind = ?1 AND json_extract(payload, '$.outcome.external_ref') = ?2
+             WHERE kind = ?1 AND (json_extract(payload, '$.outcome.change') = ?2
+                OR (json_extract(payload, '$.outcome.change') IS NULL
+                    AND json_extract(payload, '$.outcome.external_ref') = ?2))
              ORDER BY pos DESC",
         )
         .st()?;
