@@ -90,46 +90,46 @@ impl Kernel {
         self.write(|cx| {
             let plugin = trust.plugin.clone();
             let mut unrouted = 0;
-            let mut orphans = 0;
+            let mut orphans: Vec<Orphan> = Vec::new();
             let recorded = observe_batch(cx, trust, expected_cursor, poll, &mut |conn, ev| {
                 let owner = route_owner(conn, &plugin, ev)?;
                 if owner.is_none() {
                     unrouted += 1;
                     if ev.kind != ExternalKind::CheckCompleted
-                        && nonempty(ev.change.as_deref()).is_some()
+                        && let Some(change) = nonempty(ev.change.as_deref())
                     {
-                        orphans += 1;
+                        orphans.push(Orphan {
+                            event: ev.id.clone(),
+                            kind: ev.kind,
+                            change: change.to_string(),
+                        });
                     }
                 }
                 Ok(owner)
             })?;
-            if orphans > 0 {
-                pause_legacy_merges(cx, &plugin, orphans)?;
-            }
-            // VER-10 按每个变更本批的最终 head 判断（审计 004 B2）：同批里先变后变回验收提交不重开。
-            let mut final_head: std::collections::HashMap<&str, &str> = Default::default();
-            for (ev, event) in &recorded {
-                if matches!(
-                    ev.kind,
-                    ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
-                ) && let Some(h) = nonempty(ev.head_sha.as_deref())
-                {
-                    final_head.insert(event.stream.as_str(), h);
+            hold_orphans(cx, &plugin, &orphans)?;
+            // 按承诺（即插件 + 变更）分组，每组归并成一个有效状态再判断（审计 005 E1）。
+            let mut streams: Vec<&str> = Vec::new();
+            for (_, event) in &recorded {
+                if !streams.contains(&event.stream.as_str()) {
+                    streams.push(event.stream.as_str());
                 }
             }
-            let mut wakes = Vec::new();
-            for (ev, event) in &recorded {
-                let superseded = nonempty(ev.head_sha.as_deref()).is_some_and(|h| {
-                    final_head
-                        .get(event.stream.as_str())
-                        .is_some_and(|f| *f != h)
-                });
-                wakes.push(wake(cx, &event.stream, ev, event, superseded)?);
+            let mut wakes: Vec<(usize, Wake)> = Vec::new();
+            for s in streams {
+                let items: Vec<(usize, &WatchEvent, &Event)> = recorded
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, e))| e.stream == s)
+                    .map(|(i, (ev, e))| (i, ev, e))
+                    .collect();
+                wakes.extend(wake_group(cx, s, &plugin, &items)?);
             }
+            wakes.sort_by_key(|(i, _)| *i);
             Ok(RoutedPoll {
                 recorded: recorded.into_iter().map(|(_, e)| e).collect(),
                 unrouted,
-                wakes,
+                wakes: wakes.into_iter().map(|(_, w)| w).collect(),
             })
         })
     }
@@ -182,8 +182,34 @@ impl Kernel {
                 let Some((opened_at, change_ref)) = executed_change(cx.conn, &c.id, plugin)? else {
                     continue;
                 };
-                // 本轮验收之后的合并申请。限流、确认没合并、基线改投作废的，可以按当前状态重新申请
-                // （审计 004 A3、B5），但每轮验收最多 MERGE_ATTEMPTS 条，防打转。
+                // 旧账本里没绑定目标基线的合并申请（审计 005 D1）：作废，提示按当前基线重新申请。
+                for (_, st) in &effects {
+                    if st.record.request.kind == EffectKind::GitMerge
+                        && matches!(
+                            st.status,
+                            EffectStatus::AwaitingPrincipal | EffectStatus::Approved
+                        )
+                        && bound_base(st).is_none()
+                    {
+                        let why = format!(
+                            "合并申请 {} 没有绑定目标基线（params.base），不能批准或执行，已作废",
+                            st.record.id
+                        );
+                        void_effect_with(cx, st, &why, None, json!({ "rebind": true }))?;
+                        send_goal(
+                            cx,
+                            &c,
+                            format!(
+                                "{}：{why}。内核拿到可信基线后会重新申请，复核后批准新的那条",
+                                c.id
+                            ),
+                            None,
+                        )?;
+                    }
+                }
+                let effects = effects_on(cx.conn, &c.id, plugin)?;
+                // 本轮验收之后的合并申请。限流、确认没合并、基线改投或缺基线作废的，可以按当前状态
+                // 重新申请（审计 004 A3、B5），但每轮验收最多 MERGE_ATTEMPTS 条，防打转。
                 let merges: Vec<&EffectState> = effects
                     .iter()
                     .filter(|(pos, st)| {
@@ -198,18 +224,38 @@ impl Kernel {
                 if blocked || !supports.contains(&EffectKind::GitMerge) {
                     continue;
                 }
-                let regated = verified_at > opened_at;
-                let approved = approved_since(cx.conn, &c.id, plugin, verified_at)?;
-                if !(regated || approved) {
+                // 归属待核对、本轮事件先后无法确定：不推动合并（审计 005 D2、E1），消息已在落账时发出。
+                if frozen(cx.conn, &c.id)?.is_some() {
                     continue;
                 }
                 let Some(sha) = verified_sha(cx.conn, &c.id)? else {
                     continue;
                 };
-                let mut params = json!({ "commitment": c.id, "branch": branch, "sha": sha });
-                if let Some(base) = current_base(cx.conn, &c.id, plugin)? {
-                    params["base"] = json!(base);
+                // 有效状态（审计 005 E1）：变更请求已关闭或合并、已知 head 不是验收提交，都不申请。
+                let fold = fold_change(cx.conn, &c.id, plugin)?;
+                if !fold.active
+                    || current_head(cx.conn, &c.id, plugin)?.is_some_and(|h| h != sha)
+                {
+                    continue;
                 }
+                let regated = verified_at > opened_at;
+                let review = approval_since(cx.conn, &c.id, plugin, verified_at, &sha)?;
+                if !regated && review.is_none() {
+                    continue;
+                }
+                // 合并必须绑定可信的目标基线（审计 005 D1）：拿不到就不申请，请负责人处理。
+                let Some(base) = current_base(cx.conn, &c.id, plugin)? else {
+                    notify_no_base(cx, &c, verified_at)?;
+                    continue;
+                };
+                let basis = json!({
+                    "trigger": if review.is_some() { "review" } else { "regate" },
+                    "review": review,
+                    "checks": check_summary(cx.conn, &c.id, plugin, &sha)?,
+                });
+                let params = json!({
+                    "commitment": c.id, "branch": branch, "sha": sha, "base": base, "basis": basis,
+                });
                 let req = EffectRequest {
                     kind: EffectKind::GitMerge,
                     plugin: plugin.to_string(),
@@ -280,6 +326,29 @@ impl Kernel {
         self.resolve_effect(id, false, reason)
     }
 
+    /// 负责人核对平台后解除承诺上的"归属待核对"（审计 005 D2）：冻结的合并恢复，
+    /// 下一轮 serve 照常申请、批准和执行。没有待核对标志时报错。
+    pub fn clear_ownership_hold(&self, commitment: &str, note: Option<&str>) -> Result<Vec<String>> {
+        self.write(|cx| {
+            let c = q::commitment(cx.conn, commitment)?;
+            let holds = active_holds(cx.conn, &c.id)?;
+            if holds.is_empty() {
+                return Err(invalid_state(
+                    format!("承诺 {} 没有归属待核对的标志", c.id),
+                    "`cadre approve` 给承诺用只解除归属待核对；批准副作用用 E- 开头的 ID",
+                ));
+            }
+            let note = note.map(str::trim).filter(|n| !n.is_empty());
+            cx.emit(Draft::new(
+                &c.id,
+                WIRING_HOLD_CLEARED,
+                &Actor::Principal,
+                json!({ "commitment": c.id, "by": "principal", "note": note }),
+            ))?;
+            Ok(holds.into_iter().map(|h| h.event).collect())
+        })
+    }
+
     /// 插件执行副作用之前的最后一次核对（审计 003 H4）：git.merge 绑定的提交必须仍是承诺
     /// 最近一次验收的提交，承诺也必须仍处在已验收状态。对不上就作废这条申请
     /// （落 `effect.rejected`，`voided = true`）并返回错误，调用方不得执行。
@@ -289,6 +358,14 @@ impl Kernel {
             let mut st = effect_state(cx.conn, id)?;
             if st.status != EffectStatus::Approved {
                 return Ok((st, None));
+            }
+            if st.record.request.kind == EffectKind::GitMerge
+                && let Some(why) = frozen(cx.conn, &st.record.scope)?
+            {
+                return Err(invalid_state(
+                    format!("副作用 {id} 冻结中，没有执行：{why}"),
+                    "核对平台后由负责人 `cadre approve <承诺>` 解除，或等后续可信事件澄清；解除后下一轮 serve 再执行",
+                ));
             }
             let Err(why) = merge_binding(cx.conn, &st)? else {
                 return Ok((st, None));
@@ -315,6 +392,16 @@ impl Kernel {
                 return Err(invalid_state(
                     format!("副作用 {id} 已作废，不能再批准或拒绝：{why}"),
                     "承诺重新过闸门后，内核会按新的验收提交重新申请；批准新的那条",
+                ));
+            }
+            if approve
+                && st.status == EffectStatus::AwaitingPrincipal
+                && st.record.request.kind == EffectKind::GitMerge
+                && let Some(why) = frozen(cx.conn, &st.record.scope)?
+            {
+                return Err(invalid_state(
+                    format!("副作用 {id} 冻结中，现在不能批准：{why}"),
+                    "核对平台后由负责人 `cadre approve <承诺>` 解除，或等后续可信事件澄清，再批准",
                 ));
             }
             if approve
@@ -350,28 +437,203 @@ impl Kernel {
     }
 }
 
-/// 落账之后唤醒承诺：要返工、或变更请求的 head 离开了验收提交，就重开并发 actionable 消息，
-/// 否则发 fyi。
-/// `superseded`：同批里这个变更后面还有别的 head，这条不做漂移判断。
-fn wake(
+/// 一个承诺本批落账的事件，归并成一个有效状态后统一判断（审计 005 E1）：
+/// - 基线改投、head 漂移都按归并后的有效状态（迟到的旧事件不覆盖更新的）判断，一组最多一次；
+/// - 评审、检查逐条发消息，返工照旧逐条重开；
+/// - 落一条 `wiring.change_state` 记下这次的有效状态和先后是否可信；先后无法确定时给目标发
+///   actionable 请回查，合并冻结到下一次先后可信的状态为止。
+fn wake_group(
     cx: &Ctx<'_>,
     commitment: &str,
+    plugin: &str,
+    items: &[(usize, &WatchEvent, &Event)],
+) -> Result<Vec<(usize, Wake)>> {
+    let c = q::commitment(cx.conn, commitment)?;
+    let fold = fold_change(cx.conn, &c.id, plugin)?;
+    let last = items.last().map(|(_, _, e)| *e).expect("组里至少一条");
+    clear_holds_by_identity(cx, &c, items)?;
+    let touched = items.iter().any(|(_, ev, _)| {
+        matches!(
+            ev.kind,
+            ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
+        )
+    });
+    if touched && let Some(base) = fold.base.as_deref() {
+        void_retargeted_merges(cx, &c, base, last)?;
+    }
+    // head 漂移：有效 head 是本批某条事件带来的，才判断（迟到的旧事件不算）。
+    let mut drift_wake: Option<(usize, Wake)> = None;
+    if c.status == CommitmentStatus::Verified
+        && fold.active
+        && let (Some(head), Some(head_event)) = (fold.head.as_deref(), fold.head_event.as_deref())
+        && let Some((i, ev, event)) = items.iter().find(|(_, ev, _)| {
+            ev.id == head_event
+                && matches!(
+                    ev.kind,
+                    ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
+                )
+        })
+        && let Some(v) = verified_sha(cx.conn, &c.id)?
+        && v != head
+    {
+        let drift = Drift {
+            head: head.to_string(),
+            verified: v,
+        };
+        let reason = format!(
+            "变更请求的 head 变成了 {}，不是最近一次验收的提交 {}",
+            shown_sha(&drift.head),
+            drift.verified
+        );
+        let m = drift_reopen(cx, &c, &drift, &reason, event)?;
+        drift_wake = Some((
+            *i,
+            Wake {
+                commitment: c.id.clone(),
+                kind: ev.kind,
+                reopened: m.reopened,
+                message: m.message,
+            },
+        ));
+    }
+    let mut out = Vec::new();
+    for (i, ev, event) in items {
+        if let Some((d, w)) = &drift_wake
+            && d == i
+        {
+            out.push((*i, w.clone()));
+            continue;
+        }
+        let c = q::commitment(cx.conn, commitment)?;
+        out.push((*i, wake_one(cx, &c, plugin, ev, event)?));
+    }
+    // 记下有效状态；先后不可信就请回查。
+    let unclear = batch_unclear(items);
+    let review = items
+        .iter()
+        .filter(|(_, ev, _)| ev.kind == ExternalKind::ReviewSubmitted)
+        .max_by_key(|(i, ev, _)| (ev.occurred_at, *i))
+        .map(|(_, ev, _)| {
+            json!({
+                "event": ev.id,
+                "verdict": ev.data.get("verdict").and_then(Value::as_str),
+                "commit": nonempty(ev.head_sha.as_deref()),
+            })
+        });
+    let stateful = touched
+        || items.iter().any(|(_, ev, _)| {
+            matches!(
+                ev.kind,
+                ExternalKind::ReviewSubmitted | ExternalKind::ChangeClosed | ExternalKind::ChangeMerged
+            )
+        });
+    if stateful || unclear.is_some() {
+        let change = items
+            .iter()
+            .find_map(|(_, ev, _)| nonempty(ev.change.as_deref()))
+            .map(str::to_string);
+        cx.emit(
+            Draft::new(
+                &c.id,
+                WIRING_CHANGE_STATE,
+                &wiring_actor(),
+                json!({
+                    "commitment": c.id,
+                    "plugin": plugin,
+                    "change": change,
+                    "active": fold.active,
+                    "head": fold.head,
+                    "base": current_base(cx.conn, &c.id, plugin)?,
+                    "review": review,
+                    "order": if unclear.is_some() { "unclear" } else { "ok" },
+                    "reason": unclear,
+                    "events": items.iter().map(|(_, ev, _)| ev.id.clone()).collect::<Vec<_>>(),
+                }),
+            )
+            .caused_by(last),
+        )?;
+    }
+    if let Some(why) = unclear {
+        send_goal(
+            cx,
+            &c,
+            format!(
+                "{}：本轮 {} 条变更事件{why}，有效状态（head、基线、评审）不可信，合并先冻结。请在平台上回查这个变更请求的实际状态；下一轮收到先后可信的事件后自动恢复",
+                c.id,
+                items.len()
+            ),
+            Some(last),
+        )?;
+    }
+    Ok(out)
+}
+
+/// 本批同一承诺的事件先后是否不可信（审计 005 E1）：同类状态事件（变更事件之间、评审之间）
+/// 内容不同，却缺外部时间或外部时间相同。返回原因。
+fn batch_unclear(items: &[(usize, &WatchEvent, &Event)]) -> Option<&'static str> {
+    let class = |ev: &WatchEvent| match ev.kind {
+        ExternalKind::ChangeOpened
+        | ExternalKind::ChangeUpdated
+        | ExternalKind::ChangeClosed
+        | ExternalKind::ChangeMerged => Some(0),
+        ExternalKind::ReviewSubmitted => Some(1),
+        _ => None,
+    };
+    let sig = |ev: &WatchEvent| {
+        let closed = matches!(
+            ev.kind,
+            ExternalKind::ChangeClosed | ExternalKind::ChangeMerged
+        );
+        (
+            closed,
+            nonempty(ev.head_sha.as_deref()).map(str::to_string),
+            nonempty(ev.data.get("base").and_then(Value::as_str)).map(str::to_string),
+            ev.data
+                .get("verdict")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        )
+    };
+    for k in [0, 1] {
+        let evs: Vec<&WatchEvent> = items
+            .iter()
+            .map(|(_, ev, _)| *ev)
+            .filter(|ev| class(ev) == Some(k))
+            .collect();
+        for (a, x) in evs.iter().enumerate() {
+            for y in &evs[a + 1..] {
+                if sig(x) == sig(y) {
+                    continue;
+                }
+                match (x.occurred_at, y.occurred_at) {
+                    (Some(t), Some(u)) if t == u => return Some("外部时间相同、内容矛盾"),
+                    (Some(_), Some(_)) => {}
+                    _ => return Some("缺外部时间、先后无法确定"),
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 一条事件的消息：针对旧提交的评审只作记录；返工（评审要求修改、检查失败）重开并发 actionable；
+/// 评审缺所指提交时，approve 只提醒、不产生合并申请，request_changes 照样重开但写明提交未知
+/// （审计 005 E6）；其余发 fyi。
+fn wake_one(
+    cx: &Ctx<'_>,
+    c: &Commitment,
+    plugin: &str,
     ev: &WatchEvent,
     event: &Event,
-    superseded: bool,
 ) -> Result<Wake> {
-    let c = q::commitment(cx.conn, commitment)?;
-    let plugin = observed_source(event);
-    if let Some(m) = stale_review(cx, &c, &plugin, ev, event)? {
-        return Ok(Wake {
-            commitment: c.id,
-            kind: ev.kind,
-            reopened: false,
-            message: m,
-        });
-    }
-    if let Some(base) = retargeted(ev) {
-        void_retargeted_merges(cx, &c, base, event)?;
+    let done = |message: Id, reopened: bool| Wake {
+        commitment: c.id.clone(),
+        kind: ev.kind,
+        reopened,
+        message,
+    };
+    if let Some(m) = stale_review(cx, c, plugin, ev, event)? {
+        return Ok(done(m, false));
     }
     let rework = needs_rework(ev);
     let reopened = rework
@@ -384,34 +646,15 @@ fn wake(
             ExternalKind::ReviewSubmitted => "评审要求修改",
             _ => "检查失败",
         };
-        reopen(cx, &c, reason, None, event)?;
+        reopen(cx, c, reason, None, event)?;
     }
-    let drift = if rework || superseded {
-        None
+    let commit = nonempty(ev.head_sha.as_deref());
+    let review = ev.kind == ExternalKind::ReviewSubmitted;
+    let unknown = if review && commit.is_none() {
+        "（评审没带被评审的提交，针对哪一版未知）"
     } else {
-        head_drift(cx.conn, &c, ev)?
+        ""
     };
-    if let Some(drift) = drift {
-        let reason = format!(
-            "变更请求的 head 变成了 {}，不是最近一次验收的提交 {}",
-            shown_sha(&drift.head),
-            drift.verified
-        );
-        let m = drift_reopen(cx, &c, &drift, &reason, event)?;
-        return Ok(Wake {
-            commitment: c.id,
-            kind: ev.kind,
-            reopened: m.reopened,
-            message: m.message,
-        });
-    }
-    // 评审没带提交信息：照旧处理，但在消息里说明针对的提交未知（审计 004 B3）。
-    let unknown =
-        if ev.kind == ExternalKind::ReviewSubmitted && nonempty(ev.head_sha.as_deref()).is_none() {
-            "（评审没带被评审的提交，针对哪一版未知）"
-        } else {
-            ""
-        };
     let (kind, body) = if rework {
         (
             MessageKind::Actionable,
@@ -421,23 +664,39 @@ fn wake(
                 c.id
             ),
         )
+    } else if is_approval(ev) && commit.is_none() {
+        (
+            MessageKind::Fyi,
+            format!(
+                "变更请求上有新的 approve{unknown}：只作提醒，不产生合并申请。在平台上确认评审所指的提交后，由负责人决定；详情见 `cadre show {} --events`",
+                c.id
+            ),
+        )
+    } else if is_approval(ev)
+        && let Some(h) = commit
+        && let Some(v) = verified_sha(cx.conn, &c.id)?
+        && v != h
+    {
+        (
+            MessageKind::Fyi,
+            format!(
+                "变更请求上有针对 {} 的 approve，不是最近一次验收的提交 {v}，不推动合并；详情见 `cadre show {} --events`",
+                shown_sha(h),
+                c.id
+            ),
+        )
     } else {
         (
             MessageKind::Fyi,
             format!(
-                "变更请求上有新的 {}{unknown}；详情见 `cadre show {} --events`",
+                "变更请求上有新的 {}；详情见 `cadre show {} --events`",
                 ev.kind.as_str(),
                 c.id
             ),
         )
     };
     let message = send(cx, &c.id, kind, body, event)?;
-    Ok(Wake {
-        commitment: c.id,
-        kind: ev.kind,
-        reopened,
-        message,
-    })
+    Ok(done(message, reopened))
 }
 
 /// 把承诺重开为 active（`commitment.updated` 带 `reason`，head 漂移时带 `drift_head`），
@@ -507,49 +766,6 @@ struct Drift {
 struct DriftOutcome {
     reopened: bool,
     message: Id,
-}
-
-/// 这条 change.* 事件是否说明 head 离开了验收提交。只看还开着的变更请求
-/// （`change.opened` / `change.updated`）；已关闭、已合并的不在这里处理。
-fn head_drift(conn: &Connection, c: &Commitment, ev: &WatchEvent) -> Result<Option<Drift>> {
-    if c.status != CommitmentStatus::Verified
-        || !matches!(
-            ev.kind,
-            ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
-        )
-    {
-        return Ok(None);
-    }
-    let Some(head) = nonempty(ev.head_sha.as_deref()) else {
-        return Ok(None);
-    };
-    // 迟到的旧事件：已经见过外部发生时间更晚的 change.*，不做漂移判断（审计 004 B2）。
-    if let Some(t) = ev.occurred_at
-        && newer_change_seen(conn, &c.id, t)?
-    {
-        return Ok(None);
-    }
-    Ok(match verified_sha(conn, &c.id)? {
-        Some(v) if v != head => Some(Drift {
-            head: head.to_string(),
-            verified: v,
-        }),
-        _ => None,
-    })
-}
-
-/// 承诺上是否已落账外部发生时间晚于 `t` 的 change.* 事件。
-fn newer_change_seen(conn: &Connection, commitment: &str, t: i64) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events
-           WHERE stream = ?1 AND kind = ?2
-             AND json_extract(payload, '$.type') IN
-                 ('change.opened', 'change.updated', 'change.closed', 'change.merged')
-             AND json_extract(payload, '$.occurred_at') > ?3)",
-        rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, t],
-        |r| r.get(0),
-    )
-    .st()
 }
 
 /// head 漂移：同一个 head 第一次出现就重开承诺、发 actionable 消息；
@@ -690,6 +906,12 @@ pub const FAILURE_RATE_LIMITED: &str = "rate_limited";
 pub const FAILURE_NOT_APPLIED: &str = "not_applied";
 /// 结果不明，平台状态也读不到。
 pub const FAILURE_UNKNOWN: &str = "unknown";
+/// 承诺打上"归属待核对"（审计 005 D2）：记对不上的事件 ID、来源、change 和原因；合并冻结。
+pub const WIRING_HOLD: &str = "wiring.hold";
+/// 解除"归属待核对"：负责人核对后（`by = principal`），或后续可信事件澄清（`by = event`）。
+pub const WIRING_HOLD_CLEARED: &str = "wiring.hold_cleared";
+/// 一轮里按变更归并的有效状态（审计 005 E1）：活动与否、head、基线、评审及其所指提交、先后是否可信。
+pub const WIRING_CHANGE_STATE: &str = "wiring.change_state";
 /// 每轮验收最多申请几次合并（含限流、没生效、基线改投后的重新申请）。
 const MERGE_ATTEMPTS: usize = 3;
 
@@ -751,25 +973,9 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
     Ok(if found.len() == 1 { found.pop() } else { None })
 }
 
-/// 承诺上 `plugin` 开出的变更请求是否还开着：最近一条 change.* 不是关闭或合并。
+/// 承诺上 `plugin` 开出的变更请求是否还开着：有效状态里最近一条 change.* 不是关闭或合并。
 fn change_active(conn: &Connection, commitment: &str, plugin: &str) -> Result<bool> {
-    let last: Option<String> = conn
-        .query_row(
-            "SELECT json_extract(payload, '$.type') FROM events
-             WHERE stream = ?1 AND kind = ?2
-               AND json_extract(payload, '$.source') = ?3
-               AND json_extract(payload, '$.type') IN
-                   ('change.opened', 'change.updated', 'change.closed', 'change.merged')
-             ORDER BY pos DESC LIMIT 1",
-            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
-            |r| r.get(0),
-        )
-        .optional()
-        .st()?;
-    Ok(!matches!(
-        last.as_deref(),
-        Some("change.closed" | "change.merged")
-    ))
+    Ok(fold_change(conn, commitment, plugin)?.active)
 }
 
 /// 由 `plugin` 开出过变更请求的承诺，最近的在前。
@@ -799,44 +1005,11 @@ fn changed_commitments(conn: &Connection, plugin: &str) -> Result<Vec<Id>> {
     Ok(out)
 }
 
-/// 承诺上变更请求当前的 head：最近一次落账的 `plugin` 报的 change.* 事件的 `head_sha`，
+/// 承诺上变更请求当前的 head：有效状态里的 head（迟到的旧事件不覆盖更新的，审计 004 B2），
 /// 与最近一次声明的 sha，取较新的那个。
 fn current_head(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
-    // 按落账顺序取最新的；迟到的旧事件（外部发生时间早于已知的）不覆盖更新的 head（审计 004 B2）。
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT pos, json_extract(payload, '$.head_sha'), json_extract(payload, '$.occurred_at')
-             FROM events
-             WHERE stream = ?1 AND kind = ?2
-               AND json_extract(payload, '$.source') = ?3
-               AND json_extract(payload, '$.type') IN
-                   ('change.opened', 'change.updated', 'change.closed', 'change.merged')
-               AND json_extract(payload, '$.head_sha') IS NOT NULL
-             ORDER BY pos",
-        )
-        .st()?;
-    let rows = stmt
-        .query_map(
-            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                ))
-            },
-        )
-        .st()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .st()?;
-    let mut latest: Option<(i64, String, Option<i64>)> = None;
-    for row in rows {
-        let stale = matches!((&latest, row.2), (Some((_, _, Some(seen))), Some(t)) if t < *seen);
-        if !stale {
-            latest = Some(row);
-        }
-    }
-    let observed = latest.map(|(pos, head, _)| (pos, head));
+    let fold = fold_change(conn, commitment, plugin)?;
+    let observed = fold.head_pos.zip(fold.head);
     let claimed: Option<(i64, String)> = conn
         .query_row(
             "SELECT pos, json_extract(payload, '$.sha') FROM events
@@ -851,6 +1024,84 @@ fn current_head(conn: &Connection, commitment: &str, plugin: &str) -> Result<Opt
         (Some(a), Some(b)) => Some(if a.0 > b.0 { a.1 } else { b.1 }),
         (a, b) => a.or(b).map(|x| x.1),
     })
+}
+
+/// 一个变更请求的有效状态（审计 005 E1）：按落账顺序走一遍 `plugin` 报的 change.*，
+/// 外部发生时间早于已见最晚时间的（迟到的旧事件）跳过；同时间或缺时间的按落账顺序。
+#[derive(Debug, Default)]
+struct Fold {
+    active: bool,
+    head: Option<String>,
+    /// 带来当前 head 的事件（插件内 ID）和它的账本位置。
+    head_event: Option<String>,
+    head_pos: Option<i64>,
+    base: Option<String>,
+}
+
+fn fold_change(conn: &Connection, commitment: &str, plugin: &str) -> Result<Fold> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT pos, json_extract(payload, '$.type'), json_extract(payload, '$.id'),
+                    json_extract(payload, '$.head_sha'), json_extract(payload, '$.data.base'),
+                    json_extract(payload, '$.occurred_at')
+             FROM events
+             WHERE stream = ?1 AND kind = ?2
+               AND json_extract(payload, '$.source') = ?3
+               AND json_extract(payload, '$.type') IN
+                   ('change.opened', 'change.updated', 'change.closed', 'change.merged')
+             ORDER BY pos",
+        )
+        .st()?;
+    type Row = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<Value>,
+        Option<i64>,
+    );
+    let rows = stmt
+        .query_map(
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+            |r| -> rusqlite::Result<Row> {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get::<_, Option<String>>(4)?.map(Value::String),
+                    r.get(5)?,
+                ))
+            },
+        )
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let mut f = Fold {
+        active: true,
+        ..Default::default()
+    };
+    let mut seen: Option<i64> = None;
+    for (pos, kind, id, head, base, t) in rows {
+        if let (Some(t), Some(s)) = (t, seen)
+            && t < s
+        {
+            continue;
+        }
+        seen = seen.max(t);
+        f.active = !matches!(kind.as_str(), "change.closed" | "change.merged");
+        if let Some(h) = nonempty(head.as_deref()) {
+            f.head = Some(h.to_string());
+            f.head_event = Some(id);
+            f.head_pos = Some(pos);
+        }
+        if matches!(kind.as_str(), "change.opened" | "change.updated")
+            && let Some(b) = nonempty(base.as_ref().and_then(Value::as_str))
+        {
+            f.base = Some(b.to_string());
+        }
+    }
+    Ok(f)
 }
 
 /// 稳定引用 `r` 是哪个承诺上由 `plugin` 开出的变更请求。执行结果没写 `change` 的
@@ -887,10 +1138,27 @@ fn change_owner(conn: &Connection, plugin: &str, r: &str) -> Result<Option<Id>> 
     Ok(None)
 }
 
-/// 有带变更关联、却对不上任何承诺的事件时，旧格式开单（执行结果没有 `change`）的归属
-/// 就不能确认：作废这些承诺上已批准、未执行的合并（审计 004 A2），作废记录写明原因，
-/// 承诺重新过闸门才会再申请。新格式开单不受影响。
-fn pause_legacy_merges(cx: &Ctx<'_>, plugin: &str, orphans: usize) -> Result<()> {
+/// 带稳定引用、却对不上任何承诺的事件（审计 005 D2）。
+struct Orphan {
+    event: String,
+    kind: ExternalKind,
+    change: String,
+}
+
+/// 一条归属待核对的记录。
+struct Hold {
+    event: String,
+}
+
+/// 对不上的事件可能属于哪些承诺：同插件的旧格式开单（执行结果没有 `change`），且还没从后续
+/// 事件认出它的稳定引用、或认出的正是这个引用。新格式开单的稳定引用已知，必然不是它。
+/// 这些承诺打上"归属待核对"（落 `wiring.hold`，记事件 ID、来源、change、原因），
+/// 上面的合并（待批、已批未执行、新申请）都冻结，直到负责人解除或后续可信事件澄清。
+/// 不作废，不波及已认出别的引用的旧开单。
+fn hold_orphans(cx: &Ctx<'_>, plugin: &str, orphans: &[Orphan]) -> Result<()> {
+    if orphans.is_empty() {
+        return Ok(());
+    }
     let mut stmt = cx
         .conn
         .prepare_cached(
@@ -915,17 +1183,253 @@ fn pause_legacy_merges(cx: &Ctx<'_>, plugin: &str, orphans: usize) -> Result<()>
         }
     }
     for scope in scopes {
-        for (_, st) in effects_on(cx.conn, &scope, plugin)? {
-            if st.record.request.kind == EffectKind::GitMerge && st.status == EffectStatus::Approved
-            {
-                let why = format!(
-                    "插件 {plugin} 报了 {orphans} 条对不上任何承诺的变更事件，这个承诺的变更请求是旧格式开单、归属未确认，暂停合并；核对后重新过闸门"
-                );
-                void_effect(cx, &st, &why, None)?;
+        let Some(c) = q::find_commitment(cx.conn, &scope)? else {
+            continue;
+        };
+        if matches!(c.status, CommitmentStatus::Abandoned) || !change_active(cx.conn, &c.id, plugin)? {
+            continue;
+        }
+        let known = learned_change(cx.conn, &c.id, plugin)?;
+        for o in orphans {
+            if known.as_deref().is_some_and(|k| k != o.change) {
+                continue;
             }
+            let reason = "带稳定引用的事件对不上任何承诺；这个承诺的变更请求是旧格式开单，稳定引用未知，可能就是它";
+            cx.emit(Draft::new(
+                &c.id,
+                WIRING_HOLD,
+                &wiring_actor(),
+                json!({
+                    "commitment": c.id,
+                    "event": o.event,
+                    "source": plugin,
+                    "type": o.kind.as_str(),
+                    "change": o.change,
+                    "reason": reason,
+                }),
+            ))?;
+            send_goal(
+                cx,
+                &c,
+                format!(
+                    "{}：插件 {plugin} 报的 {} 事件 {}（变更 {}）对不上任何承诺，这个承诺的变更请求是旧格式开单、归属待核对。它上面待批、已批未执行和新申请的合并都冻结。在平台上核对：无关就 `cadre approve {}` 解除；是它的就按事件内容处理（例如重新过闸门）",
+                    c.id,
+                    o.kind.as_str(),
+                    shown_ref(&o.event),
+                    shown_ref(&o.change),
+                    c.id
+                ),
+                None,
+            )?;
         }
     }
     Ok(())
+}
+
+/// 承诺上还没解除的"归属待核对"：最近一次解除之后落的 `wiring.hold`。
+fn active_holds(conn: &Connection, commitment: &str) -> Result<Vec<Hold>> {
+    let cleared = last_pos(conn, commitment, WIRING_HOLD_CLEARED)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.event') FROM events
+             WHERE stream = ?1 AND kind = ?2 AND pos > ?3 ORDER BY pos",
+        )
+        .st()?;
+    stmt.query_map(rusqlite::params![commitment, WIRING_HOLD, cleared], |r| {
+        Ok(Hold {
+            event: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+        })
+    })
+    .st()?
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .st()
+}
+
+/// 后续可信事件澄清归属：本批落到承诺上的事件带了稳定引用，而且和所有待核对事件的引用都不同，
+/// 说明这个旧开单是别的变更请求，待核对的事件与它无关，自动解除并告知目标。
+fn clear_holds_by_identity(
+    cx: &Ctx<'_>,
+    c: &Commitment,
+    items: &[(usize, &WatchEvent, &Event)],
+) -> Result<()> {
+    let Some((ev, event)) = items
+        .iter()
+        .find_map(|(_, ev, e)| nonempty(ev.change.as_deref()).map(|_| (*ev, *e)))
+    else {
+        return Ok(());
+    };
+    let Some(k) = nonempty(ev.change.as_deref()) else {
+        return Ok(());
+    };
+    let cleared = last_pos(cx.conn, &c.id, WIRING_HOLD_CLEARED)?;
+    let changes: Vec<String> = {
+        let mut stmt = cx
+            .conn
+            .prepare_cached(
+                "SELECT json_extract(payload, '$.change') FROM events
+                 WHERE stream = ?1 AND kind = ?2 AND pos > ?3",
+            )
+            .st()?;
+        stmt.query_map(rusqlite::params![c.id, WIRING_HOLD, cleared], |r| {
+            r.get::<_, String>(0)
+        })
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?
+    };
+    if changes.is_empty() || changes.iter().any(|h| h == k) {
+        return Ok(());
+    }
+    cx.emit(
+        Draft::new(
+            &c.id,
+            WIRING_HOLD_CLEARED,
+            &wiring_actor(),
+            json!({ "commitment": c.id, "by": "event", "event": ev.id, "change": k }),
+        )
+        .caused_by(event),
+    )?;
+    send_goal(
+        cx,
+        c,
+        format!(
+            "{}：后续事件确认这个变更请求是 {}，与待核对的事件无关，归属待核对已解除，合并恢复",
+            c.id,
+            shown_ref(k)
+        ),
+        Some(event),
+    )?;
+    Ok(())
+}
+
+/// 从落到承诺上的事件认出的稳定引用（旧开单经 `change_link` 别名对上时，事件带着它）。
+fn learned_change(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT json_extract(payload, '$.change') FROM events
+         WHERE stream = ?1 AND kind = ?2 AND json_extract(payload, '$.source') = ?3
+           AND json_extract(payload, '$.change') IS NOT NULL
+           AND json_extract(payload, '$.change') != ''
+         ORDER BY pos DESC LIMIT 1",
+        rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+        |r| r.get(0),
+    )
+    .optional()
+    .st()
+}
+
+/// 承诺上的合并为什么冻结：归属待核对（审计 005 D2），或最近一次有效状态先后不可信（E1）。
+/// 不冻结是 None。
+fn frozen(conn: &Connection, commitment: &str) -> Result<Option<String>> {
+    if q::find_commitment(conn, commitment)?.is_none() {
+        return Ok(None);
+    }
+    let holds = active_holds(conn, commitment)?;
+    if !holds.is_empty() {
+        let evs: Vec<&str> = holds.iter().map(|h| shown_ref(&h.event)).collect();
+        return Ok(Some(format!(
+            "承诺 {commitment} 归属待核对（对不上的事件 {}）",
+            evs.join("、")
+        )));
+    }
+    let order: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload, '$.order') FROM events
+             WHERE stream = ?1 AND kind = ?2 ORDER BY pos DESC LIMIT 1",
+            rusqlite::params![commitment, WIRING_CHANGE_STATE],
+            |r| r.get(0),
+        )
+        .optional()
+        .st()?
+        .flatten();
+    Ok((order.as_deref() == Some("unclear")).then(|| {
+        format!("承诺 {commitment} 最近一轮变更事件先后不可信，等回查或下一轮先后可信的事件")
+    }))
+}
+
+/// 外部引用进可信消息前核对格式（AUT-4）：只放行常见的引用字符。
+fn shown_ref(s: &str) -> &str {
+    if !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "#/_.:-@".contains(c))
+    {
+        s
+    } else {
+        "（插件给的值格式不符）"
+    }
+}
+
+/// 给承诺所属目标发 actionable 消息。
+fn send_goal(cx: &Ctx<'_>, c: &Commitment, body: String, cause: Option<&Event>) -> Result<Id> {
+    let m = Message {
+        id: cx.next_id("M")?,
+        to: c.goal.clone(),
+        from: wiring_actor(),
+        kind: MessageKind::Actionable,
+        body,
+        taint: Taint::Trusted,
+        consumed: false,
+        at: cx.now,
+    };
+    let mut d = Draft::new(&m.to, kinds::MESSAGE_SENT, &m.from, to_value(&m)?);
+    if let Some(e) = cause {
+        d = d.caused_by(e);
+    }
+    cx.emit(d)?;
+    Ok(m.id)
+}
+
+/// 拿不到可信基线、不申请合并时，每轮验收只给目标提醒一次（审计 005 D1）。
+fn notify_no_base(cx: &Ctx<'_>, c: &Commitment, verified_at: i64) -> Result<()> {
+    let marker = format!("{}：拿不到可信的目标基线", c.id);
+    let sent: bool = cx
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE stream = ?1 AND kind = ?2 AND pos > ?3
+               AND instr(json_extract(payload, '$.body'), ?4) = 1)",
+            rusqlite::params![c.goal, kinds::MESSAGE_SENT, verified_at, marker],
+            |r| r.get(0),
+        )
+        .st()?;
+    if !sent {
+        send_goal(
+            cx,
+            c,
+            format!(
+                "{marker}（开单结果和变更事件里都没有基线），没有申请合并。请在平台上确认变更请求的目标分支；插件报出基线后内核会自动申请，或由负责人手工处理"
+            ),
+            None,
+        )?;
+    }
+    Ok(())
+}
+
+/// 申请绑定的目标基线。
+fn bound_base(st: &EffectState) -> Option<&str> {
+    nonempty(st.record.request.params.get("base").and_then(Value::as_str))
+}
+
+/// 验收提交上的检查结论计数（给待拍板展示用，审计 005 E6）。
+fn check_summary(conn: &Connection, commitment: &str, plugin: &str, sha: &str) -> Result<Value> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.data.conclusion') FROM events
+             WHERE stream = ?1 AND kind = ?2 AND json_extract(payload, '$.source') = ?3
+               AND json_extract(payload, '$.type') = 'check.completed'
+               AND json_extract(payload, '$.head_sha') = ?4",
+        )
+        .st()?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin, sha],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let n = |want: &str| rows.iter().filter(|c| c.as_deref() == Some(want)).count();
+    let (ok, bad) = (n("success"), n("failure"));
+    Ok(json!({ "success": ok, "failure": bad, "other": rows.len() - ok - bad }))
 }
 
 /// 旧格式开单的别名：同插件、`outcome.change` 为空、`outcome.external_ref` 恰为 `link` 的
@@ -1040,13 +1544,23 @@ fn executed_change(conn: &Connection, scope: &str, plugin: &str) -> Result<Optio
     Ok(None)
 }
 
-/// 位置 `after` 之后，承诺上是否落过 `plugin` 报的 `review.submitted(approve)`。
-fn approved_since(conn: &Connection, scope: &str, plugin: &str, after: i64) -> Result<bool> {
+/// 位置 `after` 之后，承诺上 `plugin` 报的、针对提交 `sha` 的最近一条评审是不是 approve
+/// （审计 004 B3、005 E1/E6）：按外部时间（缺时按落账顺序）取最近一条；没带所指提交的评审
+/// 不算。是的话返回评审依据（来源、评审人、所指提交），写进合并申请供负责人复核。
+fn approval_since(
+    conn: &Connection,
+    scope: &str,
+    plugin: &str,
+    after: i64,
+    sha: &str,
+) -> Result<Option<Value>> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT payload FROM events
              WHERE stream = ?1 AND kind = ?2 AND pos > ?3
-               AND json_extract(payload, '$.source') = ?4",
+               AND json_extract(payload, '$.source') = ?4
+               AND json_extract(payload, '$.type') = 'review.submitted'
+             ORDER BY pos",
         )
         .st()?;
     let rows = stmt
@@ -1057,17 +1571,31 @@ fn approved_since(conn: &Connection, scope: &str, plugin: &str, after: i64) -> R
         .st()?
         .collect::<std::result::Result<Vec<_>, _>>()
         .st()?;
-    // 已知针对别的提交的 approve 不算（审计 004 B3）；没带提交的照旧算。
-    let verified = verified_sha(conn, scope)?;
+    let mut latest: Option<ObservedEvent> = None;
     for p in rows {
-        if let Ok(o) = serde_json::from_str::<ObservedEvent>(&p)
-            && is_approval(&o.event)
-            && nonempty(o.event.head_sha.as_deref()).is_none_or(|h| Some(h) == verified.as_deref())
-        {
-            return Ok(true);
+        let Ok(o) = serde_json::from_str::<ObservedEvent>(&p) else {
+            continue;
+        };
+        if nonempty(o.event.head_sha.as_deref()) != Some(sha) {
+            continue;
+        }
+        let older = matches!(
+            (&latest, o.event.occurred_at),
+            (Some(l), Some(t)) if l.event.occurred_at.is_some_and(|s| t < s)
+        );
+        if !older {
+            latest = Some(o);
         }
     }
-    Ok(false)
+    Ok(latest.filter(|o| is_approval(&o.event)).map(|o| {
+        json!({
+            "event": o.event.id,
+            "source": o.source,
+            "reviewer": o.event.actor.account,
+            "by_principal": o.by_principal,
+            "commit": sha,
+        })
+    }))
 }
 
 /// 承诺最近一次过闸门时验收的提交（声明里的 sha）。没过过闸门就是 None。
@@ -1106,13 +1634,18 @@ fn merge_binding(conn: &Connection, st: &EffectState) -> Result<std::result::Res
             "合并申请没有绑定验收时的提交（params.sha），不知道要合的是哪一版".into(),
         ));
     };
+    // 合并必须绑定目标基线（审计 005 D1）：缺了就不批、不执行，也不用执行时读到的基线补值。
+    let Some(want) = bound_base(st) else {
+        return Ok(Err(
+            "合并申请没有绑定目标基线（params.base），不知道要合进哪个分支；作废后按当前基线重新申请".into(),
+        ));
+    };
     let Some(c) = q::find_commitment(conn, &st.record.scope)? else {
-        // 目标范围上的合并没有验收可比，只要求带上 sha，由平台按 sha 核对 head。
+        // 目标范围上的合并没有验收可比，只要求带上 sha 和基线，由平台按 sha 核对 head。
         return Ok(Ok(()));
     };
     // 绑定的目标基线（审计 004 A3）：内核知道的当前基线变了，就不批、不执行。
-    if let Some(want) = st.record.request.params.get("base").and_then(Value::as_str)
-        && let Some(now) = current_base(conn, &c.id, &st.record.request.plugin)?
+    if let Some(now) = current_base(conn, &c.id, &st.record.request.plugin)?
         && now != want
     {
         return Ok(Err(format!(
@@ -1134,16 +1667,6 @@ fn merge_binding(conn: &Connection, st: &EffectState) -> Result<std::result::Res
         ))),
         None => Ok(Err(format!("承诺 {} 没有过闸门的记录", c.id))),
     }
-}
-
-/// 落账事件的来源插件。
-fn observed_source(event: &Event) -> String {
-    event
-        .payload
-        .get("source")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
 }
 
 /// 评审针对的提交是否已知为旧提交（审计 004 B3）：评审带了提交、且不是变更请求当前的 head。
@@ -1175,17 +1698,6 @@ fn stale_review(
         c.id
     );
     send(cx, &c.id, MessageKind::Fyi, body, event).map(Some)
-}
-
-/// `change.opened` / `change.updated` 带的目标基线（插件写在 `data.base`）。
-fn retargeted(ev: &WatchEvent) -> Option<&str> {
-    if !matches!(
-        ev.kind,
-        ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
-    ) {
-        return None;
-    }
-    nonempty(ev.data.get("base").and_then(Value::as_str))
 }
 
 /// 观察到变更请求的基线改投：承诺上绑定了别的基线、还没执行的合并申请作废，给目标发 actionable 消息
@@ -1234,20 +1746,8 @@ fn void_retargeted_merges(cx: &Ctx<'_>, c: &Commitment, base: &str, cause: &Even
 /// 变更请求当前的目标基线：最近一次落账的 `plugin` 报的 change.opened / updated 的 `data.base`，
 /// 没有就用 change.open 执行结果里记下的 `base`。都没有是 None（旧插件）。
 fn current_base(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
-    let observed: Option<String> = conn
-        .query_row(
-            "SELECT json_extract(payload, '$.data.base') FROM events
-             WHERE stream = ?1 AND kind = ?2
-               AND json_extract(payload, '$.source') = ?3
-               AND json_extract(payload, '$.type') IN ('change.opened', 'change.updated')
-               AND json_extract(payload, '$.data.base') IS NOT NULL
-               AND json_extract(payload, '$.data.base') != ''
-             ORDER BY pos DESC LIMIT 1",
-            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
-            |r| r.get(0),
-        )
-        .optional()
-        .st()?;
+    // 迟到的旧基线不覆盖更新的（审计 005 E1）。
+    let observed = fold_change(conn, commitment, plugin)?.base;
     if observed.is_some() {
         return Ok(observed);
     }
@@ -1299,7 +1799,8 @@ fn merge_recoverable(conn: &Connection, st: &EffectState) -> Result<bool> {
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM events WHERE kind = ?1
                    AND json_extract(payload, '$.id') = ?2
-                   AND json_extract(payload, '$.retargeted') = 1)",
+                   AND (json_extract(payload, '$.retargeted') = 1
+                        OR json_extract(payload, '$.rebind') = 1))",
                 rusqlite::params![kinds::EFFECT_REJECTED, st.record.id],
                 |r| r.get::<_, bool>(0),
             )
@@ -1317,11 +1818,26 @@ fn status_name(s: CommitmentStatus) -> String {
 
 /// 作废一条还没执行的副作用：内核落 `effect.rejected`（`voided = true`，带原因），之后不会执行。
 fn void_effect(cx: &Ctx<'_>, st: &EffectState, why: &str, cause: Option<&Event>) -> Result<()> {
+    void_effect_with(cx, st, why, cause, json!({}))
+}
+
+/// 同 [`void_effect`]，`extra` 里的字段并进作废记录（例如 `rebind`：之后可按当前状态重新申请）。
+fn void_effect_with(
+    cx: &Ctx<'_>,
+    st: &EffectState,
+    why: &str,
+    cause: Option<&Event>,
+    extra: Value,
+) -> Result<()> {
+    let mut payload = json!({ "id": st.record.id, "note": why, "voided": true });
+    if let (Some(p), Value::Object(x)) = (payload.as_object_mut(), extra) {
+        p.extend(x);
+    }
     let mut d = Draft::new(
         &st.record.scope,
         kinds::EFFECT_REJECTED,
         &wiring_actor(),
-        json!({ "id": st.record.id, "note": why, "voided": true }),
+        payload,
     );
     if let Some(e) = cause {
         d = d.caused_by(e);

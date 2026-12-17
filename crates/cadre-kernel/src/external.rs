@@ -93,6 +93,19 @@ impl Kernel {
         if request.plugin.trim().is_empty() {
             return Err(invalid("副作用没有指定插件", "填上执行它的插件 ID"));
         }
+        // 合并必须绑定目标基线（审计 005 D1）：不接受只给 SHA 的申请，执行时也不补值。
+        if request.kind == EffectKind::GitMerge
+            && request
+                .params
+                .get("base")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|b| b.trim().is_empty())
+        {
+            return Err(invalid(
+                "git.merge 申请没有目标基线（params.base）",
+                "在 params 里写明要合进的分支；不知道基线就先在平台上确认，不要申请",
+            ));
+        }
         let (gate, gate_source) = gate_of(cx, scope, &request)?;
         let record = EffectRecord {
             id: cx.next_id("E")?,
