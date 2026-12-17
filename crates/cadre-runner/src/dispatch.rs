@@ -309,7 +309,7 @@ impl DispatchState {
         } else {
             let released = keep(sandbox, logs);
             tail = format!(
-                "。有 {} 个文件疑似凭据或超过 {} MiB，没有提交，留在旧目录 {}，{}；清单见随附的不可信消息",
+                "。有 {} 个文件疑似凭据、拿不准或超过 {} MiB，没有提交，留在旧目录 {}，{}；清单见随附的不可信消息",
                 rescued.skipped.len(),
                 sandbox::RESCUE_MAX_FILE_BYTES / (1024 * 1024),
                 sandbox.workdir.display(),

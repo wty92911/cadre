@@ -509,6 +509,60 @@ fn rescue_skips_secrets_and_big_files_and_runs_no_hooks() -> Result<()> {
     redispatch_sees_work(&mut state, &project)
 }
 
+/// 审计 002 N5：只看文件名的过滤会被改名、硬链接的副本和 `.ssh/config` 绕过。
+/// 抢救按内容特征加路径规则判定，拿不准的不提交，路径和原因列在不可信消息里。
+#[test]
+fn rescue_withholds_renamed_hardlinked_and_dir_credentials() -> Result<()> {
+    let project = Project::new();
+    // 运行时拼出来，免得测试源码本身被当成泄露的凭据。
+    let header = format!("-----BEGIN {}-----", "OPENSSH PRIVATE KEY");
+    let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJklmnop");
+    let script = format!(
+        "echo wip > work.txt; \
+         echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 > hashes.txt; \
+         printf '%s\\nb3BlbnNzaC1rZXktdjEAAAAA\\n' '{header}' > backup.txt; \
+         echo hunter2 > ../outside-secret; ln ../outside-secret linked.txt; \
+         mkdir -p .ssh deploy; echo 'Host prod' > .ssh/config; \
+         echo 'token: {token}' > deploy/vars.yml; \
+         echo 'seed q8Zr2LxW0vNc7TbKe4YmHs1PjGa9DfUo' > data.txt; \
+         exit 1"
+    );
+    let withheld = [
+        "backup.txt",
+        "linked.txt",
+        ".ssh/config",
+        "deploy/vars.yml",
+        "data.txt",
+    ];
+    let (mut state, commitment) = fixture(&project, &script)?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    let logs = drain(&mut state)?;
+    let files = git(
+        &project.repo,
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            &format!("refs/heads/{branch}"),
+        ],
+    );
+    assert_eq!(files, "hashes.txt\nwork.txt", "{logs:?}");
+    for f in withheld {
+        assert!(dir.join(f).exists(), "{f} {logs:?}");
+    }
+    let (trusted, untrusted) = messages(&state, &commitment.id)?;
+    assert_eq!(trusted.len(), 1, "{trusted:?}");
+    assert!(trusted[0].contains("5 个文件"), "{trusted:?}");
+    for f in withheld {
+        assert!(!trusted[0].contains(f), "文件名来自现场，不进可信正文");
+        assert!(untrusted[0].contains(f), "{untrusted:?}");
+    }
+    assert!(untrusted[0].contains("linked.txt（拿不准"), "{untrusted:?}");
+    Ok(())
+}
+
 #[test]
 fn rescue_waits_for_whole_process_group() -> Result<()> {
     let project = Project::new();

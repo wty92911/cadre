@@ -724,7 +724,7 @@ impl Kernel {
             }
             Self::fence(cx.conn, &s)?;
             if let Some(b) = input.branch.as_deref().filter(|b| !blank(b)) {
-                check_session_branch(b.trim())?;
+                check_session_branch(cx.conn, &input.goal, b.trim())?;
             }
             let allowed = s.scope == input.goal
                 || matches!(q::find_commitment(cx.conn, &s.scope)?, Some(c) if c.goal == input.goal);
@@ -1266,24 +1266,65 @@ impl ReadModel for Kernel {
     }
 }
 
-/// 会话自己开承诺时，分支只能落在 `cadre/` 命名空间里（审计 001 第 1 项）：
-/// 抢救和派工都会在承诺分支上写，会话不能借此指向 `main`、`release/*` 等别人的分支。
-fn check_session_branch(branch: &str) -> Result<()> {
-    let ok = branch.strip_prefix("cadre/").is_some_and(|rest| {
-        !rest.is_empty()
-            && rest
-                .split('/')
-                .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
-    }) && !branch.contains("..")
+/// 会话自己开承诺时的分支规则（审计 001 第 1 项、审计 002 N4）：抢救和派工都会在承诺分支上写，
+/// 会话不能借此指向 `main`、`release/*`，也不能指向同项目别的目标或别的承诺的分支。
+/// 分支必须在 `cadre/<本目标>/` 下；紧跟目标的一段不能是 `C-<数字>`（留给默认分支）；
+/// 是合法的 git 分支名；在账本里唯一，且不和已有承诺的分支互为路径前缀。
+fn check_session_branch(conn: &rusqlite::Connection, goal: &str, branch: &str) -> Result<()> {
+    let reject = |why: &str| {
+        Err(invalid(
+            format!("会话不能把承诺分支设为 {branch}：{why}"),
+            format!("省略 --branch 用默认的 cadre/{goal}/<承诺>，或用 cadre/{goal}/ 下另起的名字"),
+        ))
+    };
+    if !valid_branch_name(branch) {
+        return reject("不是合法的 git 分支名");
+    }
+    let Some(rest) = branch
+        .strip_prefix("cadre/")
+        .and_then(|r| r.strip_prefix(goal))
+        .and_then(|r| r.strip_prefix('/'))
+    else {
+        return reject("不在本目标的命名空间里");
+    };
+    let first = rest.split('/').next().unwrap_or_default();
+    if first
+        .strip_prefix("C-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return reject("cadre/<目标>/C-<数字> 留给承诺的默认分支");
+    }
+    for c in q::all_commitments(conn)? {
+        let Some(other) = c.branch.as_deref() else {
+            continue;
+        };
+        let clash = other == branch
+            || other
+                .strip_prefix(branch)
+                .is_some_and(|r| r.starts_with('/'))
+            || branch
+                .strip_prefix(other)
+                .is_some_and(|r| r.starts_with('/'));
+        if clash {
+            return reject(&format!("和承诺 {} 的分支 {other} 冲突", c.id));
+        }
+    }
+    Ok(())
+}
+
+/// 合法的 git 分支名，规则同 `git check-ref-format --branch`，只会更严（比如一律不收 `@` 和空白）。
+/// 内核自己判，不调 git。
+fn valid_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('-')
+        && !branch.contains("..")
         && !branch
             .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\@".contains(c));
-    if ok {
-        Ok(())
-    } else {
-        Err(invalid(
-            format!("会话不能把承诺分支设为 {branch}"),
-            "省略 --branch 用默认的 cadre/<目标>/<承诺>，或用 cadre/ 开头的分支名",
-        ))
-    }
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\@".contains(c))
+        && branch.split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && !seg.ends_with('.')
+                && !seg.ends_with(".lock")
+        })
 }

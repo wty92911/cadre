@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 pub mod allow;
 pub mod dispatch;
 pub mod sandbox;
+mod secrets;
 
 pub use allow::Allowlist;
 
