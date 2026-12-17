@@ -114,25 +114,67 @@ pub(crate) fn by_content(bytes: &[u8]) -> Option<&'static str> {
     high_entropy.then_some("疑似凭据（高熵长串）")
 }
 
-/// 要检查的片段：原串，加上每个 `=` 右边的值（`KEY=value`、`--key=value`）。
+/// 要检查的片段：原串，加上每段 `=` 右边的值（`KEY=value`、`--key=value`）。
 /// 切词时 `=` 留在词里（base64 的填充也是 `=`），只看原串会漏掉赋值写法（审计 003 M2）。
 /// `KEY: value` 和带引号的写法在切词时已经分开，不用另做。
+///
+/// 按连续等号段一次扫描（审计 004 B4）：每个值从一段等号之后开始，带上紧跟的下一段等号（base64 填充）为止。
+/// 每个字符至多落进两个片段，总长线性；旧写法对每个 `=` 取到词尾，长串等号时平方增长。
 fn token_parts(token: &str) -> impl Iterator<Item = &str> {
-    let values = token
-        .match_indices('=')
-        .map(move |(i, _)| token[i + 1..].trim_start_matches('='))
-        .filter(|v| !v.is_empty());
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    let values = std::iter::from_fn(move || {
+        // 跳到下一段等号之后
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let mut end = i;
+        while end < bytes.len() && bytes[end] == b'=' {
+            end += 1;
+        }
+        // i 停在下一段等号开头，下一轮从这里跳过它
+        Some(&token[start..end])
+    });
     std::iter::once(token).chain(values)
 }
 
 /// 常见锁文件里的校验和字段（审计 003 L3）：SRI 式 `sha512-<base64>`（npm、yarn、pnpm 的 integrity），
 /// Go 的 `h1:<base64>`。只豁免高熵判定，已知令牌格式照查。
 /// `prev`、`gap` 是前一个词和两词之间的分隔。
+///
+/// 豁免限制在校验和上下文和有效长度（审计 004）：SRI 必须紧跟在 `integrity` 字段后，
+/// base64 长度等于对应摘要的编码长度（sha1 28、sha256 44、sha384 64、sha512 88）；
+/// Go 的 `h1:` 是 sha256，长度 44。随便写个 `sha512-` 前缀的长串不再豁免。
 fn checksum(prev: &str, gap: &str, token: &str) -> bool {
-    ["sha1-", "sha256-", "sha384-", "sha512-"]
-        .iter()
-        .any(|p| token.starts_with(p))
-        || (prev == "h1" && gap == ":")
+    let b64 = |body: &str, len: usize| {
+        body.len() == len
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+    };
+    let sri = [
+        ("sha1-", 28),
+        ("sha256-", 44),
+        ("sha384-", 64),
+        ("sha512-", 88),
+    ]
+    .iter()
+    .any(|(p, len)| token.strip_prefix(p).is_some_and(|body| b64(body, *len)));
+    let in_integrity = prev.eq_ignore_ascii_case("integrity")
+        && gap
+            .chars()
+            .all(|c| c == '"' || c == '\'' || c == ':' || c.is_whitespace());
+    (in_integrity && sri) || (prev == "h1" && gap == ":" && b64(token, 44))
 }
 
 /// DER 编码的私钥、PKCS#12（ASN.1 长 SEQUENCE 开头），或 OpenPGP 私钥包（旧格式标签 5、7，新格式 0xC5、0xC7）。
@@ -417,6 +459,57 @@ mod tests {
             by_content(format!("SEED={entropy}").as_bytes()),
             Some("疑似凭据（高熵长串）")
         );
+    }
+
+    /// 审计 004 B4：长串等号按连续段一次扫描，耗时随长度线性增长。
+    #[test]
+    fn long_equals_runs_scan_linearly() {
+        let time = |n: usize| {
+            let line = "=".repeat(n);
+            let mixed = "a=".repeat(n / 2);
+            let started = std::time::Instant::now();
+            for _ in 0..3 {
+                assert_eq!(by_content(line.as_bytes()), None);
+                assert_eq!(by_content(mixed.as_bytes()), None);
+            }
+            started.elapsed().as_secs_f64()
+        };
+        time(1024); // 预热
+        let small = time(8 * 1024).max(1e-4);
+        let large = time(64 * 1024);
+        // 线性时 8 倍长度约 8 倍耗时；平方增长约 64 倍。留余量给调度抖动
+        assert!(
+            large / small < 32.0,
+            "8 KiB {small:.5}s, 64 KiB {large:.5}s"
+        );
+        // 赋值值照查，填充跟着值走
+        let aws = fake("AK", "IAABCDEFGHIJKLMNOP");
+        assert!(by_content(format!("x===={aws}====").as_bytes()).is_some());
+        let entropy = fake("q8Zr2LxW0vNc7TbKe4", "YmHs1PjGa9DfUo");
+        assert!(by_content(format!("A=B={entropy}==").as_bytes()).is_some());
+    }
+
+    /// 审计 004：校验和豁免只在 integrity 字段或 go.sum 的 h1: 后、且长度符合摘要编码时成立。
+    #[test]
+    fn checksum_exemption_needs_context_and_length() {
+        let body88 = [
+            "Gd7Xn+0p1Zr5Lq2Wm8Kc3Vt9Yb4Hs6",
+            "Ja0Fe1Ug7Io2Pk3Nl5Mq8Rs9Tu0Vw1",
+            "Xy2Za3Bc4De5Fg6Hi7Jk8Lm9No==",
+        ]
+        .concat();
+        assert_eq!(
+            by_content(format!("integrity sha512-{body88}").as_bytes()),
+            None
+        );
+        // 没有 integrity 上下文
+        assert!(by_content(format!("token sha512-{body88}").as_bytes()).is_some());
+        // 长度不符
+        assert!(by_content(format!("integrity sha512-{body88}AbC9").as_bytes()).is_some());
+        assert!(by_content(format!("integrity sha256-{body88}").as_bytes()).is_some());
+        let h1 = ["Zx9Q2wE3rT4yU5iO6pA7s", "D8fG9hJ0kL1zX2cV3bN4mQ="].concat();
+        assert_eq!(by_content(format!("m v1 h1:{h1}").as_bytes()), None);
+        assert!(by_content(format!("m v1 h1:{h1}Qw8Er7Ty6").as_bytes()).is_some());
     }
 
     /// 审计 003 L3：锁文件里的校验和字段、环境模板文件名、检测代码自身和文档里拆开写的样例，都不留下。

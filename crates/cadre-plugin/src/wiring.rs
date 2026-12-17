@@ -86,6 +86,22 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
                 done.record.request.kind.as_str(),
                 done.record.gate_source
             )),
+            // 审计 004 C1：只有真的执行了才报已执行；被前一条的结果作废的、还在等批准的按实际状态列出。
+            Ok(done) if done.status == EffectStatus::Rejected => logs.push(format!(
+                "{} {} 已作废，没有执行：cadre show {}",
+                done.record.id,
+                done.record.request.kind.as_str(),
+                done.record.id
+            )),
+            Ok(done) if !matches!(done.status, EffectStatus::Executed | EffectStatus::Observed) => {
+                logs.push(format!(
+                    "{} {} 没有执行，当前状态 {:?}：cadre show {}",
+                    done.record.id,
+                    done.record.request.kind.as_str(),
+                    done.status,
+                    done.record.id
+                ))
+            }
             Ok(done) => logs.push(format!(
                 "{} {} 已执行（{}）{}",
                 done.record.id,

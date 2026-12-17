@@ -1173,7 +1173,21 @@ mod tests {
         assert!(u[0]["reason"].as_str().unwrap().contains("sha1"), "{u:?}");
         assert_eq!(actionable_to(&k, &c.id), 1);
         assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
-        assert!(k.preflight_effect(&merge).is_err() || true);
+        // 作废后执行前核对给出 rejected，不会走到插件（审计 004 C2）。
+        assert_eq!(
+            k.preflight_effect(&merge).unwrap().status,
+            EffectStatus::Rejected
+        );
+        assert!(
+            !k.events(Some(&c.id), None, 10_000)
+                .unwrap()
+                .iter()
+                .any(
+                    |e| (e.kind == kinds::EFFECT_EXECUTED || e.kind == kinds::EFFECT_FAILED)
+                        && e.payload["id"] == merge.as_str()
+                ),
+            "作废的合并不该有插件请求"
+        );
 
         // 同一个 head 再来一条（重复或迟到）：承诺已在进行中，不再重开。
         let p = poll(
