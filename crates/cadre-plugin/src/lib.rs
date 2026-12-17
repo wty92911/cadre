@@ -20,6 +20,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+pub mod config;
+mod wiring;
+
+pub use config::{PluginsFile, load_plugins};
+pub use wiring::Wiring;
+
+#[cfg(test)]
+mod e2e;
 #[cfg(test)]
 mod tests;
 
@@ -245,6 +253,25 @@ impl PluginHost {
     /// 从上次的游标拉一次事件，连同收下的推送事件落账到 `stream`。返回新落账的事件。
     /// 推送事件在落账成功后才确认；落账失败就留着，下次重试。
     pub fn poll(&mut self, kernel: &Kernel, stream: &str) -> Result<Vec<Event>> {
+        let trust = self.trust.clone();
+        self.poll_with(kernel, |cursor, batch| {
+            kernel.record_observations(&trust, stream, cursor, batch)
+        })
+    }
+
+    /// 同 [`Self::poll`]，但按变更请求把事件路由到承诺上，并唤醒相关承诺（serve 用这个）。
+    pub fn poll_routed(&mut self, kernel: &Kernel) -> Result<cadre_kernel::RoutedPoll> {
+        let trust = self.trust.clone();
+        self.poll_with(kernel, |cursor, batch| {
+            kernel.record_routed_observations(&trust, cursor, batch)
+        })
+    }
+
+    fn poll_with<T>(
+        &mut self,
+        kernel: &Kernel,
+        record: impl FnOnce(Option<&str>, PollResult) -> Result<T>,
+    ) -> Result<T> {
         let cursor = kernel.watch_cursor(&self.trust.plugin)?;
         let r = self.proc.poll(cursor.as_deref())?;
         let declared = &self.desc.events;
@@ -271,9 +298,26 @@ impl PluginHost {
             events,
             cursor: r.cursor,
         };
-        let out = kernel.record_observations(&self.trust, stream, cursor.as_deref(), batch)?;
+        let out = record(cursor.as_deref(), batch)?;
         self.proc.ack_pushed(pushed);
         Ok(out)
+    }
+
+    /// 执行一个已过守门或已获批准、还没执行的副作用。
+    pub fn execute_approved(&mut self, kernel: &Kernel, effect: &str) -> Result<EffectState> {
+        let st = kernel.effect(effect)?;
+        if st.record.request.plugin != self.trust.plugin {
+            return Err(CadreError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "副作用 {effect} 由插件 {} 执行，这里是 {}",
+                    st.record.request.plugin, self.trust.plugin
+                ),
+                "交给对应插件的宿主执行",
+            ));
+        }
+        self.check_request(&st.record.request)?;
+        self.execute_gated(kernel, st)
     }
 
     /// 走一遍副作用：内核守门 → 过了才 `effect.execute` → 记账。

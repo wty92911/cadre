@@ -263,6 +263,47 @@ spec 包括：
 - `effect.observe` 只能由执行该副作用的插件、在 `executed` 之后调用；别的插件的宿主拿不到外部引用，内核也拒绝记它的观察。`effect.executed`、`effect.failed`、`effect.observed` 的 payload 里有插件返回的 `detail` 和错误文本，事件标 `untrusted(plugin:<ID>)`；状态迁移本身由内核按事件种类推出。
 - 副作用编号用 `E-` 前缀。守门先查下表的静态默认门级（Cedar 落地后替换）：`act` / `act_and_log` 才调用 `effect.execute`；`ask` 只落 `effect.requested` 和 `decision.escalated`（待拍板），不执行；`deny` 只落请求。内核拒绝给没过门或已经执行过的副作用记 `effect.executed`。
 
+### 插件配置
+
+插件在 realm 级登记：账本旁边的 `plugins.toml`（例如 `~/.cadre/realms/personal/plugins.toml`）。`cadre serve` 启动时读它，文件不存在就不启插件；`cadre serve --plugins <文件>` 换一个文件（例如放在项目仓库里的项目级配置）。解析在 `crates/cadre-plugin/src/config.rs`，不认识的字段直接报错。
+
+```toml
+[[plugins]]
+id = "github"                    # 插件 ID，由配置固定；plugin.describe 报的必须一致
+command = "cadre-plugin-github"  # 插件可执行文件
+args = ["--repo", "owner/name", "--principal", "my-login"]
+credentials = ["GITHUB_TOKEN"]   # 凭据环境变量名：值从 serve 的环境里取，只发给这个插件
+principals = ["my-login"]        # 负责人在这个平台上的账号
+attests_principal = true         # 账号来自平台认证（可证明账号），默认 false
+[plugins.env]                    # 可选：固定的非机密环境变量
+LOG_LEVEL = "info"
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `id` | 是 | 同一 realm 里唯一 |
+| `command` / `args` | `command` 必填 | 启动插件的命令 |
+| `credentials` | 否 | 只写**变量名**，不写值。serve 环境里缺了就拒绝启动 |
+| `principals` | 否 | 负责人账号，内核按它判定 `by_principal` |
+| `attests_principal` | 否 | 见上文「落账约定」 |
+| `env` | 否 | 固定的非机密变量；凭据不要写在这里 |
+
+插件进程只拿到 `PATH`、`credentials` 列出的变量和 `env`。
+
+### 接线（M1 闭环）
+
+`cadre serve` 每一轮先跑插件，再派工。对每个插件依次：
+
+1. **轮询并路由。** `watch.poll` 拿到的事件按 `external_ref` 找承诺：等于某个承诺上由该插件执行的 `change.open` 的结果，就落到那个承诺上；对不上的不落账，只推进游标。
+2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
+3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数带 `commitment`、`goal`、`branch`、`title`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
+4. **执行。** 已过守门或已获批准、还没执行的副作用调 `effect.execute`，结果落 `effect.executed` / `effect.failed`。
+5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`。
+
+出错只记日志，下一轮重试。
+
+**负责人拍板。** 待拍板的副作用在 `cadre status` 末尾以 `!` 开头列出；`cadre show E-n` 给出门级、目标、参数，以及批准和拒绝两个选项和推荐。`cadre approve E-n [--note]` 落 `effect.approved`，下一轮 serve 执行；`cadre reject E-n [--reason]` 落 `effect.rejected`，不执行。两条命令只接受负责人：带会话令牌调用直接拒绝。只有处在待拍板的副作用能批准或拒绝。
+
 ### 中性事件
 
 | 类型 | 含义 | GitHub 的对应 |
@@ -289,7 +330,7 @@ spec 包括：
 | `issue.comment` | 在议题上评论 | ask |
 | `notify.send` | 发通知给负责人 | act（受注意力预算约束）|
 
-门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested → executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
+门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested →（ask 时 approved | rejected）→ executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
 
 ### 第一方插件
 

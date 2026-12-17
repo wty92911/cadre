@@ -5,6 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use cadre_kernel::Kernel;
+use cadre_plugin::{Wiring, load_plugins};
 use cadre_runner::dispatch::{DispatchConfig, DispatchState, run_once};
 use serde_json::json;
 
@@ -18,6 +20,34 @@ pub struct ServeIn {
     pub shift_minutes: u64,
     pub work_root: Option<PathBuf>,
     pub once: bool,
+    pub plugins: Option<PathBuf>,
+}
+
+/// 按插件配置启动插件（协议 §8）。默认读账本旁的 `plugins.toml`；文件不存在就不启插件。
+fn start_plugins(ctx: &Ctx, path: Option<PathBuf>) -> CliResult<Option<(Wiring, Kernel)>> {
+    let explicit = path.is_some();
+    let path = path.unwrap_or_else(|| {
+        ctx.db
+            .parent()
+            .map(|p| p.join("plugins.toml"))
+            .unwrap_or_else(|| PathBuf::from("plugins.toml"))
+    });
+    let file = match load_plugins(&path)? {
+        Some(f) => f,
+        None if explicit => {
+            return Err(CliError::invalid(
+                format!("插件配置 {} 不存在", path.display()),
+                "检查 --plugins 的路径；格式见协议 §8「插件配置」",
+            ));
+        }
+        None => return Ok(None),
+    };
+    if file.plugins.is_empty() {
+        return Ok(None);
+    }
+    let configs = file.resolve(|k| std::env::var(k).ok())?;
+    let wiring = Wiring::start(configs)?;
+    Ok(Some((wiring, ctx.kernel()?)))
 }
 
 /// 跑调度循环。`--once` 返回本轮的 Reply；否则循环到 Ctrl-C 才返回。
@@ -46,6 +76,7 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         cadre_bin,
     };
     let poll = config.poll_interval;
+    let mut plugins = start_plugins(ctx, i.plugins)?;
     let mut state = DispatchState::new(config).map_err(|e| {
         CliError::new(
             "RUNNER_UNAVAILABLE",
@@ -55,13 +86,15 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
     })?;
 
     if i.once {
-        let lines = run_once(&mut state).map_err(|e| {
+        let mut lines = plugin_round(&mut plugins);
+        let dispatched = run_once(&mut state).map_err(|e| {
             CliError::new(
                 "DISPATCH",
                 format!("调度出错：{e:#}"),
                 "查看错误信息；账本没有损坏的话，修好后重跑",
             )
         })?;
+        lines.extend(dispatched);
         let human = if lines.is_empty() {
             "本轮没有要做的事".to_string()
         } else {
@@ -85,7 +118,12 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
             state.config.max_concurrency
         )],
     );
+    if let Some((w, _)) = &plugins {
+        emit(json, &[format!("插件已启动：{}", w.ids().join("、"))]);
+    }
     while !stop.load(Ordering::SeqCst) {
+        // 先接插件：评审要求修改会让承诺重开，同一轮就能派工。
+        emit(json, &plugin_round(&mut plugins));
         match run_once(&mut state) {
             Ok(lines) => emit(json, &lines),
             Err(e) => emit(json, &[format!("调度出错（下一轮重试）：{e:#}")]),
@@ -100,6 +138,13 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         json!({"stopped": true}),
         "调度器已退出；还在跑的会话由租约过期收回",
     ))
+}
+
+fn plugin_round(plugins: &mut Option<(Wiring, Kernel)>) -> Vec<String> {
+    match plugins {
+        Some((w, k)) => w.round(k),
+        None => Vec::new(),
+    }
 }
 
 fn emit(json: bool, lines: &[String]) {

@@ -12,6 +12,7 @@ repository = "https://github.com/wty92911/cadre"
 cadre-types = { path = "crates/cadre-types" }
 cadre-kernel = { path = "crates/cadre-kernel" }
 cadre-packet = { path = "crates/cadre-packet" }
+cadre-plugin = { path = "crates/cadre-plugin" }
 cadre-runner = { path = "crates/cadre-runner" }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip：浮点数解析后再序列化必须逐字节一致，否则哈希链校验会误报（审计 2026-12-17 第 2 项）。

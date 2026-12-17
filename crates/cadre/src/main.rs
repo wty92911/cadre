@@ -94,6 +94,7 @@ fn real_main() -> i32 {
                     shift_minutes: a.shift_minutes,
                     work_root: a.work_root,
                     once: a.once,
+                    plugins: a.plugins,
                 },
                 json,
             ),
@@ -258,6 +259,8 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 checkpoints: a.checkpoints,
             },
         ),
+        Cmd::Approve(a) => effect_resolve(ctx, &a.effect, true, a.note),
+        Cmd::Reject(a) => effect_resolve(ctx, &a.effect, false, a.reason),
         Cmd::Tick => tick(ctx),
         Cmd::Verify => verify(ctx),
         Cmd::Run { .. } | Cmd::Evidence(_) | Cmd::Serve(_) | Cmd::Mcp => {

@@ -209,12 +209,14 @@ pub struct EffectRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectStatus {
-    /// 已过守门，等待执行。
+    /// 已过守门（或负责人已批准），等待执行。
     Approved,
     /// 门级为 ask：进了待拍板队列，没有执行。
     AwaitingPrincipal,
     /// 门级为 deny。
     Denied,
+    /// 负责人拒绝了（ask 之后）。
+    Rejected,
     Executed,
     Failed,
     /// 观察到已经生效。

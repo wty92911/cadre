@@ -134,6 +134,10 @@ pub mod kinds {
     pub const EFFECT_EXECUTED: &str = "effect.executed";
     pub const EFFECT_FAILED: &str = "effect.failed";
     pub const EFFECT_OBSERVED: &str = "effect.observed";
+    /// 负责人批准了待拍板的副作用（ask → 可执行）。
+    pub const EFFECT_APPROVED: &str = "effect.approved";
+    /// 负责人拒绝了待拍板的副作用。
+    pub const EFFECT_REJECTED: &str = "effect.rejected";
     /// 需要负责人拍板的事项（待拍板队列）。
     pub const DECISION_ESCALATED: &str = "decision.escalated";
 }

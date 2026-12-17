@@ -37,80 +37,12 @@ impl Kernel {
         expected_cursor: Option<&str>,
         poll: PollResult,
     ) -> Result<Vec<Event>> {
-        let plugin = trust.plugin.as_str();
-        if plugin.trim().is_empty() {
-            return Err(invalid("插件 ID 为空", "用 realm 配置里登记的插件 ID"));
-        }
         self.write(|cx| {
             q::scope(cx.conn, stream)?;
-            let cursor_key = format!("{CURSOR_PREFIX}{plugin}");
-            let current = store::meta_get(cx.conn, &cursor_key)?;
-            if current.as_deref() != expected_cursor {
-                return Err(invalid_state(
-                    format!(
-                        "插件 {plugin} 的游标已从 {} 变为 {}，这次轮询过时了",
-                        expected_cursor.unwrap_or("（空）"),
-                        current.as_deref().unwrap_or("（空）")
-                    ),
-                    "同一插件的轮询要串行；重新读游标再轮询",
-                ));
-            }
-            let actor = Actor::Watcher {
-                plugin: plugin.to_string(),
-            };
-            let untrusted = Taint::Untrusted {
-                source: format!("plugin:{plugin}"),
-            };
-            let mut out = Vec::new();
-            for ev in poll.events {
-                let named_principal = trust.principals.iter().any(|p| p == &ev.actor.account);
-                if ev.kind == ExternalKind::PrincipalActed && !named_principal {
-                    return Err(invalid(
-                        format!(
-                            "插件 {plugin} 报告 principal.acted，但账号 {} 不是负责人",
-                            ev.actor.account
-                        ),
-                        "插件只报事实；是不是负责人由内核按配置的账号判定，检查插件映射或负责人账号配置",
-                    ));
-                }
-                if let Some(prev) = q::observed_external_kind(cx.conn, plugin, &ev.id)? {
-                    if prev != ev.kind.as_str() {
-                        return Err(invalid(
-                            format!(
-                                "插件 {plugin} 的事件 {} 已经以 {prev} 落账，这次报成 {}",
-                                ev.id,
-                                ev.kind.as_str()
-                            ),
-                            "同一事件 ID 只能对应一种事件；检查插件的事件 ID 生成",
-                        ));
-                    }
-                    continue;
-                }
-                let by_principal = trust.attests_principal && named_principal;
-                let taint = if by_principal {
-                    Taint::Trusted
-                } else {
-                    untrusted.clone()
-                };
-                let observed = ObservedEvent {
-                    source: plugin.to_string(),
-                    event: ev,
-                    by_principal,
-                    observed_at: cx.now,
-                };
-                let d = Draft::new(
-                    stream,
-                    kinds::EXTERNAL_OBSERVED,
-                    &actor,
-                    to_value(&observed)?,
-                )
-                .taint(taint);
-                out.push(cx.emit(d)?);
-            }
-            if let Some(c) = poll.cursor {
-                store::meta_set(cx.conn, &cursor_key, &c)?;
-            }
-            Ok(out)
+            let routed = observe_batch(cx, trust, expected_cursor, poll, &mut |_, _| {
+                Ok(Some(stream.to_string()))
+            })?;
+            Ok(routed.into_iter().map(|(_, e)| e).collect())
         })
     }
 
@@ -149,7 +81,7 @@ impl Kernel {
         })
     }
 
-    fn gate_effect(
+    pub(crate) fn gate_effect(
         cx: &Ctx<'_>,
         actor: &Actor,
         epoch: Option<u64>,
@@ -220,10 +152,36 @@ impl Kernel {
     }
 
     /// 插件执行完成后记账。只有已过守门（act / act_and_log）且还没执行的副作用能记。
+    /// 执行的是 change.open、且范围是承诺时，外部引用同时记在承诺上（`commitment.updated` 的 `change_ref`）。
     pub fn record_effect_executed(&self, id: &str, outcome: EffectOutcome) -> Result<EffectState> {
-        self.effect_transition(id, kinds::EFFECT_EXECUTED, EffectStatus::Executed, |st| {
-            st.outcome = Some(outcome.clone());
-            json!({ "id": id, "outcome": outcome })
+        self.write(|cx| {
+            let st = Self::transition_in(
+                cx,
+                id,
+                kinds::EFFECT_EXECUTED,
+                EffectStatus::Executed,
+                |st| {
+                    st.outcome = Some(outcome.clone());
+                    json!({ "id": id, "outcome": outcome })
+                },
+            )?;
+            if st.record.request.kind == EffectKind::ChangeOpen
+                && let Some(r) = outcome.external_ref.as_deref()
+                && q::find_commitment(cx.conn, &st.record.scope)?.is_some()
+            {
+                cx.emit(
+                    Draft::new(
+                        &st.record.scope,
+                        kinds::COMMITMENT_UPDATED,
+                        &Actor::Kernel {
+                            component: "wiring".into(),
+                        },
+                        json!({ "id": st.record.scope, "change_ref": r }),
+                    )
+                    .taint(plugin_text(&st.record.request.plugin)),
+                )?;
+            }
+            Ok(st)
         })
     }
 
@@ -289,7 +247,17 @@ impl Kernel {
         to: EffectStatus,
         payload: impl FnOnce(&mut EffectState) -> serde_json::Value,
     ) -> Result<EffectState> {
-        self.write(|cx| {
+        self.write(|cx| Self::transition_in(cx, id, kind, to, payload))
+    }
+
+    fn transition_in(
+        cx: &Ctx<'_>,
+        id: &str,
+        kind: &'static str,
+        to: EffectStatus,
+        payload: impl FnOnce(&mut EffectState) -> serde_json::Value,
+    ) -> Result<EffectState> {
+        {
             let mut st = effect_state(cx.conn, id)?;
             if st.status != EffectStatus::Approved {
                 return Err(invalid_state(
@@ -314,8 +282,94 @@ impl Kernel {
             )?;
             st.status = to;
             Ok(st)
-        })
+        }
     }
+}
+
+/// 一批插件事件落账的公共部分：校验游标、负责人、去重，按 `route` 决定落到哪条流
+/// （返回 None 的事件不落账，只推进游标）。返回落账的 (原事件, 账本事件)。
+pub(crate) fn observe_batch(
+    cx: &Ctx<'_>,
+    trust: &PluginTrust,
+    expected_cursor: Option<&str>,
+    poll: PollResult,
+    route: &mut dyn FnMut(&Connection, &WatchEvent) -> Result<Option<String>>,
+) -> Result<Vec<(WatchEvent, Event)>> {
+    let plugin = trust.plugin.as_str();
+    if plugin.trim().is_empty() {
+        return Err(invalid("插件 ID 为空", "用 realm 配置里登记的插件 ID"));
+    }
+    let cursor_key = format!("{CURSOR_PREFIX}{plugin}");
+    let current = store::meta_get(cx.conn, &cursor_key)?;
+    if current.as_deref() != expected_cursor {
+        return Err(invalid_state(
+            format!(
+                "插件 {plugin} 的游标已从 {} 变为 {}，这次轮询过时了",
+                expected_cursor.unwrap_or("（空）"),
+                current.as_deref().unwrap_or("（空）")
+            ),
+            "同一插件的轮询要串行；重新读游标再轮询",
+        ));
+    }
+    let actor = Actor::Watcher {
+        plugin: plugin.to_string(),
+    };
+    let untrusted = Taint::Untrusted {
+        source: format!("plugin:{plugin}"),
+    };
+    let mut out = Vec::new();
+    for ev in poll.events {
+        let named_principal = trust.principals.iter().any(|p| p == &ev.actor.account);
+        if ev.kind == ExternalKind::PrincipalActed && !named_principal {
+            return Err(invalid(
+                format!(
+                    "插件 {plugin} 报告 principal.acted，但账号 {} 不是负责人",
+                    ev.actor.account
+                ),
+                "插件只报事实；是不是负责人由内核按配置的账号判定，检查插件映射或负责人账号配置",
+            ));
+        }
+        if let Some(prev) = q::observed_external_kind(cx.conn, plugin, &ev.id)? {
+            if prev != ev.kind.as_str() {
+                return Err(invalid(
+                    format!(
+                        "插件 {plugin} 的事件 {} 已经以 {prev} 落账，这次报成 {}",
+                        ev.id,
+                        ev.kind.as_str()
+                    ),
+                    "同一事件 ID 只能对应一种事件；检查插件的事件 ID 生成",
+                ));
+            }
+            continue;
+        }
+        let Some(stream) = route(cx.conn, &ev)? else {
+            continue;
+        };
+        let by_principal = trust.attests_principal && named_principal;
+        let taint = if by_principal {
+            Taint::Trusted
+        } else {
+            untrusted.clone()
+        };
+        let observed = ObservedEvent {
+            source: plugin.to_string(),
+            event: ev.clone(),
+            by_principal,
+            observed_at: cx.now,
+        };
+        let d = Draft::new(
+            &stream,
+            kinds::EXTERNAL_OBSERVED,
+            &actor,
+            to_value(&observed)?,
+        )
+        .taint(taint);
+        out.push((ev, cx.emit(d)?));
+    }
+    if let Some(c) = poll.cursor {
+        store::meta_set(cx.conn, &cursor_key, &c)?;
+    }
+    Ok(out)
 }
 
 /// payload 里带插件返回的 detail 或错误文本的事件：内容不可信，状态迁移由内核按事件种类推出。
@@ -373,7 +427,7 @@ fn target_owned(conn: &Connection, scope: &str, plugin: &str, target: &str) -> R
 }
 
 /// 从 `effect.*` 事件推出副作用状态。
-fn effect_state(conn: &Connection, id: &str) -> Result<EffectState> {
+pub(crate) fn effect_state(conn: &Connection, id: &str) -> Result<EffectState> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT kind, payload FROM events
@@ -413,6 +467,16 @@ fn effect_state(conn: &Connection, id: &str) -> Result<EffectState> {
                         .map(serde_json::from_value)
                         .transpose()
                         .map_err(storage)?;
+                }
+            }
+            kinds::EFFECT_APPROVED => {
+                if let Some(s) = state.as_mut() {
+                    s.status = EffectStatus::Approved;
+                }
+            }
+            kinds::EFFECT_REJECTED => {
+                if let Some(s) = state.as_mut() {
+                    s.status = EffectStatus::Rejected;
                 }
             }
             kinds::EFFECT_FAILED => {

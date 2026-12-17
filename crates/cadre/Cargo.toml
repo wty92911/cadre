@@ -15,6 +15,7 @@ cadre-types.workspace = true
 cadre-kernel.workspace = true
 cadre-packet.workspace = true
 cadre-runner.workspace = true
+cadre-plugin.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
