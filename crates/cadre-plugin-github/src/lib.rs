@@ -430,7 +430,11 @@ impl<T: Transport> Plugin<T> {
                 // 中性参数（协议 §8）：`branch` 是源分支，`base` 是目标基线，可省略。
                 let branch = str_param(p, "branch")?;
                 let title = str_param(p, "title")?;
-                let base = match p.get("base").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+                let base = match p
+                    .get("base")
+                    .and_then(Value::as_str)
+                    .filter(|b| !b.is_empty())
+                {
                     Some(b) => b.to_string(),
                     None => match self.config.base.clone() {
                         Some(b) => b,

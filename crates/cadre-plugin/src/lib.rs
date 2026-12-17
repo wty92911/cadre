@@ -377,6 +377,11 @@ impl PluginHost {
         if st.status != EffectStatus::Approved {
             return Ok(st);
         }
+        // 执行前由内核再核对一次（审计 003 H4：合并绑定的验收提交仍然有效）；不过就作废、不执行。
+        let st = kernel.preflight_effect(&st.record.id)?;
+        if st.status != EffectStatus::Approved {
+            return Ok(st);
+        }
         match self.proc.execute(&st.record.id, &st.record.request) {
             Ok(outcome) => kernel.record_effect_executed(&st.record.id, outcome),
             Err(e) => {

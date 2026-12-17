@@ -195,7 +195,8 @@ impl Transport for ReplayTransport {
     fn send(&mut self, _base: &str, req: &Request) -> Result<Response, String> {
         self.seen.lock().unwrap().push(req.clone());
         if let Some(path) = &self.log {
-            let line = serde_json::json!({ "method": req.method, "path": req.path, "body": req.body });
+            let line =
+                serde_json::json!({ "method": req.method, "path": req.path, "body": req.body });
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
