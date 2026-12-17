@@ -300,7 +300,7 @@ LOG_LEVEL = "info"
 
 `cadre serve` 每一轮先跑插件，再派工。对每个插件依次：
 
-1. **轮询并路由。** `watch.poll` 拿到的事件按 `external_ref` 找承诺：等于某个承诺上由该插件执行的 `change.open` 的结果，就落到那个承诺上；对不上的不落账，只推进游标。
+1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时，按 head 找变更。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
 3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数带 `commitment`、`goal`、`branch`、`title`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
 4. **执行。** 已过守门或已获批准、还没执行的副作用调 `effect.execute`，结果落 `effect.executed` / `effect.failed`。
@@ -321,7 +321,12 @@ LOG_LEVEL = "info"
 | `issue.opened` / `issue.comment` / `issue.closed` | 议题 | Issue |
 | `principal.acted` | 负责人本人在平台上的动作（回复、推提交、合并）| 作者是 Principal 的上述事件 |
 
-每个事件带 `source`（插件 ID）、`external_ref`（平台上的 URL 或 ID）、`actor`（平台账号，映射到 Principal 或外部人员）。非 Principal 写的正文一律标为不可信（AUT-4）。
+每个事件带 `source`（插件 ID）、`external_ref`（事件自身在平台上的 URL 或 ID）、`actor`（平台账号，映射到 Principal 或外部人员），可选带：
+
+- `change`：所属变更请求的稳定引用（例如"仓库#编号"），写法与该插件 `change.open` 执行结果的 `change` 一致。`change.*`、`review.*` 应当带；`check.completed` 知道所属变更时带。
+- `head_sha`：事件对应的提交。`check.completed` 必须带（被检查的提交），`change.*` 带变更请求当时的 head。
+
+`change.open` 的执行结果除 `external_ref`（变更请求链接）外，带同一写法的 `change`。非 Principal 写的正文一律标为不可信（AUT-4）。
 
 `principal.acted` 是 ALN-5 的输入：负责人在 cadre 之外做的决定也算决定，内核据此关闭对应的待拍板项、通知正在做同一件事的会话。只有按上文「负责人动作用时重新核验」通过的 `principal.acted` 才能这样用。
 

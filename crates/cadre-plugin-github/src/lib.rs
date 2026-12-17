@@ -338,7 +338,11 @@ impl<T: Transport> Plugin<T> {
             });
             for e in &fresh {
                 track_heads(&mut cur.heads, e);
-                events.extend(map_repo_event(e, &self.config.repo, &self.config.principals));
+                events.extend(map_repo_event(
+                    e,
+                    &self.config.repo,
+                    &self.config.principals,
+                ));
             }
             if let Some(max) = fresh.last().and_then(|e| s(e, "/id")) {
                 cur.event_id = Some(max.to_string());
@@ -918,9 +922,7 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
                     kind,
                     s(c, "/html_url").unwrap_or(""),
                     (
-                        on_change
-                            .then(|| key(p["issue"].get("number")))
-                            .flatten(),
+                        on_change.then(|| key(p["issue"].get("number"))).flatten(),
                         None,
                     ),
                     actor,
