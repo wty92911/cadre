@@ -54,6 +54,13 @@ def handle(method, params):
     if method == "effect.execute":
         if not os.environ.get("FAKE_TOKEN"):
             raise RuntimeError("没有拿到凭据")
+        # 参数 rate_limit_times = n：同一副作用前 n 次返回限流（宿主退避重试测试）。
+        eid = params["id"]
+        LIMITED[eid] = LIMITED.get(eid, 0) + 1
+        if LIMITED[eid] <= params["request"].get("params", {}).get("rate_limit_times", 0):
+            with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
+                f.write("limited " + eid + "\n")
+            raise Limited()
         with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
             f.write(params["request"]["kind"] + " " + params["id"] + "\n")
         return {"external_ref": "fake://effects/" + params["id"], "detail": {"ok": True}}
@@ -64,11 +71,20 @@ def handle(method, params):
     raise KeyError(method)
 
 
+class Limited(Exception):
+    pass
+
+
+LIMITED = {}
+
 for line in sys.stdin:
     if not line.strip():
         continue
     req = json.loads(line)
     try:
         send({"jsonrpc": "2.0", "id": req["id"], "result": handle(req["method"], req.get("params") or {})})
+    except Limited:
+        send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32004, "message": "限流",
+              "data": {"kind": "rate_limited", "retry_after": 0}}})
     except Exception as e:  # noqa: BLE001
         send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": str(e)}})

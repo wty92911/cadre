@@ -151,10 +151,20 @@ impl Kernel {
                 let Some((opened_at, change_ref)) = executed_change(cx.conn, &c.id, plugin)? else {
                     continue;
                 };
-                let merge_since_verify = effects.iter().any(|(pos, st)| {
-                    st.record.request.kind == EffectKind::GitMerge && *pos > verified_at
-                });
-                if merge_since_verify || !supports.contains(&EffectKind::GitMerge) {
+                // 本轮验收之后的合并申请。限流、确认没合并、基线改投作废的，可以按当前状态重新申请
+                // （审计 004 A3、B5），但每轮验收最多 MERGE_ATTEMPTS 条，防打转。
+                let merges: Vec<&EffectState> = effects
+                    .iter()
+                    .filter(|(pos, st)| {
+                        st.record.request.kind == EffectKind::GitMerge && *pos > verified_at
+                    })
+                    .map(|(_, st)| st)
+                    .collect();
+                let mut blocked = merges.len() >= MERGE_ATTEMPTS;
+                for st in &merges {
+                    blocked |= !merge_recoverable(cx.conn, st)?;
+                }
+                if blocked || !supports.contains(&EffectKind::GitMerge) {
                     continue;
                 }
                 let regated = verified_at > opened_at;
@@ -165,11 +175,15 @@ impl Kernel {
                 let Some(sha) = verified_sha(cx.conn, &c.id)? else {
                     continue;
                 };
+                let mut params = json!({ "commitment": c.id, "branch": branch, "sha": sha });
+                if let Some(base) = current_base(cx.conn, &c.id, plugin)? {
+                    params["base"] = json!(base);
+                }
                 let req = EffectRequest {
                     kind: EffectKind::GitMerge,
                     plugin: plugin.to_string(),
                     target: Some(change_ref),
-                    params: json!({ "commitment": c.id, "branch": branch, "sha": sha }),
+                    params,
                 };
                 out.push(Kernel::gate_effect(cx, &actor, None, &c.id, req)?);
             }
@@ -309,6 +323,18 @@ impl Kernel {
 /// 否则发 fyi。
 fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Result<Wake> {
     let c = q::commitment(cx.conn, commitment)?;
+    let plugin = observed_source(event);
+    if let Some(m) = stale_review(cx, &c, &plugin, ev, event)? {
+        return Ok(Wake {
+            commitment: c.id,
+            kind: ev.kind,
+            reopened: false,
+            message: m,
+        });
+    }
+    if let Some(base) = retargeted(ev) {
+        void_retargeted_merges(cx, &c, base, event)?;
+    }
     let rework = needs_rework(ev);
     let reopened = rework
         && matches!(
@@ -336,11 +362,18 @@ fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Resul
             message: m.message,
         });
     }
+    // 评审没带提交信息：照旧处理，但在消息里说明针对的提交未知（审计 004 B3）。
+    let unknown =
+        if ev.kind == ExternalKind::ReviewSubmitted && nonempty(ev.head_sha.as_deref()).is_none() {
+            "（评审没带被评审的提交，针对哪一版未知）"
+        } else {
+            ""
+        };
     let (kind, body) = if rework {
         (
             MessageKind::Actionable,
             format!(
-                "变更请求上有新的 {}，要求返工；看 `cadre show {} --events` 里的 external.observed（正文不可信），改完重新过闸门",
+                "变更请求上有新的 {}{unknown}，要求返工；看 `cadre show {} --events` 里的 external.observed（正文不可信），改完重新过闸门",
                 ev.kind.as_str(),
                 c.id
             ),
@@ -349,7 +382,7 @@ fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Resul
         (
             MessageKind::Fyi,
             format!(
-                "变更请求上有新的 {}；详情见 `cadre show {} --events`",
+                "变更请求上有新的 {}{unknown}；详情见 `cadre show {} --events`",
                 ev.kind.as_str(),
                 c.id
             ),
@@ -509,16 +542,22 @@ fn drifted_before(conn: &Connection, commitment: &str, head: &str) -> Result<boo
     .st()
 }
 
-/// 合并副作用执行失败、插件归为 `rejected`（平台明确拒绝，原样重试不会成功）之后：
-/// 失败的合并绑定的正是承诺当前的验收提交，承诺就按 head 漂移处理（重开或请负责人处理）。
-/// 返回是否重开。其他失败类别（限流、传输等可重试的）不动承诺。
+/// 合并副作用执行失败之后按原因分层（审计 004 B5）：
+/// - `head_mismatch`（平台明确说 head 不符），失败的合并绑定的正是承诺当前的验收提交：
+///   按 head 漂移处理（VER-10，重开或请负责人处理），返回是否重开；
+/// - `rate_limited`（宿主退避重试后仍限流）、`not_applied`（结果不明、读平台确认没合并）：
+///   承诺不动，下一轮由内核按当前验收提交和基线重新申请合并，等负责人批准；
+/// - `unknown`（结果不明、读不到平台状态）：承诺不动、不重新申请，请负责人先查平台；
+/// - 其余拒绝（`rejected` 如 405/422、`base_mismatch` 等）：不自动返工，请负责人拍板。
+///
+/// 除重开外都给目标发 actionable 消息说明原因。别的副作用、别的范围不处理。
 pub(crate) fn after_effect_failed(
     cx: &Ctx<'_>,
     st: &EffectState,
     kind: Option<&str>,
     failed: &Event,
 ) -> Result<bool> {
-    if kind != Some(FAILURE_REJECTED) || st.record.request.kind != EffectKind::GitMerge {
+    if st.record.request.kind != EffectKind::GitMerge {
         return Ok(false);
     }
     let Some(c) = q::find_commitment(cx.conn, &st.record.scope)? else {
@@ -527,25 +566,72 @@ pub(crate) fn after_effect_failed(
     let Some(sha) = st.record.request.params.get("sha").and_then(Value::as_str) else {
         return Ok(false);
     };
-    if c.status != CommitmentStatus::Verified
-        || verified_sha(cx.conn, &c.id)?.as_deref() != Some(sha)
-    {
-        return Ok(false);
-    }
-    // 平台不告诉我们现在的 head 是什么；用内核已知的最新 head（没观察到新的就是验收提交本身）。
-    let head = current_head(cx.conn, &c.id, &st.record.request.plugin)?.unwrap_or(sha.to_string());
-    let drift = Drift {
-        head,
-        verified: sha.to_string(),
+    let current = c.status == CommitmentStatus::Verified
+        && verified_sha(cx.conn, &c.id)?.as_deref() == Some(sha);
+    let id = &st.record.id;
+    let note = match kind.unwrap_or(FAILURE_UNKNOWN) {
+        FAILURE_HEAD_MISMATCH => {
+            if !current {
+                return Ok(false);
+            }
+            // 平台不告诉我们现在的 head 是什么；用内核已知的最新 head（没观察到新的就是验收提交本身）。
+            let head =
+                current_head(cx.conn, &c.id, &st.record.request.plugin)?.unwrap_or(sha.to_string());
+            let drift = Drift {
+                head,
+                verified: sha.to_string(),
+            };
+            let reason = format!(
+                "合并 {id} 被平台拒绝：变更请求的 head 已不是验收提交 {}",
+                shown_sha(sha)
+            );
+            return Ok(drift_reopen(cx, &c, &drift, &reason, failed)?.reopened);
+        }
+        FAILURE_RATE_LIMITED | FAILURE_NOT_APPLIED => format!(
+            "{}：合并 {id} 没有执行成功（{}）。承诺仍是已验收；下一轮 serve 会按当前验收提交和基线重新申请合并，复核后批准新的那条",
+            c.id,
+            if kind == Some(FAILURE_RATE_LIMITED) {
+                "平台限流，退避重试后仍限流"
+            } else {
+                "结果不明，随后读取平台确认没有合并"
+            }
+        ),
+        FAILURE_UNKNOWN => format!(
+            "{}：合并 {id} 结果不明（超时、连接断或插件没有给出原因）。先在平台上看变更请求是否已合并，再决定：已合并就关闭承诺，没合并就重新过闸门",
+            c.id
+        ),
+        other => format!(
+            "{}：合并 {id} 被平台拒绝（{}），没有自动返工。请负责人在平台上核对可合并状态、基线和保护规则后决定：修好后重新过闸门，或放弃",
+            c.id,
+            shown_kind(other)
+        ),
     };
-    let reason = format!(
-        "合并 {} 被平台拒绝（变更请求的 head 已不是验收提交 {sha}，或不可合并）",
-        st.record.id
-    );
-    Ok(drift_reopen(cx, &c, &drift, &reason, failed)?.reopened)
+    send(cx, &c.goal, MessageKind::Actionable, note, failed)?;
+    Ok(false)
 }
 
-/// 插件执行失败的中性类别：平台明确拒绝了这次请求（head 不符、不可合并等），原样重试不会成功。
+/// 插件给的失败类别进消息前核对格式（AUT-4）。
+fn shown_kind(k: &str) -> &str {
+    if !k.is_empty() && k.len() <= 32 && k.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+        k
+    } else {
+        "类别不明"
+    }
+}
+
+/// 合并失败的中性类别（协议 §8）：平台明确说变更请求的 head 不是申请绑定的提交。
+pub const FAILURE_HEAD_MISMATCH: &str = "head_mismatch";
+/// 限流（宿主已退避重试过）。
+pub const FAILURE_RATE_LIMITED: &str = "rate_limited";
+/// 结果不明，随后读平台确认没生效。
+pub const FAILURE_NOT_APPLIED: &str = "not_applied";
+/// 结果不明，平台状态也读不到。
+pub const FAILURE_UNKNOWN: &str = "unknown";
+/// 每轮验收最多申请几次合并（含限流、没生效、基线改投后的重新申请）。
+const MERGE_ATTEMPTS: usize = 3;
+
+/// 插件执行失败的中性类别：平台明确拒绝了这次请求（不可合并、校验不过等），原样重试不会成功。
+/// 合并时不自动返工，交负责人拍板。
 pub const FAILURE_REJECTED: &str = "rejected";
 
 fn nonempty(s: Option<&str>) -> Option<&str> {
@@ -767,9 +853,12 @@ fn approved_since(conn: &Connection, scope: &str, plugin: &str, after: i64) -> R
         .st()?
         .collect::<std::result::Result<Vec<_>, _>>()
         .st()?;
+    // 已知针对别的提交的 approve 不算（审计 004 B3）；没带提交的照旧算。
+    let verified = verified_sha(conn, scope)?;
     for p in rows {
         if let Ok(o) = serde_json::from_str::<ObservedEvent>(&p)
             && is_approval(&o.event)
+            && nonempty(o.event.head_sha.as_deref()).is_none_or(|h| Some(h) == verified.as_deref())
         {
             return Ok(true);
         }
@@ -817,6 +906,15 @@ fn merge_binding(conn: &Connection, st: &EffectState) -> Result<std::result::Res
         // 目标范围上的合并没有验收可比，只要求带上 sha，由平台按 sha 核对 head。
         return Ok(Ok(()));
     };
+    // 绑定的目标基线（审计 004 A3）：内核知道的当前基线变了，就不批、不执行。
+    if let Some(want) = st.record.request.params.get("base").and_then(Value::as_str)
+        && let Some(now) = current_base(conn, &c.id, &st.record.request.plugin)?
+        && now != want
+    {
+        return Ok(Err(format!(
+            "变更请求的目标基线已改为 {now}，申请绑定的是 {want}"
+        )));
+    }
     if c.status != CommitmentStatus::Verified {
         return Ok(Err(format!(
             "承诺 {} 现在是 {}，不在已验收状态（例如评审要求返工后回到了进行中），申请绑定的提交 {sha} 已不是验收结果",
@@ -831,6 +929,178 @@ fn merge_binding(conn: &Connection, st: &EffectState) -> Result<std::result::Res
             c.id
         ))),
         None => Ok(Err(format!("承诺 {} 没有过闸门的记录", c.id))),
+    }
+}
+
+/// 落账事件的来源插件。
+fn observed_source(event: &Event) -> String {
+    event
+        .payload
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// 评审针对的提交是否已知为旧提交（审计 004 B3）：评审带了提交、且不是变更请求当前的 head。
+/// 是的话只发 fyi 消息，不重开、不推动合并，返回消息 ID。
+fn stale_review(
+    cx: &Ctx<'_>,
+    c: &Commitment,
+    plugin: &str,
+    ev: &WatchEvent,
+    event: &Event,
+) -> Result<Option<Id>> {
+    if ev.kind != ExternalKind::ReviewSubmitted {
+        return Ok(None);
+    }
+    let Some(reviewed) = nonempty(ev.head_sha.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(head) = current_head(cx.conn, &c.id, plugin)? else {
+        return Ok(None);
+    };
+    if head == reviewed {
+        return Ok(None);
+    }
+    let body = format!(
+        "变更请求上有针对旧提交 {} 的 {}（当前 head 是 {}），只作记录，不推动承诺状态或合并；详情见 `cadre show {} --events`",
+        shown_sha(reviewed),
+        ev.kind.as_str(),
+        shown_sha(&head),
+        c.id
+    );
+    send(cx, &c.id, MessageKind::Fyi, body, event).map(Some)
+}
+
+/// `change.opened` / `change.updated` 带的目标基线（插件写在 `data.base`）。
+fn retargeted(ev: &WatchEvent) -> Option<&str> {
+    if !matches!(
+        ev.kind,
+        ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
+    ) {
+        return None;
+    }
+    nonempty(ev.data.get("base").and_then(Value::as_str))
+}
+
+/// 观察到变更请求的基线改投：承诺上绑定了别的基线、还没执行的合并申请作废，给目标发 actionable 消息
+/// （审计 004 A3）。下一轮由内核按新基线重新申请，负责人复核后再批。
+fn void_retargeted_merges(cx: &Ctx<'_>, c: &Commitment, base: &str, cause: &Event) -> Result<()> {
+    for st in effects_on_scope(cx.conn, &c.id)? {
+        let bound = st.record.request.params.get("base").and_then(Value::as_str);
+        if st.record.request.kind != EffectKind::GitMerge
+            || !matches!(
+                st.status,
+                EffectStatus::AwaitingPrincipal | EffectStatus::Approved
+            )
+        {
+            continue;
+        }
+        let Some(bound) = bound.filter(|b| *b != base) else {
+            continue;
+        };
+        let why = format!(
+            "变更请求的目标基线从 {bound} 改投到了别的分支，申请 {} 作废",
+            st.record.id
+        );
+        cx.emit(
+            Draft::new(
+                &st.record.scope,
+                kinds::EFFECT_REJECTED,
+                &wiring_actor(),
+                json!({ "id": st.record.id, "note": why, "voided": true, "retargeted": true }),
+            )
+            .caused_by(cause),
+        )?;
+        send(
+            cx,
+            &c.goal,
+            MessageKind::Actionable,
+            format!(
+                "{}：{why}，没有执行合并。确认新基线是有意的，再批准内核按新基线重新申请的合并；不是就在平台上改回",
+                c.id
+            ),
+            cause,
+        )?;
+    }
+    Ok(())
+}
+
+/// 变更请求当前的目标基线：最近一次落账的 `plugin` 报的 change.opened / updated 的 `data.base`，
+/// 没有就用 change.open 执行结果里记下的 `base`。都没有是 None（旧插件）。
+fn current_base(conn: &Connection, commitment: &str, plugin: &str) -> Result<Option<String>> {
+    let observed: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload, '$.data.base') FROM events
+             WHERE stream = ?1 AND kind = ?2
+               AND json_extract(payload, '$.source') = ?3
+               AND json_extract(payload, '$.type') IN ('change.opened', 'change.updated')
+               AND json_extract(payload, '$.data.base') IS NOT NULL
+               AND json_extract(payload, '$.data.base') != ''
+             ORDER BY pos DESC LIMIT 1",
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+            |r| r.get(0),
+        )
+        .optional()
+        .st()?;
+    if observed.is_some() {
+        return Ok(observed);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.id'), json_extract(payload, '$.outcome.detail.base')
+             FROM events WHERE stream = ?1 AND kind = ?2
+               AND json_extract(payload, '$.outcome.detail.base') IS NOT NULL
+             ORDER BY pos DESC",
+        )
+        .st()?;
+    let rows = stmt
+        .query_map(rusqlite::params![commitment, kinds::EFFECT_EXECUTED], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    for (id, base) in rows {
+        let st = effect_state(conn, &id)?;
+        if st.record.request.kind == EffectKind::ChangeOpen && st.record.request.plugin == plugin {
+            return Ok(Some(base));
+        }
+    }
+    Ok(None)
+}
+
+/// 这条合并申请之后能否按当前状态重新申请：限流或确认没合并而失败的、因基线改投作废的可以。
+fn merge_recoverable(conn: &Connection, st: &EffectState) -> Result<bool> {
+    match st.status {
+        EffectStatus::Failed => {
+            let kind: Option<String> = conn
+                .query_row(
+                    "SELECT json_extract(payload, '$.kind') FROM events
+                     WHERE kind = ?1 AND json_extract(payload, '$.id') = ?2
+                     ORDER BY pos DESC LIMIT 1",
+                    rusqlite::params![kinds::EFFECT_FAILED, st.record.id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .st()?
+                .flatten();
+            Ok(matches!(
+                kind.as_deref(),
+                Some(FAILURE_RATE_LIMITED | FAILURE_NOT_APPLIED)
+            ))
+        }
+        EffectStatus::Rejected => conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE kind = ?1
+                   AND json_extract(payload, '$.id') = ?2
+                   AND json_extract(payload, '$.retargeted') = 1)",
+                rusqlite::params![kinds::EFFECT_REJECTED, st.record.id],
+                |r| r.get::<_, bool>(0),
+            )
+            .st(),
+        _ => Ok(false),
     }
 }
 
@@ -1015,7 +1285,7 @@ mod tests {
             EffectOutcome {
                 external_ref: Some("plat://changes/1".into()),
                 change: Some(CHANGE.into()),
-                detail: Value::Null,
+                detail: json!({ "repo": "repo", "number": 1, "branch": "cadre/G-1/C-1", "base": "main" }),
             },
         )
         .unwrap();
@@ -1263,9 +1533,9 @@ mod tests {
     fn merge_rejected_by_platform_reopens_once() {
         let (k, c) = verified_with_change("sha1");
         let merge = approved_merge(&k, "sha1");
-        // 平台以 head 不符拒绝（插件归为 rejected）：重开，发 actionable。
+        // 平台明确以 head 不符拒绝（插件归为 head_mismatch）：重开，发 actionable。
         let st = k
-            .record_effect_failed_as(&merge, "409 head 不符", Some(FAILURE_REJECTED))
+            .record_effect_failed_as(&merge, "409 head 不符", Some(FAILURE_HEAD_MISMATCH))
             .unwrap();
         assert_eq!(st.status, EffectStatus::Failed);
         assert_eq!(
@@ -1283,12 +1553,12 @@ mod tests {
             .into_iter()
             .find(|e| e.kind == kinds::EFFECT_FAILED)
             .unwrap();
-        assert_eq!(failed.payload["kind"], FAILURE_REJECTED);
+        assert_eq!(failed.payload["kind"], FAILURE_HEAD_MISMATCH);
 
         // 没对齐就在同一提交上又过闸门、合并又被拒：同一个 head 不再重开，请负责人处理。
         gate(&k, &c.id, "sha1");
         let merge2 = approved_merge(&k, "sha1");
-        k.record_effect_failed_as(&merge2, "409 head 不符", Some(FAILURE_REJECTED))
+        k.record_effect_failed_as(&merge2, "409 head 不符", Some(FAILURE_HEAD_MISMATCH))
             .unwrap();
         assert_eq!(
             k.commitment(&c.id).unwrap().status,
@@ -1298,22 +1568,154 @@ mod tests {
         assert_eq!(actionable_to(&k, &c.goal), 1);
     }
 
+    fn followups(k: &Kernel) -> Vec<EffectState> {
+        k.request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
+            .unwrap()
+    }
+
     #[test]
-    fn transient_merge_failure_does_not_reopen() {
-        // 限流、传输失败、不知道类别：可重试，不动承诺，不发消息。
-        for kind in [Some("rate_limited"), Some("transport"), None] {
+    fn merge_failures_are_layered_by_reason() {
+        // 审计 004 B5：除 head 不符外都不重开承诺，给目标发 actionable 说明；
+        // 限流、确认没合并的，下一轮按同一验收提交和基线重新申请；结果不明、其余拒绝不重新申请。
+        for (kind, re_request) in [
+            (Some(FAILURE_RATE_LIMITED), true),
+            (Some(FAILURE_NOT_APPLIED), true),
+            (Some(FAILURE_UNKNOWN), false),
+            (None, false),
+            (Some(FAILURE_REJECTED), false),
+            (Some("base_mismatch"), false),
+        ] {
             let (k, c) = verified_with_change("sha1");
             let merge = approved_merge(&k, "sha1");
             k.record_effect_failed_as(&merge, "失败", kind).unwrap();
             assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Failed);
             assert_eq!(
                 k.commitment(&c.id).unwrap().status,
-                CommitmentStatus::Verified
+                CommitmentStatus::Verified,
+                "{kind:?}"
             );
             assert!(updates(&k, &c.id).is_empty(), "{kind:?}");
-            assert_eq!(actionable_to(&k, &c.id), 0);
-            assert_eq!(actionable_to(&k, &c.goal), 0);
+            assert_eq!(actionable_to(&k, &c.goal), 1, "{kind:?}");
+            let again = followups(&k);
+            assert_eq!(again.len(), usize::from(re_request), "{kind:?}");
+            if re_request {
+                let p = &again[0].record.request.params;
+                assert_eq!(p["sha"], "sha1");
+                assert_eq!(p["base"], "main");
+                assert_eq!(again[0].status, EffectStatus::AwaitingPrincipal);
+            }
         }
+    }
+
+    #[test]
+    fn rate_limited_re_requests_are_bounded() {
+        let (k, _c) = verified_with_change("sha1");
+        let mut merge = approved_merge(&k, "sha1");
+        for _ in 1..MERGE_ATTEMPTS {
+            k.record_effect_failed_as(&merge, "限流", Some(FAILURE_RATE_LIMITED))
+                .unwrap();
+            let again = followups(&k);
+            assert_eq!(again.len(), 1);
+            merge = again[0].record.id.clone();
+            k.approve_effect(&merge, None).unwrap();
+        }
+        k.record_effect_failed_as(&merge, "限流", Some(FAILURE_RATE_LIMITED))
+            .unwrap();
+        assert!(followups(&k).is_empty(), "每轮验收最多 {MERGE_ATTEMPTS} 条");
+    }
+
+    #[test]
+    fn merge_binds_base_and_retarget_after_approval_voids_it() {
+        // 审计 004 A3：申请绑定开单时的基线；批准后改投 → 申请作废、执行前核对不过、不执行；
+        // 下一轮按新基线重新申请，等负责人再批。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        assert_eq!(
+            k.effect(&merge).unwrap().record.request.params["base"],
+            "main"
+        );
+
+        let mut ev = change_event("retarget", ExternalKind::ChangeUpdated, "sha1");
+        ev.data = json!({ "action": "edited", "base": "release" });
+        let p = poll(&k, vec![ev]);
+        assert!(!p.wakes[0].reopened);
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
+        assert!(
+            k.preflight_effect(&merge)
+                .is_ok_and(|st| st.status == EffectStatus::Rejected)
+        );
+        assert!(k.approve_effect(&merge, None).is_err());
+        assert_eq!(actionable_to(&k, &c.goal), 1);
+        assert_eq!(
+            k.commitment(&c.id).unwrap().status,
+            CommitmentStatus::Verified
+        );
+
+        let again = followups(&k);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].record.request.params["base"], "release");
+        assert_eq!(again[0].record.request.params["sha"], "sha1");
+    }
+
+    #[test]
+    fn late_approve_on_old_commit_does_not_request_merge() {
+        // 审计 004 B3：针对旧提交的 approve 只发 fyi，不产生合并申请。
+        let (k, c) = verified_with_change("bbb2");
+        let mut ev = change_event("old-approve", ExternalKind::ReviewSubmitted, "aaa1");
+        ev.actor.account = "boss".into();
+        ev.data = json!({ "verdict": "approve" });
+        let p = poll(&k, vec![ev]);
+        assert!(!p.wakes[0].reopened);
+        assert!(followups(&k).is_empty());
+        let msgs: Vec<String> = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kinds::MESSAGE_SENT)
+            .map(|e| e.payload["body"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(msgs.iter().any(|m| m.contains("旧提交 aaa1")), "{msgs:?}");
+
+        // 针对当前提交的 approve 照常推动合并。
+        let merge = approved_merge(&k, "bbb2");
+        assert_eq!(
+            k.effect(&merge).unwrap().record.request.params["sha"],
+            "bbb2"
+        );
+    }
+
+    #[test]
+    fn late_request_changes_on_old_commit_does_not_reopen() {
+        let (k, c) = verified_with_change("sha2");
+        let merge = approved_merge(&k, "sha2");
+        let mut ev = change_event("old-rc", ExternalKind::ReviewSubmitted, "sha1");
+        ev.data = json!({ "verdict": "request_changes" });
+        let p = poll(&k, vec![ev]);
+        assert!(!p.wakes[0].reopened);
+        assert_eq!(
+            k.commitment(&c.id).unwrap().status,
+            CommitmentStatus::Verified
+        );
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+    }
+
+    #[test]
+    fn review_without_commit_is_marked_unknown() {
+        let (k, c) = verified_with_change("sha1");
+        let mut ev = change_event("rc", ExternalKind::ReviewSubmitted, "sha1");
+        ev.head_sha = None;
+        ev.data = json!({ "verdict": "request_changes" });
+        let p = poll(&k, vec![ev]);
+        assert!(p.wakes[0].reopened);
+        let body = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == kinds::MESSAGE_SENT)
+            .unwrap()
+            .payload["body"]
+            .clone();
+        assert!(body.as_str().unwrap().contains("未知"), "{body}");
     }
 
     #[test]

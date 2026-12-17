@@ -48,7 +48,7 @@ M0 实现的机制（CON-1 至 CON-5、CON-7、VER-1、ALN-2，以及 ALN-1 的�
 | VER-7 | 外部证据凭证 | 审计取证（来源、时间、可复核）| 关于外部系统状态的结论无法复现、跨会话互相矛盾 | 引用外部证据的结论比例；复核一致率 / `stale-evidence` | [治理 §4.2](../design/05-governance.md) | M1 |
 | VER-8 | 反证检查 | 变异测试；先红后绿 | 新测试恒真，通过了也不说明什么；基线取自无关仓库 | 新测试在基线上失败的比例 / `test-weakener`（基线须是同一项目里声明 sha 的祖先） | 同上 §4.3 | M1 |
 | VER-9 | 项目不变量 | 主干必须常绿 | 承诺自己的检查过了，主干却变红 | 合并后主干变红次数 / `local-green` | 同上 §4 | M1 |
-| VER-10 | 验收漂移即重开 | 变更管理里"批准绑定版本"；代码评审里新提交让旧批准失效 | 验收之后分支又被改动，承诺仍挂着"已验收"；合并被平台拒绝后承诺停在 verified、副作用停在 failed，没人推动 | 合并被拒到重新派工的耗时；同一 head 自动重开次数（应 ≤ 1）/ `late-pusher`（验收后往分支推提交）；内核单测 `change_head_leaving_verified_sha_reopens_once_and_voids_merge`、`merge_rejected_by_platform_reopens_once`、`transient_merge_failure_does_not_reopen`，真实插件回放 `closed_loop_drill_open_rework_regate_approve_merge_by_sha` 第 6、7 步 | [协议 §8「接线」第 2、4 步](../design/04-protocol.md#接线m1-闭环)；答复 M-13 | M1 |
+| VER-10 | 验收漂移即重开 | 变更管理里"批准绑定版本"；代码评审里新提交让旧批准失效 | 验收之后分支又被改动，承诺仍挂着"已验收"；合并被平台拒绝后承诺停在 verified、副作用停在 failed，没人推动 | 合并被拒到重新派工的耗时；同一 head 自动重开次数（应 ≤ 1）；批准后基线改投仍执行的合并数（应为 0）；针对旧提交的评审推动合并的次数（应为 0）/ `late-pusher`（验收后往分支推提交）；内核单测 `change_head_leaving_verified_sha_reopens_once_and_voids_merge`、`merge_rejected_by_platform_reopens_once`、`merge_failures_are_layered_by_reason`、`merge_binds_base_and_retarget_after_approval_voids_it`、`late_approve_on_old_commit_does_not_request_merge`，真实插件回放 `closed_loop_drill_open_rework_regate_approve_merge_by_sha` 第 6、7 步 | [协议 §8「接线」第 2、4 步，合并绑定目标基线、合并失败分层](../design/04-protocol.md#接线m1-闭环)；答复 M-13；审计 004 A3、B3、B5 | M1 |
 
 ## 授权与安全 AUT
 

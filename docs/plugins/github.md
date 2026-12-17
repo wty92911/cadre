@@ -103,7 +103,7 @@ attests_principal = true
 | `change.open` | `params.branch`（源分支，填进 PR 的 `head`）、`title`，可选 `base`、`body`、`draft` | 基线没给时先取 `--base`，再取 `GET /repos/{repo}` 的 `default_branch`；然后 `POST /repos/{repo}/pulls` | PR 链接 | PR 存在 |
 | `change.comment` | `target` PR，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 `…#issuecomment-<ID>` | 评论存在 |
 | `change.label` | `target` PR，`params.labels`、`params.reviewers`（至少一个）| `POST …/issues/{n}/labels`、`POST …/pulls/{n}/requested_reviewers` | `…/pull/<n>#labels=a,b` | 标签都在 |
-| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.method`（`merge` / `squash` / `rebase`）| `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`：PR 的 head 不是它，GitHub 返回 409，插件报 `rejected` | `…/pull/<n>#merged` | 已合并 |
+| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.base`（目标基线）、`params.method`（`merge` / `squash` / `rebase`）| 先 `GET /repos/{repo}/pulls/{n}`：head 不是 `sha` 报 `head_mismatch`、基线不是 `base` 报 `base_mismatch`，都不发合并请求；一致再 `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`。409 报 `head_mismatch`；5xx / 传输失败先再读 PR，已合并按成功返回，没合并报 `not_applied`，读不到报 `unknown` | `…/pull/<n>#merged` | 已合并 |
 | `issue.comment` | `target` Issue，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 | 评论存在 |
 
 `target` 可以是编号（`7`、`#7`）或本仓库的 PR / Issue 链接；别的仓库的链接拒收。目标种类必须和副作用类型一致（审计 002 N1）：`change.*` 和 `git.merge` 只作用于 PR，`issue.comment` 只作用于 Issue。链接写明了种类（`…/pull/n`、`…/issues/n`）就当场核对，不一致直接拒绝、不发请求；`change.comment`、`change.label`、`issue.comment` 执行前再向平台确认（`GET …/pulls/{n}` 要存在；`GET …/issues/{n}` 不能带 `pull_request`），不对就不执行。门级由内核按协议 §8 的默认表决定，插件只执行已经过门的请求。`notify.send` 不归这个插件。
@@ -118,7 +118,7 @@ HTTP 错误翻成带类别的 JSON-RPC 错误，`data.status` 是 HTTP 状态码
 | -32002 | `forbidden` | 403，令牌缺权限 |
 | -32003 | `rate_limited` | 429，或 403 且 `x-ratelimit-remaining: 0` / 带 `retry-after`；`data.reset`、`data.retry_after` 给出何时重试 |
 | -32004 | `unauthorized` | 401，或没传 `GITHUB_TOKEN`（不发请求）|
-| -32005 | `rejected` | 405 / 409 / 422，例如 PR 不可合并、合并带的 `sha` 不是 head。`git.merge` 被拒时内核据此重开承诺（协议 §8「验收漂移即重开」）|
+| -32005 | `rejected` | 405 / 409 / 422，例如 PR 不可合并、合并带的 `sha` 不是 head。`git.merge` 的 409 改报 `head_mismatch`，内核据此重开承诺；405 / 422 不自动返工，转负责人（协议 §8「合并失败分层」）|
 | -32006 | 传输失败 | curl 起不来或连不上 |
 | -32602 | 参数不对 | 缺参数、`target` 不在本仓库，不发请求 |
 
@@ -137,8 +137,8 @@ HTTP 错误翻成带类别的 JSON-RPC 错误，`data.status` 是 HTTP 状态码
 | 3 | 评审乙 request_changes | 承诺重开为 active，发 actionable 消息；合并申请作废，再批准被拒（"已作废"）|
 | 4 | 返工提交 sha2 过闸门；PR 同步到 sha2；sha2 上检查通过、评审 approve；sha1 上迟到一条失败检查 | 同 head 的检查和评审落账；旧 head 的失败检查不落账、不重开承诺；新的合并申请进待拍板，`params.sha = sha2` |
 | 5 | 反例：负责人批准前，别人往分支推了 sha3（没过闸门）；事件接口有延迟，这一轮还看不到推送事件 | 申请仍绑定 sha2，批准成功 |
-| 6 | 下一轮执行，`PUT /pulls/8/merge` 带 `sha = sha2`，回放 409（head 已变）| 副作用落 failed，日志报执行失败 |
-| 7 | 同一轮里，合并被拒（`rejected`）触发 VER-10；再跑一轮，迟到的 sha3 推送事件落账 | 承诺自动重开为 active（`reason` 写明哪条合并被拒，带 `drift_head`），发 actionable 消息，可以重新派工；迟到事件不再重开；不再发合并请求，也不按旧验收重新申请 |
+| 6 | 下一轮执行，插件先读 PR（head 仍是 sha2），再 `PUT /pulls/8/merge` 带 `sha = sha2`，回放 409（head 已变）| 副作用落 failed，日志报执行失败 |
+| 7 | 同一轮里，合并被拒（`head_mismatch`）触发 VER-10；再跑一轮，迟到的 sha3 推送事件落账 | 承诺自动重开为 active（`reason` 写明哪条合并被拒，带 `drift_head`），发 actionable 消息，可以重新派工；迟到事件不再重开；不再发合并请求，也不按旧验收重新申请 |
 | 7′ | 评审在 sha3 上 request_changes | 只发返工消息，承诺已经重开过，不再重开 |
 | 8 | sha3 过闸门；sha3 上检查通过、评审 approve | 合并进待拍板，`params.sha = sha3` |
 | 9 | 负责人批准；下一轮执行，回放 200；观察到已合并 | 批准当下不发请求；下一轮的合并请求带 sha3；副作用为 observed |

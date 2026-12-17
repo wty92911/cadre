@@ -698,3 +698,45 @@ fn stale_poll_cannot_move_cursor_back() {
         Some("new")
     );
 }
+
+#[test]
+fn rate_limited_effect_is_retried_after_backoff_then_recorded() {
+    // 审计 004 B5：限流退避后重试同一申请（重试前内核再核一遍），用完次数才记失败。
+    let mut s = setup();
+    s.host = s.host.with_retry(RetryPolicy {
+        attempts: 2,
+        wait: Duration::ZERO,
+        max_wait: Duration::ZERO,
+    });
+    let actor = Actor::Kernel {
+        component: "test".into(),
+    };
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 2 });
+    let st = s.host.effect(&s.kernel, &actor, &s.goal, r).unwrap();
+    assert_eq!(st.status, EffectStatus::Executed);
+    let lines = log_lines(&s);
+    assert_eq!(
+        lines,
+        ["limited E-1", "limited E-1", "change.open E-1"],
+        "同一申请重试，不新开"
+    );
+
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 5 });
+    assert!(s.host.effect(&s.kernel, &actor, &s.goal, r).is_err());
+    let st = s.kernel.effect("E-2").unwrap();
+    assert_eq!(st.status, EffectStatus::Failed);
+    let failed = s
+        .kernel
+        .events(Some(&s.goal), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == kinds::EFFECT_FAILED)
+        .unwrap();
+    assert_eq!(failed.payload["kind"], "rate_limited");
+    assert_eq!(
+        log_lines(&s).iter().filter(|l| *l == "limited E-2").count(),
+        3
+    );
+}
