@@ -94,6 +94,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 | `cadre init` | 建库 |
 | `cadre describe` | 协议版本、当前令牌对应的席位与范围、租约到期时间与剩余分钟、班次剩余分钟（读 `CADRE_SHIFT_DEADLINE`）、命令清单 |
 | `cadre goal new --title --intent [--charter-file] [--mode] [--project <repo路径>]` | Principal |
+| `cadre goal close <G-n> [--reason R] [--force]` | Principal；调用内核 `close_goal`。目标或其承诺被会话持有租约、或有 open/active/claimed 承诺时拒绝（INVALID_STATE，details 列明细），`--force` 强行关闭并提示；`--reason` 记为目标上的一条 fyi 消息；会话不能用 |
 | `cadre goal list` / `cadre status` | 目标、承诺、租约、运行中的会话；每个有检查点的承诺附最新 next_action 与距今时长（JSON：`latest_checkpoint`） |
 | `cadre commit new --goal G --title [--check "<cmd>"]… [--criterion …]… [--risk] [--traces …]… [--branch]` | 有令牌时以会话身份开，否则以 Principal 身份 |
 | `cadre join --seat <s> --scope <id> [--runner manual] [--model …]` | 开会话，打印令牌（给任意 ADE 里的 agent 用）|

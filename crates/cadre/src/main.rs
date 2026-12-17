@@ -164,6 +164,14 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 },
             ),
             GoalCmd::List => goal_list(ctx),
+            GoalCmd::Close(a) => goal_close(
+                ctx,
+                GoalCloseIn {
+                    goal: a.goal,
+                    reason: a.reason,
+                    force: a.force,
+                },
+            ),
         },
         Cmd::Status => status(ctx),
         Cmd::Commit { action } => match action {

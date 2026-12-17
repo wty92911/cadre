@@ -72,6 +72,7 @@ impl Env {
             .env("CADRE_DB", &self.db)
             .env("HOME", self._dir.path())
             .env_remove("CADRE_SESSION_TOKEN")
+            .env_remove("CADRE_SHIFT_DEADLINE")
             .env_remove("CADRE_IDEMPOTENCY_KEY");
         if let Some(t) = token {
             c.env("CADRE_SESSION_TOKEN", t);
@@ -949,6 +950,84 @@ fn status_shows_latest_checkpoint_next_action_and_age() {
     assert!(human.contains("下一步：做二（刚刚）"), "{human}");
     assert!(!human.contains("做一"), "{human}");
     assert_eq!(human.matches("下一步").count(), 1, "{human}");
+}
+
+#[test]
+fn goal_close_refuses_unfinished_work_and_force_overrides() {
+    let env = Env::new();
+    let (g, c) = env.goal_and_commitment(&["true"]);
+
+    // 未完结承诺：拒绝，带明细和 fix
+    let out = env.p(&["goal", "close", &g]);
+    let err = assert_error(&out, "INVALID_STATE");
+    assert!(
+        err["error"]["details"][0].as_str().unwrap().contains(&c),
+        "{err}"
+    );
+    assert!(err["error"]["fix"].as_str().unwrap().contains("--force"));
+    assert_eq!(
+        env.p(&["goal", "list"]).json()["data"]["goals"][0]["goal"]["status"],
+        json!("open")
+    );
+
+    // 持有租约：拒绝，明细里点名会话
+    let token = env.join(&c);
+    let out = env.p(&["goal", "close", &g]);
+    let err = assert_error(&out, "INVALID_STATE");
+    assert!(
+        err["error"]["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap().contains("持有租约")),
+        "{err}"
+    );
+
+    // 会话不能关目标
+    assert_error(&env.s(&token, &["goal", "close", &g]), "INVALID_INPUT");
+
+    // --force 强行关闭，带原因，并给出提示
+    let out = env.p(&["goal", "close", &g, "--force", "--reason", "方向变了"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let v = out.json();
+    assert_eq!(v["data"]["status"], json!("closed"));
+    assert_eq!(v["notices"].as_array().unwrap().len(), 1);
+
+    // status / goal list 反映关闭状态
+    for cmd in ["status", "goal list"] {
+        let args: Vec<&str> = cmd.split(' ').collect();
+        let v = env.p(&args).json();
+        assert_eq!(v["data"]["goals"][0]["goal"]["status"], json!("closed"));
+    }
+    let human = env.exec(None, &env.repo, &["status"]).stdout;
+    assert!(human.contains("目标 G-1 [closed]"), "{human}");
+
+    // 原因记在目标上
+    let shown = env.p(&["show", &g, "--events"]).json().to_string();
+    assert!(shown.contains("目标关闭原因：方向变了"), "{shown}");
+
+    // 重复关闭报已关闭
+    assert_error(&env.p(&["goal", "close", &g]), "INVALID_STATE");
+}
+
+#[test]
+fn goal_close_plain_when_nothing_pending() {
+    let env = Env::new();
+    let o = env.p(&["goal", "new", "--title", "空目标", "--intent", "没有承诺"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let out = env.p(&["goal", "close", "G-1"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert_eq!(out.json()["data"]["status"], json!("closed"));
+    assert!(out.json()["notices"].as_array().unwrap().is_empty());
+    let human = env.exec(None, &env.repo, &["goal", "list"]).stdout;
+    assert!(human.contains("[closed]"), "{human}");
+
+    assert_error(&env.p(&["goal", "close", "G-99"]), "NOT_FOUND");
+    // 关闭后不能再开承诺
+    let o = env.p(&[
+        "commit", "new", "--goal", "G-1", "--title", "t", "--check", "true",
+    ]);
+    assert_ne!(o.code, 0);
 }
 
 #[test]
