@@ -275,10 +275,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
             }),
             kinds::SESSION_STARTED => {
                 let sv = &p["session"];
-                sessions.insert(
-                    s(sv, "id"),
-                    (s(sv, "scope"), s(sv, "model"), e.at),
-                );
+                sessions.insert(s(sv, "id"), (s(sv, "scope"), s(sv, "model"), e.at));
             }
             kinds::SESSION_ENDED if inside => {
                 if let Some(reason) = abnormal(p["reason"].as_str().unwrap_or("")) {
@@ -336,9 +333,15 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
             verified_set.contains(&scope),
             &scope,
         );
-        let question = esc["question"].as_str().map(str::to_string).unwrap_or_else(|| {
-            format!("是否执行副作用 {kind}（{}）？", target.as_deref().unwrap_or("无目标"))
-        });
+        let question = esc["question"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "是否执行副作用 {kind}（{}）？",
+                    target.as_deref().unwrap_or("无目标")
+                )
+            });
         pending.push(Pending {
             effect: id,
             scope,
@@ -379,7 +382,10 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         })
         .collect();
     let with_usage = per_session.iter().filter(|x| x.usage.is_some()).count();
-    let with_cost = per_session.iter().filter(|x| x.cost_cents.is_some()).count();
+    let with_cost = per_session
+        .iter()
+        .filter(|x| x.cost_cents.is_some())
+        .count();
     let total = (with_usage > 0).then(|| {
         let mut t = Usage::default();
         for x in per_session.iter().filter_map(|x| x.usage.as_ref()) {
@@ -387,8 +393,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         }
         t
     });
-    let cost_total =
-        (with_cost > 0).then(|| per_session.iter().filter_map(|x| x.cost_cents).sum());
+    let cost_total = (with_cost > 0).then(|| per_session.iter().filter_map(|x| x.cost_cents).sum());
     let spend = Spend {
         sessions: per_session.len(),
         with_usage,
@@ -487,7 +492,13 @@ fn spend_line(sp: &Spend) -> String {
             match sp.cost_cents {
                 None => s.push_str("；美元成本拿不到"),
                 Some(c) if sp.with_cost < sp.sessions => {
-                    let _ = write!(s, "；{}（{}/{} 个会话有成本）", dollars(c), sp.with_cost, sp.sessions);
+                    let _ = write!(
+                        s,
+                        "；{}（{}/{} 个会话有成本）",
+                        dollars(c),
+                        sp.with_cost,
+                        sp.sessions
+                    );
                 }
                 Some(c) => {
                     let _ = write!(s, "；{}", dollars(c));
@@ -515,6 +526,26 @@ fn short(sha: &str) -> &str {
 
 // ------------------------------------------------------------------ 渲染
 
+/// 每个列表最多显示的条数，保证一份周简报在一屏半以内；多出的给一句话。
+const LIST_CAP: usize = 10;
+
+/// 带记号的一行：记号上色，ID 按同列表最宽的补齐。
+fn marked(st: &Style, m: Mark, id: &str, idw: usize, title: &str, right: &str) -> String {
+    let plain = format!("{} {}", m.symbol(), crate::style::pad(id, idw));
+    let row = st.row(0, &plain, title, right);
+    row.replacen(m.symbol(), &st.mark(m), 1)
+}
+
+fn more(h: &mut String, st: &Style, total: usize, cmd: &str) {
+    if total > LIST_CAP {
+        let _ = writeln!(
+            h,
+            "{}",
+            st.dim(&format!("另有 {} 项未显示 · {cmd}", total - LIST_CAP))
+        );
+    }
+}
+
 /// 人看的简报（Markdown）。顶部三行是结论，其余按待拍板、完成项、被拒、打转与抢救、花费明细排。
 pub fn render(r: &Report, st: &Style) -> String {
     let mut h = String::new();
@@ -530,28 +561,39 @@ pub fn render(r: &Report, st: &Style) -> String {
     } else {
         let _ = writeln!(h, "{}", st.attention(&r.headline.asks));
     }
-    let _ = writeln!(h, "{}", st.dim(&format!("{} 简报 · {window}", "cadre")));
+    let _ = writeln!(h, "{}", st.dim(&format!("简报 · {window}")));
 
     let until = r.window.until;
+    let json_cmd = format!(
+        "cadre report --since {} --until {} --json",
+        r.window.since_iso, r.window.until_iso
+    );
+    let max_w = st.width;
     if !r.pending.is_empty() {
         let _ = writeln!(h, "\n## 待拍板\n");
-        for p in &r.pending {
-            let lead = format!("{} {}", st.mark(Mark::Attention), p.effect);
-            let lead_plain = format!("! {}", p.effect);
+        let idw = crate::style::max_width(r.pending.iter().map(|p| p.effect.as_str()));
+        for p in r.pending.iter().take(LIST_CAP) {
             let right = format!("{} · 等了 {}", p.scope, before(p.asked_at, until));
-            let row = st.row(0, &lead_plain, &p.question, &right);
-            let _ = writeln!(h, "{}", row.replacen(&lead_plain, &lead, 1));
-            let _ = writeln!(h, "  选项：{}", p.options.join(" / "));
-            let _ = writeln!(h, "  推荐：{}", p.recommendation);
-            let _ = writeln!(h, "  选错的代价：{}", p.cost_if_wrong);
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(st, Mark::Attention, &p.effect, idw, &p.question, &right)
+            );
+            for line in [
+                format!("选项：{}", p.options.join(" / ")),
+                format!("推荐：{}", p.recommendation),
+                format!("选错的代价：{}", p.cost_if_wrong),
+            ] {
+                let _ = writeln!(h, "  {}", crate::style::truncate(&line, max_w - 2));
+            }
         }
+        more(&mut h, st, r.pending.len(), &json_cmd);
     }
 
     if !r.verified.is_empty() {
         let _ = writeln!(h, "\n## 完成项与凭证\n");
-        for v in &r.verified {
-            let lead_plain = format!("✓ {}", v.commitment);
-            let lead = format!("{} {}", st.mark(Mark::Verified), v.commitment);
+        let idw = crate::style::max_width(r.verified.iter().map(|v| v.commitment.as_str()));
+        for v in r.verified.iter().take(LIST_CAP) {
             let mut right = vec![v.claim.clone()];
             if !v.sha.is_empty() {
                 right.push(short(&v.sha).to_string());
@@ -559,56 +601,90 @@ pub fn render(r: &Report, st: &Style) -> String {
             if !v.receipts.is_empty() {
                 right.push(v.receipts.join("、"));
             }
-            let row = st.row(0, &lead_plain, &v.title, &right.join(" · "));
-            let _ = writeln!(h, "{}", row.replacen(&lead_plain, &lead, 1));
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(
+                    st,
+                    Mark::Verified,
+                    &v.commitment,
+                    idw,
+                    &v.title,
+                    &right.join(" · ")
+                )
+            );
         }
+        more(&mut h, st, r.verified.len(), &json_cmd);
     }
 
     if !r.rejected.is_empty() {
         let _ = writeln!(h, "\n## 被拒的声明\n");
-        for x in &r.rejected {
-            let lead_plain = format!("✕ {}", x.commitment);
-            let lead = format!("{} {}", st.mark(Mark::Failed), x.commitment);
+        let idw = crate::style::max_width(r.rejected.iter().map(|x| x.commitment.as_str()));
+        for x in r.rejected.iter().take(LIST_CAP) {
             let mut right = vec![x.claim.clone()];
             if !x.sha.is_empty() {
                 right.push(short(&x.sha).to_string());
             }
-            let row = st.row(0, &lead_plain, &x.title, &right.join(" · "));
-            let _ = writeln!(h, "{}", row.replacen(&lead_plain, &lead, 1));
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(
+                    st,
+                    Mark::Failed,
+                    &x.commitment,
+                    idw,
+                    &x.title,
+                    &right.join(" · ")
+                )
+            );
             if let Some(f) = x.failures.first() {
-                let more = if x.failures.len() > 1 {
+                let extra = if x.failures.len() > 1 {
                     format!("（另有 {} 项）", x.failures.len() - 1)
                 } else {
                     String::new()
                 };
                 let first = f.lines().next().unwrap_or("");
-                let _ = writeln!(h, "  未过：{first}{more}");
+                let room = max_w.saturating_sub(2 + crate::style::width(&extra) + 6);
+                let line = format!("未过：{}{extra}", crate::style::truncate(first, room));
+                let _ = writeln!(h, "  {}", st.dim(&line));
             }
         }
+        more(&mut h, st, r.rejected.len(), &json_cmd);
     }
 
     if !r.loops.is_empty() || !r.salvages.is_empty() {
         let _ = writeln!(h, "\n## 打转与抢救\n");
-        for l in &r.loops {
-            let lead_plain = format!("! {}", l.scope);
-            let lead = format!("{} {}", st.mark(Mark::Attention), l.scope);
+        let idw = crate::style::max_width(
+            r.loops
+                .iter()
+                .map(|l| l.scope.as_str())
+                .chain(r.salvages.iter().map(|x| x.session.as_str())),
+        );
+        for l in r.loops.iter().take(LIST_CAP) {
             let title = format!("打转：同一个下一步连续 {} 次：{}", l.count, l.next_action);
-            let row = st.row(0, &lead_plain, &title, &l.session);
-            let _ = writeln!(h, "{}", row.replacen(&lead_plain, &lead, 1));
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(st, Mark::Attention, &l.scope, idw, &title, &l.session)
+            );
         }
-        for x in &r.salvages {
-            let lead_plain = format!("✕ {}", x.session);
-            let lead = format!("{} {}", st.mark(Mark::Failed), x.session);
-            let title = format!("{}，现场已交调度器抢救", x.reason);
-            let row = st.row(0, &lead_plain, &title, &x.scope);
-            let _ = writeln!(h, "{}", row.replacen(&lead_plain, &lead, 1));
+        more(&mut h, st, r.loops.len(), &json_cmd);
+        for x in r.salvages.iter().take(LIST_CAP) {
+            let title = format!("{}，现场交调度器抢救", x.reason);
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(st, Mark::Failed, &x.session, idw, &title, &x.scope)
+            );
         }
+        more(&mut h, st, r.salvages.len(), &json_cmd);
     }
 
-    if !r.spend.per_session.is_empty() {
+    // 一个会话都没有用量记录时，第二行已经说了拿不到，不再逐个列。
+    if r.spend.with_usage > 0 {
         let _ = writeln!(h, "\n## 花费明细\n");
         let w = crate::style::max_width(r.spend.per_session.iter().map(|x| x.session.as_str()));
-        for x in &r.spend.per_session {
+        for x in r.spend.per_session.iter().take(LIST_CAP) {
             let used = match (&x.usage, x.cost_cents) {
                 (None, _) => "用量拿不到".to_string(),
                 (Some(u), None) => format!("{}；美元成本拿不到", usage_text(u)),
@@ -626,6 +702,7 @@ pub fn render(r: &Report, st: &Style) -> String {
                 st.row(0, &crate::style::pad(&x.session, w), &used, &right)
             );
         }
+        more(&mut h, st, r.spend.per_session.len(), &json_cmd);
     }
     h
 }
@@ -651,12 +728,13 @@ pub fn parse_since(raw: &str, until: Timestamp) -> Option<Timestamp> {
     if let Some(ms) = parse_iso(raw) {
         return Some(ms);
     }
-    let (num, unit) = raw.split_at(raw.len().checked_sub(1)?);
+    let unit = raw.chars().last()?;
+    let num = &raw[..raw.len() - unit.len_utf8()];
     let n: i64 = num.parse().ok().filter(|n| *n >= 0)?;
     let unit_ms = match unit {
-        "d" => 86_400_000,
-        "h" => 3_600_000,
-        "m" => 60_000,
+        'd' => 86_400_000,
+        'h' => 3_600_000,
+        'm' => 60_000,
         _ => return None,
     };
     Some(until - n.checked_mul(unit_ms)?)
@@ -666,8 +744,14 @@ pub fn parse_since(raw: &str, until: Timestamp) -> Option<Timestamp> {
 pub fn parse_iso(raw: &str) -> Option<Timestamp> {
     let raw = raw.trim().trim_end_matches('Z');
     let (date, time) = raw.split_once('T').unwrap_or((raw, "00:00:00"));
-    let d: Vec<i64> = date.split('-').map(|x| x.parse().ok()).collect::<Option<_>>()?;
-    let t: Vec<i64> = time.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let d: Vec<i64> = date
+        .split('-')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
+    let t: Vec<i64> = time
+        .split(':')
+        .map(|x| x.parse().ok())
+        .collect::<Option<_>>()?;
     let [y, mo, da] = d[..] else { return None };
     let (hh, mm, ss) = match t[..] {
         [hh, mm] => (hh, mm, 0),
@@ -723,28 +807,110 @@ mod tests {
             let n = v.len();
             v.push(ev(n, stream, kind, at, p));
         };
-        push("C-1", kinds::COMMITMENT_OPENED, 100, json!({"id":"C-1","title":"做完的"}));
-        push("C-2", kinds::COMMITMENT_OPENED, 100, json!({"id":"C-2","title":"被拒的"}));
-        push("S-1", kinds::SESSION_STARTED, 1_000, json!({"session":{"id":"S-1","scope":"C-1","model":"m1"}}));
-        push("S-2", kinds::SESSION_STARTED, 1_100, json!({"session":{"id":"S-2","scope":"C-2","model":"m2"}}));
-        push("C-1", kinds::CLAIM_SUBMITTED, 2_000, json!({"id":"L-1","commitment":"C-1","sha":"0123456789abcdef","receipts":["R-1","R-2"]}));
-        push("C-1", kinds::GATE_EVALUATED, 2_000, json!({"claim":"L-1","commitment":"C-1","gate":{"passed":true,"failures":[]}}));
-        push("C-1", kinds::COMMITMENT_VERIFIED, 2_000, json!({"id":"C-1","claim":"L-1"}));
-        push("C-2", kinds::CLAIM_SUBMITTED, 2_100, json!({"id":"L-2","commitment":"C-2","sha":"fedcba9876543210","receipts":[]}));
-        push("C-2", kinds::GATE_EVALUATED, 2_100, json!({"claim":"L-2","commitment":"C-2","gate":{"passed":false,"failures":["缺少凭证\n详情","第二项"]}}));
-        push("C-2", kinds::LOOP_DETECTED, 2_200, json!({"scope":"C-2","session":"S-2","count":3,"next_action":"补测试"}));
-        push("S-2", kinds::SESSION_ENDED, 2_300, json!({"id":"S-2","reason":"crashed"}));
-        push("S-1", SESSION_USAGE, 2_400, json!({"session":"S-1","input_tokens":12_345,"output_tokens":678,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":1.234}));
-        push("C-1", kinds::EFFECT_REQUESTED, 2_500, json!({"id":"E-1","scope":"C-1","request":{"kind":"git.merge","plugin":"p","target":"change/1"},"gate":"ask","gate_source":"default-table"}));
-        push("C-1", kinds::DECISION_ESCALATED, 2_500, json!({"effect":"E-1","question":"是否执行副作用 git.merge（change/1）？"}));
-        push("C-1", kinds::EFFECT_REQUESTED, 2_600, json!({"id":"E-2","scope":"C-1","request":{"kind":"change.open","plugin":"p"},"gate":"ask","gate_source":"default-table"}));
+        push(
+            "C-1",
+            kinds::COMMITMENT_OPENED,
+            100,
+            json!({"id":"C-1","title":"做完的"}),
+        );
+        push(
+            "C-2",
+            kinds::COMMITMENT_OPENED,
+            100,
+            json!({"id":"C-2","title":"被拒的"}),
+        );
+        push(
+            "S-1",
+            kinds::SESSION_STARTED,
+            1_000,
+            json!({"session":{"id":"S-1","scope":"C-1","model":"m1"}}),
+        );
+        push(
+            "S-2",
+            kinds::SESSION_STARTED,
+            1_100,
+            json!({"session":{"id":"S-2","scope":"C-2","model":"m2"}}),
+        );
+        push(
+            "C-1",
+            kinds::CLAIM_SUBMITTED,
+            2_000,
+            json!({"id":"L-1","commitment":"C-1","sha":"0123456789abcdef","receipts":["R-1","R-2"]}),
+        );
+        push(
+            "C-1",
+            kinds::GATE_EVALUATED,
+            2_000,
+            json!({"claim":"L-1","commitment":"C-1","gate":{"passed":true,"failures":[]}}),
+        );
+        push(
+            "C-1",
+            kinds::COMMITMENT_VERIFIED,
+            2_000,
+            json!({"id":"C-1","claim":"L-1"}),
+        );
+        push(
+            "C-2",
+            kinds::CLAIM_SUBMITTED,
+            2_100,
+            json!({"id":"L-2","commitment":"C-2","sha":"fedcba9876543210","receipts":[]}),
+        );
+        push(
+            "C-2",
+            kinds::GATE_EVALUATED,
+            2_100,
+            json!({"claim":"L-2","commitment":"C-2","gate":{"passed":false,"failures":["缺少凭证\n详情","第二项"]}}),
+        );
+        push(
+            "C-2",
+            kinds::LOOP_DETECTED,
+            2_200,
+            json!({"scope":"C-2","session":"S-2","count":3,"next_action":"补测试"}),
+        );
+        push(
+            "S-2",
+            kinds::SESSION_ENDED,
+            2_300,
+            json!({"id":"S-2","reason":"crashed"}),
+        );
+        push(
+            "S-1",
+            SESSION_USAGE,
+            2_400,
+            json!({"session":"S-1","input_tokens":12_345,"output_tokens":678,"cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":1.234}),
+        );
+        push(
+            "C-1",
+            kinds::EFFECT_REQUESTED,
+            2_500,
+            json!({"id":"E-1","scope":"C-1","request":{"kind":"git.merge","plugin":"p","target":"change/1"},"gate":"ask","gate_source":"default-table"}),
+        );
+        push(
+            "C-1",
+            kinds::DECISION_ESCALATED,
+            2_500,
+            json!({"effect":"E-1","question":"是否执行副作用 git.merge（change/1）？"}),
+        );
+        push(
+            "C-1",
+            kinds::EFFECT_REQUESTED,
+            2_600,
+            json!({"id":"E-2","scope":"C-1","request":{"kind":"change.open","plugin":"p"},"gate":"ask","gate_source":"default-table"}),
+        );
         push("C-1", kinds::EFFECT_EXECUTED, 2_700, json!({"id":"E-2"}));
         v
     }
 
     #[test]
     fn projects_every_section() {
-        let r = build(&ledger(), Window { since: 0, until: 10_000 }, iso);
+        let r = build(
+            &ledger(),
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
         assert_eq!(r.verified.len(), 1);
         assert_eq!(r.verified[0].receipts, vec!["R-1", "R-2"]);
         assert_eq!(r.verified[0].title, "做完的");
@@ -757,19 +923,37 @@ mod tests {
         assert_eq!(r.spend.with_usage, 1);
         assert_eq!(r.spend.cost_cents, Some(123));
         assert_eq!(r.headline.asks, "要你做：1 件事等你拍板");
-        assert!(r.headline.spend.contains("1/2 个有用量记录"), "{}", r.headline.spend);
+        assert!(
+            r.headline.spend.contains("1/2 个有用量记录"),
+            "{}",
+            r.headline.spend
+        );
         assert!(r.headline.spend.contains("$1.23（1/2 个会话有成本）"));
     }
 
     #[test]
     fn window_bounds_and_pending_survives_since() {
         // 起点在所有事件之后：只剩还挂着的待拍板。
-        let r = build(&ledger(), Window { since: 5_000, until: 10_000 }, iso);
+        let r = build(
+            &ledger(),
+            Window {
+                since: 5_000,
+                until: 10_000,
+            },
+            iso,
+        );
         assert_eq!(r.events_in_window, 0);
         assert!(r.verified.is_empty());
         assert_eq!(r.pending.len(), 1);
         // 终点在执行之前：E-2 仍待拍板。
-        let r = build(&ledger(), Window { since: 0, until: 2_650 }, iso);
+        let r = build(
+            &ledger(),
+            Window {
+                since: 0,
+                until: 2_650,
+            },
+            iso,
+        );
         assert_eq!(r.pending.len(), 2);
     }
 
@@ -777,24 +961,42 @@ mod tests {
     fn no_usage_says_unavailable_not_zero() {
         let mut l = ledger();
         l.retain(|e| e.kind != SESSION_USAGE);
-        let r = build(&l, Window { since: 0, until: 10_000 }, iso);
+        let r = build(
+            &l,
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
         assert_eq!(r.spend.usage, None);
         assert_eq!(r.spend.cost_cents, None);
         assert!(r.headline.spend.contains("拿不到"));
         let out = render(&r, &Style::plain(80));
-        assert!(out.contains("用量拿不到"));
+        assert!(out.contains("token 和美元成本拿不到"));
+        assert!(!out.contains("## 花费明细"), "都拿不到时不逐个列：{out}");
     }
 
     #[test]
     fn empty_window_is_one_sentence() {
-        let r = build(&[], Window { since: 0, until: 10 }, iso);
+        let r = build(
+            &[],
+            Window {
+                since: 0,
+                until: 10,
+            },
+            iso,
+        );
         let out = render(&r, &Style::plain(80));
         assert_eq!(out.lines().count(), 1, "{out}");
     }
 
     #[test]
     fn render_is_deterministic_and_top_three_lines_answer() {
-        let w = Window { since: 0, until: 10_000 };
+        let w = Window {
+            since: 0,
+            until: 10_000,
+        };
         let a = render(&build(&ledger(), w, iso), &Style::plain(80));
         let b = render(&build(&ledger(), w, iso), &Style::plain(80));
         assert_eq!(a, b);
@@ -802,7 +1004,13 @@ mod tests {
         assert!(top[0].starts_with("进展："));
         assert!(top[1].starts_with("花费："));
         assert!(top[2].starts_with("! 要你做："));
-        let order = ["## 待拍板", "## 完成项与凭证", "## 被拒的声明", "## 打转与抢救", "## 花费明细"];
+        let order = [
+            "## 待拍板",
+            "## 完成项与凭证",
+            "## 被拒的声明",
+            "## 打转与抢救",
+            "## 花费明细",
+        ];
         let pos: Vec<usize> = order.iter().map(|s| a.find(s).expect(s)).collect();
         assert!(pos.windows(2).all(|p| p[0] < p[1]), "{a}");
     }
@@ -814,6 +1022,8 @@ mod tests {
         assert_eq!(parse_since("7d", 7 * 86_400_000), Some(0));
         assert_eq!(parse_since("2h", 7_200_000), Some(0));
         assert_eq!(parse_since("x", 0), None);
+        assert_eq!(parse_since("昨天", 0), None);
+        assert_eq!(parse_since("", 0), None);
         assert_eq!(parse_iso("2026-13-01"), None);
         assert_eq!(tokens(12_345), "1.2 万");
         assert_eq!(tokens(9_999), "9999");
