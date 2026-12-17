@@ -399,7 +399,7 @@ fn shift_cap_kill_without_remote_rescues_locally() -> Result<()> {
         "{subject}"
     );
     let body = rescue_message(&state, &commitment.id)?;
-    assert!(body.contains("没有远端"), "{body}");
+    assert!(body.contains("没有推送"), "{body}");
     state.config.max_concurrency = 1;
     state.config.shift_max = Duration::from_secs(60);
     redispatch_sees_work(&mut state, &project)
@@ -429,4 +429,225 @@ fn only_abnormal_endings_are_rescued() {
     }
     assert!(reason_label(&EndReason::Released).is_none());
     assert!(reason_label(&EndReason::Completed).is_none());
+}
+
+// ------------------------------------------------------------------ 审计 001 第 1、8、9 项
+
+fn messages(state: &DispatchState, commitment: &Id) -> Result<(Vec<String>, Vec<String>)> {
+    let (mut trusted, mut untrusted) = (Vec::new(), Vec::new());
+    for m in state.kernel.pending_messages(commitment)? {
+        match m.taint {
+            Taint::Trusted => trusted.push(m.body),
+            Taint::Untrusted { .. } => untrusted.push(m.body),
+        }
+    }
+    Ok((trusted, untrusted))
+}
+
+#[test]
+fn rescue_skips_secrets_and_big_files_and_runs_no_hooks() -> Result<()> {
+    let project = Project::new();
+    let hooks = project.root.join("hooks");
+    std::fs::create_dir_all(&hooks)?;
+    let marker = project.root.join("hook-ran");
+    for name in [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+    ] {
+        let path = hooks.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho {name} >> '{}'\necho 钩子输出 >&2\n",
+                marker.display()
+            ),
+        )?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    git(
+        &project.repo,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let (mut state, commitment) = fixture(
+        &project,
+        "echo wip > work.txt; echo SECRET=1 > .env; mkdir -p k; echo k > k/id_ed25519; \
+         head -c 6000000 /dev/zero > big.bin; exit 1",
+    )?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    let logs = drain(&mut state)?;
+    assert!(!marker.exists(), "抢救时不应执行任何钩子");
+    let files = git(
+        &project.repo,
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            &format!("refs/heads/{branch}"),
+        ],
+    );
+    assert_eq!(files, "work.txt");
+    // 没提交的文件原样留在目录里
+    for f in [".env", "k/id_ed25519", "big.bin"] {
+        assert!(dir.join(f).exists(), "{f} {logs:?}");
+    }
+    let (trusted, untrusted) = messages(&state, &commitment.id)?;
+    assert_eq!(trusted.len(), 1, "{trusted:?}");
+    assert!(
+        trusted[0].contains("3 个文件") && trusted[0].contains("分支已释放"),
+        "{trusted:?}"
+    );
+    assert!(!trusted[0].contains(".env"), "文件名来自现场，不进可信正文");
+    assert_eq!(untrusted.len(), 1, "{untrusted:?}");
+    for f in [".env", "k/id_ed25519", "big.bin"] {
+        assert!(untrusted[0].contains(f), "{untrusted:?}");
+    }
+    redispatch_sees_work(&mut state, &project)
+}
+
+#[test]
+fn rescue_waits_for_whole_process_group() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(
+        &project,
+        r#"(sleep 30; echo late > child.txt) & echo $! > ../bg.pid; echo wip > work.txt; exit 1"#,
+    )?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    drain(&mut state)?;
+    // 主进程退出后，同组的后台子进程也必须已停，才轮到抢救。
+    let pid = std::fs::read_to_string(project.root.join("bg.pid"))?;
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()?
+        .success();
+    assert!(!alive, "后台子进程 {pid} 仍在运行");
+    assert!(!dir.exists());
+    let files = git(
+        &project.repo,
+        &[
+            "show",
+            "--name-only",
+            "--format=",
+            &format!("refs/heads/{branch}"),
+        ],
+    );
+    assert_eq!(files, "work.txt");
+    Ok(())
+}
+
+#[test]
+fn leftover_lock_fails_rescue_but_release_is_verified_and_git_output_untrusted() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(
+        &project,
+        r#"echo wip > work.txt; touch "$(git rev-parse --git-dir)/index.lock"; exit 1"#,
+    )?;
+    let branch = commitment.branch.clone().unwrap();
+    run_once(&mut state)?;
+    let (_, dir) = only_shift(&state);
+    drain(&mut state)?;
+    assert!(dir.join("work.txt").exists());
+    let lock = git(&dir, &["rev-parse", "--git-path", "index.lock"]);
+    assert!(dir.join(lock).exists(), "不应删锁");
+    assert!(sandbox::worktrees_on(&project.repo, &branch)?.is_empty());
+    let (trusted, untrusted) = messages(&state, &commitment.id)?;
+    assert_eq!(trusted.len(), 1, "{trusted:?}");
+    assert!(trusted[0].contains("抢救失败") && trusted[0].contains("分支已释放"));
+    assert!(
+        !trusted[0].contains("index.lock"),
+        "git 的输出不进可信正文：{trusted:?}"
+    );
+    assert!(
+        untrusted.iter().any(|b| b.contains("index.lock")),
+        "{untrusted:?}"
+    );
+    state.env.insert("CADRE_SCRIPT".into(), "true".into());
+    let logs = run_once(&mut state)?;
+    assert_eq!(state.shifts.len(), 1, "再派工失败：{logs:?}");
+    drain(&mut state)?;
+    Ok(())
+}
+
+#[test]
+fn failed_release_is_not_reported_as_released() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(
+        &project,
+        r#"echo wip > work.txt; g="$(git rev-parse --git-dir)"; touch "$g/index.lock" "$g/HEAD.lock"; exit 1"#,
+    )?;
+    run_once(&mut state)?;
+    drain(&mut state)?;
+    let (trusted, _) = messages(&state, &commitment.id)?;
+    assert_eq!(trusted.len(), 1, "{trusted:?}");
+    assert!(!trusted[0].contains("分支已释放"), "{trusted:?}");
+    assert!(trusted[0].contains("分支释放失败"), "{trusted:?}");
+    Ok(())
+}
+
+#[test]
+fn restarted_dispatcher_recovers_its_leftover_worktree() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "echo wip > work.txt; exit 1")?;
+    run_once(&mut state)?;
+    let (id, dir) = only_shift(&state);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.join("work.txt").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(state.config.poll_interval);
+    }
+    // 进程退出后、收尾前，调度器丢了进程内状态（真实重启时僵尸进程由 init 收走，这里手动等）；
+    // 账本随后记失租。
+    let mut shift = state.shifts.remove(&id).unwrap();
+    while shift.process.try_wait()?.is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(state.config.poll_interval);
+    }
+    drop(shift);
+    let config = state.config.clone();
+    let env = state.env.clone();
+    state.kernel.end_session(&id, EndReason::LeaseLost)?;
+    drop(state);
+    let mut state = DispatchState::new(config)?;
+    state.env = env;
+    state
+        .env
+        .insert("CADRE_SCRIPT".into(), "cat work.txt".into());
+    let logs = run_once(&mut state)?;
+    assert!(logs.iter().any(|l| l.contains("回收遗留")), "{logs:?}");
+    assert!(!dir.exists(), "{logs:?}");
+    let branch = commitment.branch.clone().unwrap();
+    let subject = git(&project.repo, &["log", "-1", "--format=%s", &branch]);
+    assert!(
+        subject.contains(id.as_str()) && subject.contains("失租"),
+        "{subject}"
+    );
+    assert_eq!(state.shifts.len(), 1, "再派工失败：{logs:?}");
+    let (next, _) = only_shift(&state);
+    drain(&mut state)?;
+    let log = std::fs::read_to_string(project.root.join(format!("{next}.log")))?;
+    assert_eq!(log.trim(), "wip");
+    Ok(())
+}
+
+#[test]
+fn recovery_leaves_foreign_worktrees_alone() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "true")?;
+    let branch = commitment.branch.clone().unwrap();
+    let foreign = project.root.parent().unwrap().join("别人的目录");
+    git(
+        &project.repo,
+        &["worktree", "add", "-b", &branch, foreign.to_str().unwrap()],
+    );
+    let logs = run_once(&mut state)?;
+    assert!(state.shifts.is_empty(), "{logs:?}");
+    assert!(foreign.exists());
+    assert!(logs.iter().any(|l| l.contains("不动它")), "{logs:?}");
+    Ok(())
 }

@@ -215,41 +215,75 @@ impl DispatchState {
     }
 
     fn cleanup(&mut self, id: &str, logs: &mut Vec<String>) {
-        let Some(shift) = self.shifts.remove(id) else {
+        let Some(mut shift) = self.shifts.remove(id) else {
             return;
         };
         let session = match self.kernel.session(id) {
             Ok(session) => session,
             Err(e) => {
                 logs.push(format!("读取 {id} 失败，{e}"));
-                cleanup(&shift.repo, &shift.sandbox, logs);
+                keep(&shift.sandbox, logs);
                 return;
             }
         };
+        // 抢救前确认整个进程组都已退出，否则抢救提交里可能混进之后的写入（审计 001 第 9 项）。
+        if let Err(e) = shift.process.ensure_group_stopped() {
+            logs.push(format!("{id} 无法确认进程组已退出，{e:#}，不抢救"));
+            let released = keep(&shift.sandbox, logs);
+            self.notify(
+                &session.scope,
+                format!(
+                    "上一班 {id} 结束后无法确认它的进程都已退出，没有抢救现场。改动留在 {}，{}；先确认没有进程在写再接手",
+                    shift.sandbox.workdir.display(),
+                    released_phrase(released)
+                ),
+                logs,
+            );
+            return;
+        }
+        let _ = std::fs::remove_file(pid_path(&self.config.work_root, id));
+        self.finish(&session, &shift.repo, &shift.sandbox, logs);
+    }
+
+    /// 会话已停：异常结束就抢救，正常结束就拆掉 worktree。
+    fn finish(&self, session: &Session, repo: &Path, sandbox: &Sandbox, logs: &mut Vec<String>) {
         match session.end_reason.as_ref().and_then(reason_label) {
-            Some(reason) => self.salvage(&session, reason, &shift, logs),
-            None => cleanup(&shift.repo, &shift.sandbox, logs),
+            Some(reason) => self.salvage(session, reason, repo, sandbox, logs),
+            None => cleanup(repo, sandbox, logs),
         }
     }
 
     /// 现场抢救（CON-8）：把现场在本地提交成抢救提交（不推送），拆掉 worktree，通知下一班。
-    /// 任何一步失败都保留目录、记日志，并释放分支。
-    fn salvage(&self, session: &Session, reason: &str, shift: &Shift, logs: &mut Vec<String>) {
+    /// 任何一步失败都保留目录、记日志，并尝试释放分支；只有核验通过才说已释放。
+    /// git 的错误输出和现场里的文件名来自会话，只进不可信消息。
+    fn salvage(
+        &self,
+        session: &Session,
+        reason: &str,
+        repo: &Path,
+        sandbox: &Sandbox,
+        logs: &mut Vec<String>,
+    ) {
         let id = &session.id;
-        let sandbox = &shift.sandbox;
         let message = format!("WIP（抢救）：{id} {reason}，未经验证");
         let rescued = match sandbox::rescue(sandbox, &message) {
-            Ok(None) => return cleanup(&shift.repo, sandbox, logs),
+            Ok(None) => return cleanup(repo, sandbox, logs),
             Ok(Some(rescued)) => rescued,
             Err(e) => {
                 logs.push(format!("{id} 现场抢救失败，{e:#}"));
-                keep(sandbox, logs);
+                let released = keep(sandbox, logs);
                 self.notify(
                     &session.scope,
                     format!(
-                        "上一班 {id} {reason}，现场抢救失败（{e:#}）。改动留在 {}，分支已释放；先看清旧目录再决定怎么接",
-                        sandbox.workdir.display()
+                        "上一班 {id} {reason}，现场抢救失败。改动留在 {}，{}；先看清旧目录再决定怎么接。git 的诊断输出见随附的不可信消息",
+                        sandbox.workdir.display(),
+                        released_phrase(released)
                     ),
+                    logs,
+                );
+                self.notify_untrusted(
+                    &session.scope,
+                    format!("抢救 {id} 时 git 的输出：{e:#}"),
                     logs,
                 );
                 return;
@@ -258,50 +292,82 @@ impl DispatchState {
         let what = if rescued.committed {
             format!("未提交的改动已提交为抢救提交 {}", rescued.sha)
         } else {
-            format!("未推送的提交已保全，分支头 {}", rescued.sha)
+            format!("现场已保全，分支头 {}", rescued.sha)
         };
-        let pushed = match &rescued.push {
-            Some(Ok(())) => {
-                logs.push(format!("{id} 已抢救并推送 {}", rescued.sha));
-                "，已推送".to_owned()
+        logs.push(format!("{id} 已抢救 {}，只在本地分支上", rescued.sha));
+        let mut tail = String::new();
+        if rescued.skipped.is_empty() {
+            if let Err(e) = sandbox::remove_rescued(repo, sandbox) {
+                logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
+                let released = keep(sandbox, logs);
+                tail = format!(
+                    "。旧目录保留在 {}，{}",
+                    sandbox.workdir.display(),
+                    released_phrase(released)
+                );
             }
-            None => {
-                logs.push(format!("{id} 已抢救 {}，没有远端", rescued.sha));
-                "，没有远端，只在本地分支上".to_owned()
-            }
-            Some(Err(e)) => {
-                logs.push(format!("{id} 已抢救 {}，推送失败，{e}", rescued.sha));
-                format!(
-                    "，推送失败（{e}），提交只在本地分支上，旧目录保留在 {}",
-                    sandbox.workdir.display()
-                )
-            }
-        };
-        if matches!(rescued.push, Some(Err(_))) {
-            keep(sandbox, logs);
-        } else if let Err(e) = sandbox::remove_rescued(&shift.repo, sandbox) {
-            logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
-            keep(sandbox, logs);
+        } else {
+            let released = keep(sandbox, logs);
+            tail = format!(
+                "。有 {} 个文件疑似凭据或超过 {} MiB，没有提交，留在旧目录 {}，{}；清单见随附的不可信消息",
+                rescued.skipped.len(),
+                sandbox::RESCUE_MAX_FILE_BYTES / (1024 * 1024),
+                sandbox.workdir.display(),
+                released_phrase(released)
+            );
+            let list: Vec<_> = rescued
+                .skipped
+                .iter()
+                .map(|s| format!("{}（{}）", s.path, s.why))
+                .collect();
+            self.notify_untrusted(
+                &session.scope,
+                format!("抢救 {id} 时未提交的文件：{}", list.join("、")),
+                logs,
+            );
         }
         self.notify(
             &session.scope,
             format!(
-                "上一班 {id} {reason}，{what}{pushed}。这些改动未经验证，先看清再决定沿用还是推倒"
+                "上一班 {id} {reason}，{what}，没有推送，只在本地分支上{tail}。这些改动未经验证，先看清再决定沿用还是推倒"
             ),
             logs,
         );
     }
 
+    fn notify_untrusted(&self, scope: &str, body: String, logs: &mut Vec<String>) {
+        self.send(
+            scope,
+            MessageKind::Fyi,
+            body,
+            Taint::Untrusted {
+                source: "git".into(),
+            },
+            logs,
+        );
+    }
+
     fn notify(&self, scope: &str, body: String, logs: &mut Vec<String>) {
+        self.send(scope, MessageKind::Actionable, body, Taint::Trusted, logs);
+    }
+
+    fn send(
+        &self,
+        scope: &str,
+        kind: MessageKind,
+        body: String,
+        taint: Taint,
+        logs: &mut Vec<String>,
+    ) {
         let sent = self.kernel.send_message(
             &Actor::Kernel {
                 component: "dispatch".into(),
             },
             NewMessage {
                 to: scope.into(),
-                kind: MessageKind::Actionable,
+                kind,
                 body,
-                taint: Taint::Trusted,
+                taint,
             },
             Default::default(),
         );
@@ -343,6 +409,7 @@ impl DispatchState {
             ensure!(self.env.contains_key("CADRE_SCRIPT"), "未指定 CADRE_SCRIPT");
         }
         let branch = commitment.branch.as_deref().context("承诺未指定分支")?;
+        self.recover(commitment, &repo, branch, logs)?;
         let base = sandbox::default_base(&repo)?;
         let mut sandbox = sandbox::provision_worktree(&repo, &self.config.work_root, branch, base)?;
         let (session, token) = match self.kernel.start_session(StartSession {
@@ -365,6 +432,12 @@ impl DispatchState {
                 return Err(e);
             }
         };
+        if let Err(e) = std::fs::write(
+            pid_path(&self.config.work_root, &session.id),
+            process.pid().to_string(),
+        ) {
+            logs.push(format!("记录 {} 的进程号失败，{e}", session.id));
+        }
         logs.push(format!(
             "{} 已派给 {}，进程 {}",
             commitment.id,
@@ -380,6 +453,84 @@ impl DispatchState {
                 started: Instant::now(),
             },
         );
+        Ok(())
+    }
+
+    /// 调度器重启后回收自己遗留的 worktree（审计 001 第 8 项）。只碰同时满足下列条件的目录：
+    /// 在本调度器的 work_root 下、目录名对应本承诺的某个会话、该会话在账本里已结束、
+    /// 记录的进程组已不存在、且不在本进程正在跑的班次里。然后按正常收尾走抢救或拆除。
+    /// 锁文件等导致失败时保留目录，不删锁。
+    fn recover(
+        &self,
+        commitment: &Commitment,
+        repo: &Path,
+        branch: &str,
+        logs: &mut Vec<String>,
+    ) -> Result<()> {
+        let prefix = format!("{}-", branch.replace('/', "-"));
+        for dir in sandbox::worktrees_on(repo, branch)? {
+            let id = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(&prefix))
+                .map(str::to_owned);
+            // git 给的是解析过符号链接的路径，两边都规范化后再比。
+            let owned = match (
+                dir.parent().map(std::fs::canonicalize),
+                std::fs::canonicalize(&self.config.work_root),
+            ) {
+                (Some(Ok(parent)), Ok(root)) => parent == root,
+                _ => false,
+            };
+            let Some(id) = id.filter(|_| owned) else {
+                logs.push(format!(
+                    "分支 {branch} 被 {} 占用，不是本调度器的 worktree，不动它",
+                    dir.display()
+                ));
+                continue;
+            };
+            if self.shifts.contains_key(id.as_str()) {
+                continue;
+            }
+            let Ok(session) = self.kernel.session(&id) else {
+                logs.push(format!("{} 对不上账本里的会话，不动它", dir.display()));
+                continue;
+            };
+            if session.scope != commitment.id || session.status == SessionStatus::Running {
+                logs.push(format!(
+                    "{} 属于 {}（{:?}），不回收",
+                    dir.display(),
+                    session.id,
+                    session.status
+                ));
+                continue;
+            }
+            let pid_file = pid_path(&self.config.work_root, &id);
+            let pid = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|p| p.trim().parse::<u32>().ok());
+            let Some(pid) = pid else {
+                logs.push(format!(
+                    "{} 没有进程号记录，无法确认进程已停，不回收 {}",
+                    session.id,
+                    dir.display()
+                ));
+                continue;
+            };
+            #[cfg(unix)]
+            if !matches!(crate::group_alive(pid), Ok(false)) {
+                logs.push(format!(
+                    "{} 的进程组 {pid} 可能仍在运行，不回收 {}",
+                    session.id,
+                    dir.display()
+                ));
+                continue;
+            }
+            logs.push(format!("回收遗留的 {}（{}）", dir.display(), session.id));
+            let sandbox = sandbox::adopt(repo, dir, branch)?;
+            self.finish(&session, repo, &sandbox, logs);
+            let _ = std::fs::remove_file(pid_file);
+        }
         Ok(())
     }
 
@@ -427,15 +578,34 @@ fn cleanup(repo: &Path, sandbox: &Sandbox, logs: &mut Vec<String>) {
 }
 
 /// 目录要保留时，至少让它不再占着分支，承诺才能再派工。
-fn keep(sandbox: &Sandbox, logs: &mut Vec<String>) {
+/// 返回是否核验到分支已释放。
+fn keep(sandbox: &Sandbox, logs: &mut Vec<String>) -> bool {
     match sandbox::release_branch(sandbox) {
-        Ok(()) => logs.push(format!(
-            "{} 已切到 detached，分支 {} 已释放",
-            sandbox.workdir.display(),
-            sandbox.branch
-        )),
-        Err(e) => logs.push(format!("释放分支 {} 失败，{e:#}", sandbox.branch)),
+        Ok(()) => {
+            logs.push(format!(
+                "{} 已切到 detached，分支 {} 已释放",
+                sandbox.workdir.display(),
+                sandbox.branch
+            ));
+            true
+        }
+        Err(e) => {
+            logs.push(format!("释放分支 {} 失败，{e:#}", sandbox.branch));
+            false
+        }
     }
+}
+
+fn released_phrase(released: bool) -> &'static str {
+    if released {
+        "分支已释放"
+    } else {
+        "分支释放失败，仍被旧目录占用，需要人工处理"
+    }
+}
+
+fn pid_path(root: &Path, session: &str) -> PathBuf {
+    root.join(format!("{session}.pid"))
 }
 
 /// 需要现场抢救的结束原因及其说法；正常交班返回 None。
