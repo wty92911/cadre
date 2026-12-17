@@ -190,7 +190,7 @@ fn abnormal(reason: &str) -> Option<&'static str> {
 
 /// 待拍板的推荐和选错的代价。事件里带了就用事件的，否则按副作用类型给。
 fn advice(kind: &str, gate_source: &str, verified: bool, scope: &str) -> (String, String) {
-    let recommendation = if gate_source == "ownership-unknown" {
+    let recommendation = if gate_source.ends_with("ownership-unknown") {
         "先核对目标是不是 cadre 建的，确认后再批准".to_string()
     } else if verified {
         format!("批准，{scope} 已过闸门")
@@ -224,6 +224,9 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     let mut questions: HashMap<String, &Value> = HashMap::new();
     // 负责人的答复：副作用 → (批准？, 时间)。拒绝的移除，批准未执行的另列。
     let mut answered: HashMap<String, (bool, Timestamp)> = HashMap::new();
+    // 自动放行的申请：执行前重新核验转成 ask 的，也要进待拍板（审计 003 H1）。
+    let mut auto: HashMap<String, &Event> = HashMap::new();
+    let mut regated: HashMap<String, String> = HashMap::new();
 
     let mut verified = Vec::new();
     let mut rejected = Vec::new();
@@ -324,6 +327,20 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
                 };
             }
             kinds::EFFECT_REQUESTED if p["gate"] == "ask" => effects.push(e),
+            kinds::EFFECT_REQUESTED => {
+                auto.insert(s(p, "id"), e);
+            }
+            kinds::EFFECT_RECHECKED => {
+                let id = s(p, "id");
+                if p["gate"] == "ask"
+                    && let Some(req) = auto.get(&id)
+                {
+                    effects.push(req);
+                    regated.insert(id, format!("recheck:{}", s(p, "gate_source")));
+                } else {
+                    settled.insert(id);
+                }
+            }
             kinds::DECISION_ESCALATED => {
                 questions.insert(s(p, "effect"), p);
             }
@@ -369,12 +386,11 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
             None => {}
         }
         let esc = questions.get(&id).copied().unwrap_or(&Value::Null);
-        let (rec, cost) = advice(
-            &kind,
-            p["gate_source"].as_str().unwrap_or(""),
-            verified_set.contains(&scope),
-            &scope,
-        );
+        let gate_source = regated
+            .get(&id)
+            .map(String::as_str)
+            .unwrap_or_else(|| p["gate_source"].as_str().unwrap_or(""));
+        let (rec, cost) = advice(&kind, gate_source, verified_set.contains(&scope), &scope);
         let question = esc["question"]
             .as_str()
             .map(str::to_string)
@@ -990,6 +1006,39 @@ mod tests {
             r.headline.spend,
             "花费：2 个会话；$1.23；输入 1.2 万、输出 678、缓存读 0、缓存写 0 token；1 个会话拿不到用量，没算进去"
         );
+    }
+
+    #[test]
+    fn rechecked_auto_effect_is_pending() {
+        // 审计 003 H1：自动放行的申请执行前重新核验转成 ask，简报里要列为待拍板；转成 deny 的不列。
+        let mut v = ledger();
+        for (n, (id, gate)) in [("E-3", "ask"), ("E-4", "deny")].into_iter().enumerate() {
+            v.push(ev(
+                100 + n,
+                "C-1",
+                kinds::EFFECT_REQUESTED,
+                3_000,
+                json!({"id":id,"scope":"C-1","request":{"kind":"change.comment","plugin":"p","target":"change/7"},"gate":"act","gate_source":"default-table"}),
+            ));
+            v.push(ev(
+                110 + n,
+                "C-1",
+                kinds::EFFECT_RECHECKED,
+                3_100,
+                json!({"id":id,"gate":gate,"gate_source":"ownership-unknown"}),
+            ));
+        }
+        let r = build(
+            &v,
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
+        let ids: Vec<&str> = r.pending.iter().map(|p| p.effect.as_str()).collect();
+        assert_eq!(ids, vec!["E-1", "E-3"]);
+        assert!(r.pending[1].recommendation.contains("核对目标"));
     }
 
     #[test]

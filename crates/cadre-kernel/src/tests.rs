@@ -2264,3 +2264,75 @@ fn n2_unregistered_plugin_principal_events_are_untrusted() {
     let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
     assert_eq!(st.record.gate_source, "ownership-unknown");
 }
+
+#[test]
+fn h1_auto_approval_is_rechecked_against_current_config() {
+    // 审计 003 H1：自动放行的依据在执行前按当前配置重新核验。
+    let (k, _) = setup();
+    let g = goal(&k);
+    let r = "plat://changes/7";
+    observe(
+        &k,
+        &plat_trust(true, &["owner"]),
+        &g.id,
+        vec![watch("c1", ExternalKind::ChangeOpened, r, "owner")],
+    );
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.status, EffectStatus::Approved);
+    assert_eq!(st.authority, Some(EffectAuthority::Auto));
+    // 依据仍成立：原样放行，不落新事件。
+    let before = k.events(Some(&g.id), None, 10_000).unwrap().len();
+    let ok = k.authorize_effect(&st.record.id).unwrap();
+    assert_eq!(ok.status, EffectStatus::Approved);
+    assert_eq!(k.events(Some(&g.id), None, 10_000).unwrap().len(), before);
+    // 插件不再是可证明账号：转待拍板，原申请不改写。
+    k.set_plugin_trust(plat_trust(false, &["owner"]));
+    let re = k.authorize_effect(&st.record.id).unwrap();
+    assert_eq!(re.status, EffectStatus::AwaitingPrincipal);
+    assert_eq!(re.record.gate_source, "recheck:ownership-unknown");
+    assert_eq!(k.effect(&st.record.id).unwrap(), re);
+    assert!(
+        k.record_effect_executed(
+            &st.record.id,
+            EffectOutcome {
+                external_ref: None,
+                detail: serde_json::Value::Null,
+            },
+        )
+        .is_err()
+    );
+    // 负责人批准后：只看批准，不再因归属不明拦下。
+    k.approve_effect(&st.record.id, None).unwrap();
+    let ok = k.authorize_effect(&st.record.id).unwrap();
+    assert_eq!(ok.status, EffectStatus::Approved);
+    assert_eq!(ok.authority, Some(EffectAuthority::Principal));
+    k.verify_chain().unwrap();
+    k.rebuild_projections().unwrap();
+}
+
+#[test]
+fn h1_recheck_denies_when_target_kind_now_mismatches() {
+    // 申请之后账本里才知道目标是议题：自动放行的 change.comment 执行前被拒。
+    let (k, _) = setup();
+    let g = goal(&k);
+    let trust = plat_trust(true, &["owner"]);
+    let r = "plat://things/9";
+    observe(
+        &k,
+        &trust,
+        &g.id,
+        vec![watch("c1", ExternalKind::ChangeOpened, r, "owner")],
+    );
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeComment, r);
+    assert_eq!(st.status, EffectStatus::Approved);
+    observe(
+        &k,
+        &trust,
+        &g.id,
+        vec![watch("i1", ExternalKind::IssueOpened, r, "owner")],
+    );
+    let re = k.authorize_effect(&st.record.id).unwrap();
+    assert_eq!(re.status, EffectStatus::Denied);
+    assert_eq!(re.record.gate_source, "recheck:target-kind-mismatch");
+    assert!(k.awaiting_effects().unwrap().is_empty());
+}

@@ -275,6 +275,39 @@ pub struct EffectState {
     pub status: EffectStatus,
     #[serde(default)]
     pub outcome: Option<EffectOutcome>,
+    /// 能执行的依据：守门自动放行，还是负责人批准（审计 003 H1）。
+    /// 只有 `Approved` 及其之后的状态才有；待拍板、被拒时为 None。
+    #[serde(default)]
+    pub authority: Option<EffectAuthority>,
+}
+
+/// 副作用能执行的依据（审计 003 H1）。两者在账本里来源不同：
+/// 自动放行来自 `effect.requested` 的门级（act / act_and_log），执行前要按当前配置重新核验；
+/// 负责人批准来自 `effect.approved`，只对这一个副作用有效。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectAuthority {
+    /// 守门结果为 act / act_and_log，自动放行。
+    Auto,
+    /// 负责人明确批准。
+    Principal,
+}
+
+impl EffectAuthority {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Principal => "principal",
+        }
+    }
+
+    /// 给人看的说法。
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "自动放行",
+            Self::Principal => "负责人批准",
+        }
+    }
 }
 
 /// 插件 `effect.execute` 的结果。

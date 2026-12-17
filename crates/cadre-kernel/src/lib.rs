@@ -1242,6 +1242,21 @@ impl Kernel {
         self.read(store::verify_chain)
     }
 
+    /// 只给测试用（feature `legacy-ledger`）：绕过所有规则直接追加一条事件，
+    /// 用来复现旧版本写下的账本。哈希链照常接上。
+    #[cfg(feature = "legacy-ledger")]
+    #[doc(hidden)]
+    pub fn append_legacy_event(
+        &self,
+        stream: &str,
+        kind: &'static str,
+        actor: &Actor,
+        taint: Taint,
+        payload: serde_json::Value,
+    ) -> Result<Event> {
+        self.write(|cx| cx.emit(store::Draft::new(stream, kind, actor, payload).taint(taint)))
+    }
+
     /// 清空投影表，从 events 重放重建。结果与增量维护的投影一致。
     pub fn rebuild_projections(&self) -> Result<()> {
         self.write(|cx| projection::rebuild(cx.conn))

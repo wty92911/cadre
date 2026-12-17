@@ -70,10 +70,24 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
         .collect();
     for st in mine.iter().filter(|e| e.status == EffectStatus::Approved) {
         match host.execute_approved(kernel, &st.record.id) {
-            Ok(done) => logs.push(format!(
-                "{} {} 已执行{}",
+            Ok(done) if done.status == EffectStatus::AwaitingPrincipal => logs.push(format!(
+                "! {} {} 自动放行的依据已失效（{}），转待拍板：cadre show {}",
                 done.record.id,
                 done.record.request.kind.as_str(),
+                done.record.gate_source,
+                done.record.id
+            )),
+            Ok(done) if done.status == EffectStatus::Denied => logs.push(format!(
+                "{} {} 按当前配置不允许执行（{}），已拒绝",
+                done.record.id,
+                done.record.request.kind.as_str(),
+                done.record.gate_source
+            )),
+            Ok(done) => logs.push(format!(
+                "{} {} 已执行（{}）{}",
+                done.record.id,
+                done.record.request.kind.as_str(),
+                done.authority.map_or("?", |a| a.label()),
                 done.outcome
                     .as_ref()
                     .and_then(|o| o.external_ref.as_deref())

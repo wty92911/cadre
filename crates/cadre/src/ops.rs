@@ -1735,6 +1735,14 @@ fn effect_detail(st: &Style, h: &mut String, e: &Value, id: &str) -> Vec<String>
         "门级",
         &format!("{}（{}）", str_of(&r["gate"]), str_of(&r["gate_source"])),
     );
+    if let Some(a) = e["authority"].as_str() {
+        let label = match a {
+            "principal" => "负责人批准",
+            "auto" => "自动放行（执行前按当前配置重新核验）",
+            other => other,
+        };
+        labeled(h, "授权", label);
+    }
     labeled(h, "目标", r["request"]["target"].as_str().unwrap_or("无"));
     labeled(h, "参数", &r["request"]["params"].to_string());
     if let Some(ext) = e["outcome"]["external_ref"].as_str() {
