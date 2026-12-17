@@ -412,6 +412,8 @@ impl DispatchState {
             model: self.config.model.clone(),
             prompt: prompt(&packet.markdown, self.config.shift_max),
             env,
+            // 白名单从负责人的仓库读，不从会话分支读：会话改不了自己的白名单。
+            allow: crate::Allowlist::load(repo)?,
             log_path: self.config.work_root.join(format!("{}.log", session.id)),
         })
     }

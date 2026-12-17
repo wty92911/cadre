@@ -149,7 +149,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
    - 取目标的 `project` 作为仓库；没有就跳过并记日志；
    - 开沙箱，`start_session(Operator)`，编译交接包（带上会话 ID），把交接包里的消息标为已消费；
    - 拼提示词：交接包，加"使用说明"——环境变量、命令速查、班次时长（"你有 N 分钟，到时前写检查点并 `cadre release`"）、"做完后先推送分支，再 `cadre claim`，再 `cadre release`"；
-   - 设置环境变量：`CADRE_SESSION_TOKEN`、`CADRE_DB`，`CADRE_SHIFT_DEADLINE`（本班截止时间 = 派班时刻 + `shift_max`，毫秒 Unix 时间戳，不含宽限；describe 用它算班次剩余分钟，缺省或格式不对时只提示、不报错），以及 PATH 前加 cadre 二进制所在目录；
+   - 设置环境变量：`CADRE_SESSION_TOKEN`、`CADRE_DB`，`CADRE_SHIFT_DEADLINE`（本班截止时间 = 派班时刻 + `shift_max`，毫秒 Unix 时间戳，不含宽限；describe 用它算班次剩余分钟，缺省或格式不对时只提示、不报错），以及 PATH 前加 cadre 二进制所在目录；父进程的其他变量按受信模式过渡护栏的白名单过滤，MCP 只挂 cadre 和白名单点名的服务（[协议 §7](04-protocol.md#受信模式的过渡护栏aut-6)，M1 加入）；
    - 启动运行器。
 - `DispatchState` 只在内存里保存进程句柄。调度器重启后，旧会话靠租约过期收回。
 
