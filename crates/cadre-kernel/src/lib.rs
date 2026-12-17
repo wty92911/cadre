@@ -10,6 +10,7 @@
 
 pub mod exec;
 mod external;
+mod wiring;
 mod gate;
 mod projection;
 mod query;
@@ -25,6 +26,7 @@ use cadre_types::*;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::json;
 
+pub use wiring::{RoutedPoll, Wake};
 pub use exec::{ExecIo, ExecOutcome, Executor, ProcessExecutor};
 use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
 use query::{self as q, LeaseState, Scope};

@@ -57,6 +57,12 @@ pub(crate) struct CommitmentUpdated {
     pub id: Id,
     #[serde(default)]
     pub status: Option<CommitmentStatus>,
+    /// 变更请求的外部引用（过闸门后内核申请的 change.open 执行结果）。投影不存，按事件查。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_ref: Option<String>,
+    /// 为什么改（例如评审要求修改而重开）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 fn payload<T: DeserializeOwned>(e: &Event) -> Result<T> {
