@@ -91,9 +91,25 @@ impl Kernel {
                 }
                 Ok(owner)
             })?;
+            // VER-10 按每个变更本批的最终 head 判断（审计 004 B2）：同批里先变后变回验收提交不重开。
+            let mut final_head: std::collections::HashMap<&str, &str> = Default::default();
+            for (ev, event) in &recorded {
+                if matches!(
+                    ev.kind,
+                    ExternalKind::ChangeOpened | ExternalKind::ChangeUpdated
+                ) && let Some(h) = nonempty(ev.head_sha.as_deref())
+                {
+                    final_head.insert(event.stream.as_str(), h);
+                }
+            }
             let mut wakes = Vec::new();
             for (ev, event) in &recorded {
-                wakes.push(wake(cx, &event.stream, ev, event)?);
+                let superseded = nonempty(ev.head_sha.as_deref()).is_some_and(|h| {
+                    final_head
+                        .get(event.stream.as_str())
+                        .is_some_and(|f| *f != h)
+                });
+                wakes.push(wake(cx, &event.stream, ev, event, superseded)?);
             }
             Ok(RoutedPoll {
                 recorded: recorded.into_iter().map(|(_, e)| e).collect(),
@@ -307,7 +323,14 @@ impl Kernel {
 
 /// 落账之后唤醒承诺：要返工、或变更请求的 head 离开了验收提交，就重开并发 actionable 消息，
 /// 否则发 fyi。
-fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Result<Wake> {
+/// `superseded`：同批里这个变更后面还有别的 head，这条不做漂移判断。
+fn wake(
+    cx: &Ctx<'_>,
+    commitment: &str,
+    ev: &WatchEvent,
+    event: &Event,
+    superseded: bool,
+) -> Result<Wake> {
     let c = q::commitment(cx.conn, commitment)?;
     let rework = needs_rework(ev);
     let reopened = rework
@@ -322,7 +345,12 @@ fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Resul
         };
         reopen(cx, &c, reason, None, event)?;
     }
-    if !rework && let Some(drift) = head_drift(cx.conn, &c, ev)? {
+    let drift = if rework || superseded {
+        None
+    } else {
+        head_drift(cx.conn, &c, ev)?
+    };
+    if let Some(drift) = drift {
         let reason = format!(
             "变更请求的 head 变成了 {}，不是最近一次验收的提交 {}",
             shown_sha(&drift.head),
@@ -1206,6 +1234,27 @@ mod tests {
         assert!(p.wakes[0].reopened);
         assert_eq!(updates(&k, &c.id).len(), 2);
         assert_eq!(updates(&k, &c.id)[1]["drift_head"], "sha3");
+    }
+
+    #[test]
+    fn head_changed_and_back_in_one_batch_does_not_reopen() {
+        // 审计 004 B2：同批里先变成 sha2 再变回验收提交 sha1，按本批最终 head 判断，不重开。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let p = poll(
+            &k,
+            vec![
+                change_event("b1", ExternalKind::ChangeUpdated, "sha2"),
+                change_event("b2", ExternalKind::ChangeUpdated, "sha1"),
+            ],
+        );
+        assert!(p.wakes.iter().all(|w| !w.reopened), "{:?}", p.wakes);
+        assert_eq!(
+            k.commitment(&c.id).unwrap().status,
+            CommitmentStatus::Verified
+        );
+        assert!(updates(&k, &c.id).is_empty());
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
     }
 
     #[test]
