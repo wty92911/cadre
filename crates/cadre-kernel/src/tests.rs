@@ -1848,3 +1848,203 @@ fn audit10_process_executor_checks_ancestry() {
     assert!(ex.is_ancestor(dir.path(), &foreign, &b).is_err());
     assert!(ex.is_ancestor(dir.path(), "--help", &b).is_err());
 }
+
+// ------------------------------------------------- 审计 002 N1、N2：副作用目标的类型与负责人重新核验
+
+const PLUGIN: &str = "plat";
+
+fn plat_trust(attests: bool, principals: &[&str]) -> PluginTrust {
+    PluginTrust {
+        plugin: PLUGIN.into(),
+        principals: principals.iter().map(|p| p.to_string()).collect(),
+        attests_principal: attests,
+    }
+}
+
+fn watch(id: &str, kind: ExternalKind, r: &str, account: &str) -> WatchEvent {
+    WatchEvent {
+        id: id.into(),
+        kind,
+        external_ref: r.into(),
+        actor: ExternalActor {
+            account: account.into(),
+        },
+        body: None,
+        data: serde_json::Value::Null,
+        occurred_at: None,
+    }
+}
+
+fn observe(k: &Kernel, trust: &PluginTrust, stream: &str, evs: Vec<WatchEvent>) {
+    let cursor = k.watch_cursor(&trust.plugin).unwrap();
+    k.record_observations(
+        trust,
+        stream,
+        cursor.as_deref(),
+        PollResult {
+            events: evs,
+            cursor: None,
+        },
+    )
+    .unwrap();
+}
+
+fn ask_effect(k: &Kernel, scope: &str, kind: EffectKind, target: &str) -> EffectState {
+    k.request_effect(
+        &Actor::Kernel {
+            component: "test".into(),
+        },
+        scope,
+        EffectRequest {
+            kind,
+            plugin: PLUGIN.into(),
+            target: Some(target.into()),
+            params: serde_json::json!({}),
+        },
+    )
+    .unwrap()
+}
+
+/// 修复前的版本落账的"自报负责人"事件：可信、by_principal = true，没有 attested 字段。
+fn legacy_principal_event(k: &Kernel, stream: &str, kind: ExternalKind, r: &str) {
+    let ev = watch("legacy-1", kind, r, "owner");
+    let mut payload = serde_json::to_value(ObservedEvent {
+        source: PLUGIN.into(),
+        event: ev,
+        by_principal: true,
+        attested: false,
+        observed_at: 1,
+    })
+    .unwrap();
+    payload.as_object_mut().unwrap().remove("attested");
+    k.write(|cx| {
+        cx.emit(
+            store::Draft::new(
+                stream,
+                kinds::EXTERNAL_OBSERVED,
+                &Actor::Watcher {
+                    plugin: PLUGIN.into(),
+                },
+                payload,
+            )
+            .taint(Taint::Trusted),
+        )
+    })
+    .unwrap();
+}
+
+#[test]
+fn n1_change_effect_on_issue_target_is_denied() {
+    // 审计 002 N1：负责人在范围内开的议题，用 change.comment 去评论就绕过了 issue.comment 的审批。
+    let (k, _) = setup();
+    let g = goal(&k);
+    let trust = plat_trust(true, &["owner"]);
+    let issue = "plat://issues/3";
+    observe(
+        &k,
+        &trust,
+        &g.id,
+        vec![watch("i1", ExternalKind::IssueOpened, issue, "owner")],
+    );
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeComment, issue);
+    assert_ne!(st.status, EffectStatus::Approved, "{st:?}");
+    assert_eq!(st.status, EffectStatus::Denied);
+    assert_eq!(st.record.gate_source, "target-kind-mismatch");
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, issue);
+    assert_eq!(st.status, EffectStatus::Denied);
+    // 同一个议题用 issue.comment：照常进待拍板。
+    let st = ask_effect(&k, &g.id, EffectKind::IssueComment, issue);
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    assert_eq!(st.record.gate_source, "default-table");
+}
+
+#[test]
+fn n1_issue_effect_on_change_target_is_denied() {
+    // 反方向：cadre 开出的变更请求，不能当议题评论。
+    let (k, _) = setup();
+    let g = goal(&k);
+    let open = k
+        .request_effect(
+            &Actor::Principal,
+            &g.id,
+            EffectRequest {
+                kind: EffectKind::ChangeOpen,
+                plugin: PLUGIN.into(),
+                target: None,
+                params: serde_json::json!({}),
+            },
+        )
+        .unwrap();
+    k.record_effect_executed(
+        &open.record.id,
+        EffectOutcome {
+            external_ref: Some("plat://changes/8".into()),
+            detail: serde_json::Value::Null,
+        },
+    )
+    .unwrap();
+    let st = ask_effect(&k, &g.id, EffectKind::IssueComment, "plat://changes/8");
+    assert_eq!(st.status, EffectStatus::Denied);
+    assert_eq!(st.record.gate_source, "target-kind-mismatch");
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeComment, "plat://changes/8");
+    assert_eq!(st.status, EffectStatus::Approved);
+    assert_eq!(st.record.gate_source, "default-table");
+}
+
+#[test]
+fn n2_legacy_self_reported_principal_event_grants_nothing() {
+    // 审计 002 N2：修复前落账的自报负责人事件，新版本重放后照样让目标"登记过"。
+    let (k, _) = setup();
+    let g = goal(&k);
+    k.set_plugin_trust(plat_trust(true, &["owner"]));
+    legacy_principal_event(&k, &g.id, ExternalKind::ChangeOpened, "plat://changes/7");
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeComment, "plat://changes/7");
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal, "{st:?}");
+    assert_eq!(st.record.gate_source, "ownership-unknown");
+}
+
+#[test]
+fn n2_principal_event_is_rechecked_against_current_config() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let r = "plat://changes/7";
+    observe(
+        &k,
+        &plat_trust(true, &["owner"]),
+        &g.id,
+        vec![watch("c1", ExternalKind::ChangeOpened, r, "owner")],
+    );
+    // 落账时的配置下：登记过，按默认门级。
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.status, EffectStatus::Approved);
+    // 插件不再是可证明账号：不算。
+    k.set_plugin_trust(plat_trust(false, &["owner"]));
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.record.gate_source, "ownership-unknown");
+    // 账号不再是负责人：不算。
+    k.set_plugin_trust(plat_trust(true, &["someone-else"]));
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.record.gate_source, "ownership-unknown");
+    // 恢复配置：重新成立。
+    k.set_plugin_trust(plat_trust(true, &["owner"]));
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.status, EffectStatus::Approved);
+}
+
+#[test]
+fn n2_unregistered_plugin_principal_events_are_untrusted() {
+    // 新内核没登记任何插件配置时（例如别的进程打开账本），历史负责人事件一律不可信。
+    let (k, _) = setup();
+    let g = goal(&k);
+    let r = "plat://changes/7";
+    observe(
+        &k,
+        &plat_trust(true, &["owner"]),
+        &g.id,
+        vec![watch("c1", ExternalKind::ChangeOpened, r, "owner")],
+    );
+    // 内存账本没法换一个内核重开，直接清空登记模拟。
+    k.trust.lock().unwrap().clear();
+    let st = ask_effect(&k, &g.id, EffectKind::ChangeLabel, r);
+    assert_eq!(st.record.gate_source, "ownership-unknown");
+}

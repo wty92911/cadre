@@ -69,6 +69,7 @@ impl Kernel {
         expected_cursor: Option<&str>,
         poll: PollResult,
     ) -> Result<RoutedPoll> {
+        self.set_plugin_trust(trust.clone());
         self.write(|cx| {
             let plugin = trust.plugin.clone();
             let mut unrouted = 0;

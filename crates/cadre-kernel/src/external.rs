@@ -37,6 +37,7 @@ impl Kernel {
         expected_cursor: Option<&str>,
         poll: PollResult,
     ) -> Result<Vec<Event>> {
+        self.set_plugin_trust(trust.clone());
         self.write(|cx| {
             q::scope(cx.conn, stream)?;
             let routed = observe_batch(cx, trust, expected_cursor, poll, &mut |_, _| {
@@ -93,13 +94,22 @@ impl Kernel {
             return Err(invalid("副作用没有指定插件", "填上执行它的插件 ID"));
         }
         let default = request.kind.default_gate();
-        // 带目标的副作用要核对归属：不是 cadre 自己创建、也没在范围内登记过的对象，一律转 ask。
-        let (gate, gate_source) = match (request.target.as_deref(), default) {
-            (Some(target), GateLevel::Act | GateLevel::ActAndLog)
-                if !target_owned(cx.conn, scope, &request.plugin, target)? =>
-            {
-                (GateLevel::Ask, "ownership-unknown")
+        // 带目标的副作用要核对目标（审计 001 第 6 项、审计 002 N1）：
+        // - 账本里已知目标是另一种对象（比如拿议题的地址做 change.comment）：拒绝；
+        // - 不是 cadre 自己创建、也没在范围内由负责人登记过的同类对象：act / act_and_log 转 ask。
+        let (gate, gate_source) = match (request.target.as_deref(), request.kind.target_kind()) {
+            (_, _) if default == GateLevel::Deny => (default, "default-table"),
+            (Some(target), Some(want)) => {
+                let known = TargetFacts::collect(cx, scope, &request.plugin, target)?;
+                if known.kinds.iter().any(|k| *k != want) {
+                    (GateLevel::Deny, "target-kind-mismatch")
+                } else if default.executes() && !known.owned.contains(&want) {
+                    (GateLevel::Ask, "ownership-unknown")
+                } else {
+                    (default, "default-table")
+                }
             }
+            (Some(_), None) if default.executes() => (GateLevel::Ask, "ownership-unknown"),
             _ => (default, "default-table"),
         };
         let record = EffectRecord {
@@ -355,6 +365,7 @@ pub(crate) fn observe_batch(
             source: plugin.to_string(),
             event: ev.clone(),
             by_principal,
+            attested: trust.attests_principal,
             observed_at: cx.now,
         };
         let d = Draft::new(
@@ -379,51 +390,102 @@ fn plugin_text(plugin: &str) -> Taint {
     }
 }
 
-/// 目标 `target` 是否归本范围所有：同一插件在本范围或上级目标里执行过的副作用返回的外部引用
-/// （cadre 自己创建的），或同一插件在本范围或上级目标里落过账、由负责人可信地做过的外部事件
-/// 的外部引用（范围内登记过的）。
-fn target_owned(conn: &Connection, scope: &str, plugin: &str, target: &str) -> Result<bool> {
-    if target.trim().is_empty() {
-        return Ok(false);
-    }
-    let chain = q::scope_chain(conn, scope)?;
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT json_extract(payload, '$.id') FROM events
-             WHERE kind = ?1 AND json_extract(payload, '$.outcome.external_ref') = ?2",
-        )
-        .st()?;
-    let ids = stmt
-        .query_map(rusqlite::params![kinds::EFFECT_EXECUTED, target], |r| {
-            r.get::<_, String>(0)
-        })
-        .st()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .st()?;
-    for id in ids {
-        let st = effect_state(conn, &id)?;
-        if st.record.request.plugin == plugin && chain.contains(&st.record.scope) {
-            return Ok(true);
+/// 账本里关于一个副作用目标的已知事实（只看同一插件）。
+#[derive(Debug, Default)]
+struct TargetFacts {
+    /// 已知它是哪种对象：cadre 用 change.open 开出来的是变更请求；
+    /// 经重新核验的负责人事件按事件类型说明种类。
+    kinds: Vec<TargetKind>,
+    /// 在本范围或上级目标里归属成立的种类。
+    owned: Vec<TargetKind>,
+}
+
+impl TargetFacts {
+    fn collect(cx: &Ctx<'_>, scope: &str, plugin: &str, target: &str) -> Result<Self> {
+        let mut out = Self::default();
+        if target.trim().is_empty() {
+            return Ok(out);
         }
+        let conn = cx.conn;
+        let chain = q::scope_chain(conn, scope)?;
+        let add = |kind: TargetKind, in_chain: bool, out: &mut Self| {
+            if !out.kinds.contains(&kind) {
+                out.kinds.push(kind);
+            }
+            if in_chain && !out.owned.contains(&kind) {
+                out.owned.push(kind);
+            }
+        };
+        // cadre 自己创建的：同一插件执行 change.open 返回的外部引用。
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT json_extract(payload, '$.id') FROM events
+                 WHERE kind = ?1 AND json_extract(payload, '$.outcome.external_ref') = ?2",
+            )
+            .st()?;
+        let ids = stmt
+            .query_map(rusqlite::params![kinds::EFFECT_EXECUTED, target], |r| {
+                r.get::<_, String>(0)
+            })
+            .st()?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .st()?;
+        for id in ids {
+            let st = effect_state(conn, &id)?;
+            if st.record.request.plugin == plugin
+                && st.record.request.kind == EffectKind::ChangeOpen
+            {
+                add(
+                    TargetKind::Change,
+                    chain.contains(&st.record.scope),
+                    &mut out,
+                );
+            }
+        }
+        // 范围内登记过的：同一插件报来、按当前配置重新核验过的负责人事件。
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT stream, payload FROM events
+                 WHERE kind = ?1
+                   AND json_extract(payload, '$.source') = ?2
+                   AND json_extract(payload, '$.external_ref') = ?3",
+            )
+            .st()?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![kinds::EXTERNAL_OBSERVED, plugin, target],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .st()?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .st()?;
+        for (stream, payload) in rows {
+            let Ok(o) = serde_json::from_str::<ObservedEvent>(&payload) else {
+                continue;
+            };
+            if !principal_verified(&cx.trust, &o) {
+                continue;
+            }
+            if let Some(kind) = o.event.kind.target_kind() {
+                add(kind, chain.contains(&stream), &mut out);
+            }
+        }
+        Ok(out)
     }
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT stream FROM events
-             WHERE kind = ?1
-               AND json_extract(payload, '$.source') = ?2
-               AND json_extract(payload, '$.external_ref') = ?3
-               AND json_extract(payload, '$.by_principal') = 1",
-        )
-        .st()?;
-    let streams = stmt
-        .query_map(
-            rusqlite::params![kinds::EXTERNAL_OBSERVED, plugin, target],
-            |r| r.get::<_, String>(0),
-        )
-        .st()?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .st()?;
-    Ok(streams.iter().any(|s| chain.contains(s)))
+}
+
+/// 一条落账的外部事件现在还能不能当负责人动作用（审计 002 N2）。三条都要满足：
+/// 落账时就来自可证明账号的插件（`attested`，旧事件没有这个字段，一律不算）；
+/// 这个插件现在仍登记为可证明账号；账号现在仍在负责人账号里。
+/// 授权和投影用到负责人动作（ALN-5 关闭待拍板项、目标归属等）都要走这里，不能只看 `by_principal`。
+pub(crate) fn principal_verified(trust: &[PluginTrust], o: &ObservedEvent) -> bool {
+    o.by_principal
+        && o.attested
+        && trust.iter().any(|t| {
+            t.plugin == o.source
+                && t.attests_principal
+                && t.principals.iter().any(|p| p == &o.event.actor.account)
+        })
 }
 
 /// 从 `effect.*` 事件推出副作用状态。
