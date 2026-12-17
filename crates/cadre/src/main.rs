@@ -97,6 +97,7 @@ fn real_main() -> i32 {
                     once: a.once,
                     plugins: a.plugins,
                     no_dispatch: a.no_dispatch,
+                    halt_on_effect_error: a.halt_on_effect_error,
                 },
                 json,
             ),

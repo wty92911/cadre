@@ -1,14 +1,21 @@
 //! serve 里的一轮接线：每个插件轮询落账并唤醒承诺 → 给已验收的承诺申请下一步副作用 →
 //! 执行已过守门或已获批准的副作用 → 观察已执行的副作用。出错只记日志，下一轮重试。
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use cadre_kernel::Kernel;
 use cadre_types::*;
 
-use crate::{PluginConfig, PluginHost};
+use crate::{PluginConfig, PluginHost, RetryPolicy};
 
 /// realm 里配置的所有插件。
 pub struct Wiring {
     hosts: Vec<PluginHost>,
+    /// 任一副作用执行失败就停（`cadre serve --halt-on-effect-error`，审计 005 E5）。
+    halt_on_effect_error: bool,
+    /// 停下的原因。停下之后 [`Self::round`] 什么都不做。
+    halted: Option<String>,
 }
 
 impl Wiring {
@@ -18,7 +25,34 @@ impl Wiring {
             .into_iter()
             .map(PluginHost::start)
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { hosts })
+        Ok(Self {
+            hosts,
+            halt_on_effect_error: false,
+            halted: None,
+        })
+    }
+
+    /// 试运行用（审计 005 E5）：关闭自动重试；任一副作用执行失败，本轮立即停止后续的执行和观察，
+    /// 之后的轮次什么都不做，由调用方（serve）看 [`Self::halted`] 退出。
+    pub fn halt_on_effect_error(mut self) -> Self {
+        self.halt_on_effect_error = true;
+        for h in &mut self.hosts {
+            h.set_retry(RetryPolicy::none());
+        }
+        self
+    }
+
+    /// 退避等待的取消标志（serve 的 Ctrl-C）。
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        for h in &mut self.hosts {
+            h.set_cancel(cancel.clone());
+        }
+        self
+    }
+
+    /// 因副作用失败停下的原因；没停返回 `None`。
+    pub fn halted(&self) -> Option<&str> {
+        self.halted.as_deref()
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -28,17 +62,35 @@ impl Wiring {
     /// 跑一轮，返回人看的日志行。
     pub fn round(&mut self, kernel: &Kernel) -> Vec<String> {
         let mut logs = Vec::new();
+        if self.halted.is_some() {
+            return logs;
+        }
+        let halt = self.halt_on_effect_error;
         for host in &mut self.hosts {
             let id = host.id().to_string();
-            if let Err(e) = round_one(host, kernel, &mut logs) {
-                logs.push(format!("插件 {id} 本轮出错（下一轮重试）：{}", e.message));
+            match round_one(host, kernel, halt, &mut logs) {
+                Ok(Some(why)) => {
+                    logs.push(format!(
+                        "!! 副作用失败，按 --halt-on-effect-error 停止后续写入：{why}"
+                    ));
+                    self.halted = Some(why);
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => logs.push(format!("插件 {id} 本轮出错（下一轮重试）：{}", e.message)),
             }
         }
         logs
     }
 }
 
-fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> Result<()> {
+/// 跑一个插件的一轮。`halt` 时任一副作用执行失败就立即返回 `Some(原因)`，不再执行和观察后面的。
+fn round_one(
+    host: &mut PluginHost,
+    kernel: &Kernel,
+    halt: bool,
+    logs: &mut Vec<String>,
+) -> Result<Option<String>> {
     let id = host.id().to_string();
     let polled = host.poll_routed(kernel)?;
     for u in &polled.unrouted_records {
@@ -118,6 +170,14 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
             )),
             Err(e) => {
                 logs.push(format!("{} 执行失败：{}", st.record.id, e.message));
+                if halt {
+                    return Ok(Some(format!(
+                        "{} {} 执行失败：{}",
+                        st.record.id,
+                        st.record.request.kind.as_str(),
+                        e.message
+                    )));
+                }
                 // 合并被平台拒绝时内核可能已把承诺重开（head 离开了验收提交）。
                 let scope = &st.record.scope;
                 if was_verified
@@ -155,7 +215,7 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// 一条未路由记录给值守人看的一行（审计 005 E3）。

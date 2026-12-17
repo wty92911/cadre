@@ -34,7 +34,9 @@ def handle(method, params):
         return sorted(os.environ.keys())
     if method == "plugin.describe":
         return {"id": os.environ.get("FAKE_PLUGIN_ID", "fake"), "version": "0.1", "events": EVENTS,
-                "effects": EFFECTS, "credentials": ["FAKE_TOKEN"]}
+                "effects": EFFECTS, "credentials": ["FAKE_TOKEN"],
+                # 只有 change.open 声明可以安全重复（宿主重试测试）；change.comment 不声明。
+                "retry_safe": ["change.open"]}
     if method == "watch.poll":
         cursor = params.get("cursor")
         if cursor is None:
@@ -60,7 +62,8 @@ def handle(method, params):
         if LIMITED[eid] <= params["request"].get("params", {}).get("rate_limit_times", 0):
             with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
                 f.write("limited " + eid + "\n")
-            raise Limited()
+            p = params["request"].get("params", {})
+            raise Limited(p.get("rate_limit_retry_after", 0), p.get("rate_limit_reset"))
         with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
             f.write(params["request"]["kind"] + " " + params["id"] + "\n")
         return {"external_ref": "fake://effects/" + params["id"], "detail": {"ok": True}}
@@ -72,7 +75,10 @@ def handle(method, params):
 
 
 class Limited(Exception):
-    pass
+    def __init__(self, retry_after=0, reset=None):
+        super().__init__("限流")
+        self.retry_after = retry_after
+        self.reset = reset
 
 
 LIMITED = {}
@@ -83,8 +89,9 @@ for line in sys.stdin:
     req = json.loads(line)
     try:
         send({"jsonrpc": "2.0", "id": req["id"], "result": handle(req["method"], req.get("params") or {})})
-    except Limited:
+    except Limited as e:
+        data = {"kind": "rate_limited", "retry_after": e.retry_after, "reset": e.reset}
         send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32004, "message": "限流",
-              "data": {"kind": "rate_limited", "retry_after": 0}}})
+              "data": data}})
     except Exception as e:  # noqa: BLE001
         send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": str(e)}})

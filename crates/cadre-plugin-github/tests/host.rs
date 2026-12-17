@@ -643,6 +643,88 @@ fn h3_check_on_stale_head_is_not_routed() {
     assert_eq!(k.watch_cursor("github").unwrap().as_deref(), Some("c1"));
 }
 
+#[test]
+fn e2_checks_keep_platform_pr_link_and_do_not_rework_by_sha() {
+    // 审计 005 E2：同一 SHA 上，别的分支的 job（没有 PR 关联、没有分支）、关联 PR 99 的 job 和运行、
+    // 推到别的分支的运行都不重开 PR 7 的承诺；只有平台关联到 PR 7 的那条失败运行重开。
+    let dir = tempfile::tempdir().unwrap();
+    let (k, g) = kernel();
+    let c = verified_commitment(&k, &g, dir.path());
+    let sha = git(dir.path(), &["rev-parse", "HEAD"]);
+    let open = k
+        .request_effect(
+            &Actor::Principal,
+            &c,
+            EffectRequest {
+                kind: EffectKind::ChangeOpen,
+                plugin: "github".into(),
+                target: None,
+                params: json!({}),
+            },
+        )
+        .unwrap();
+    k.record_effect_executed(
+        &open.record.id,
+        EffectOutcome {
+            external_ref: Some("https://github.com/acme/widgets/pull/7".into()),
+            change: Some("acme/widgets#7".into()),
+            detail: json!({ "number": 7, "base": "main" }),
+        },
+    )
+    .unwrap();
+    let fixtures = tempfile::tempdir().unwrap();
+    let path = render_fixture("poll_attribution.json", fixtures.path(), &[&sha]);
+    let mut h = host_at(&path);
+    let polled = h.poll_routed(&k).unwrap();
+    let ids = observed_ids(&k, &c);
+    assert_eq!(
+        ids,
+        ["gh-event:4001", "gh-workflow-run:603:1"],
+        "{polled:?}"
+    );
+    assert_eq!(polled.unrouted, 4, "9101、9102、601、602 都不落到承诺上");
+    let reopened: Vec<&str> = polled
+        .wakes
+        .iter()
+        .filter(|w| w.reopened)
+        .map(|w| w.kind.as_str())
+        .collect();
+    assert_eq!(reopened, ["check.completed"]);
+    // 落账的那条带平台给的关联、来源分支和外部时间。
+    let run = k
+        .events(Some(&c), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == kinds::EXTERNAL_OBSERVED && e.payload["id"] == "gh-workflow-run:603:1")
+        .unwrap()
+        .payload;
+    assert_eq!(run["change"], "acme/widgets#7");
+    assert_eq!(run["data"]["branch"], "feature");
+    assert!(run["occurred_at"].as_i64().is_some(), "{run}");
+}
+
+fn host_at(path: &std::path::Path) -> PluginHost {
+    let env = vec![
+        ("GITHUB_TOKEN".to_string(), "tok".to_string()),
+        (
+            "CADRE_GITHUB_REPLAY".to_string(),
+            path.display().to_string(),
+        ),
+    ];
+    let args = ["--repo", "acme/widgets", "--principal", "owner"].map(String::from);
+    PluginHost::start(PluginConfig {
+        program: env!("CARGO_BIN_EXE_cadre-plugin-github").into(),
+        args: args.to_vec(),
+        env,
+        trust: PluginTrust {
+            plugin: "github".into(),
+            principals: vec!["owner".into()],
+            attests_principal: true,
+        },
+    })
+    .unwrap()
+}
+
 // ------------------------------------------------- 闭环演练（C-31）
 
 /// 渲染回放夹具：夹具里的提交写成 `@SHA1@` 这样的占位符（临时仓库每次生成的提交不同），

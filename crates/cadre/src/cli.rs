@@ -334,6 +334,9 @@ pub struct ServeArgs {
     /// 只轮询模式：只跑插件（轮询、开变更请求、执行已批准的副作用、观察），不派任何会话、不启动运行器
     #[arg(long)]
     pub no_dispatch: bool,
+    /// 任一副作用执行失败就停止后续写入并退出（关闭自动重试），供有人值守的试运行使用
+    #[arg(long)]
+    pub halt_on_effect_error: bool,
 }
 
 #[derive(Args, Debug)]

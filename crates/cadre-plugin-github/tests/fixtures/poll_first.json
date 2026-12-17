@@ -29,8 +29,8 @@
   {"request": {"method": "GET", "path": "/repos/acme/widgets/commits/aaa111/check-runs?per_page=100"},
    "response": {"status": 200, "headers": {}, "body": {"total_count": 2, "check_runs": [
        {"id": 9001, "name": "lint", "status": "completed", "conclusion": "failure", "head_sha": "aaa111",
-        "html_url": "https://github.com/acme/widgets/runs/9001", "app": {"slug": "github-actions"}, "completed_at": "2026-12-01T10:06:00Z"},
-       {"id": 9002, "name": "test", "status": "in_progress", "conclusion": null, "head_sha": "aaa111", "app": {"slug": "github-actions"}}
+        "html_url": "https://github.com/acme/widgets/runs/9001", "pull_requests": [{"number": 7, "url": "https://api.github.com/repos/acme/widgets/pulls/7"}], "app": {"slug": "github-actions"}, "completed_at": "2026-12-01T10:06:00Z"},
+       {"id": 9002, "name": "test", "status": "in_progress", "conclusion": null, "head_sha": "aaa111", "pull_requests": [{"number": 7, "url": "https://api.github.com/repos/acme/widgets/pulls/7"}], "app": {"slug": "github-actions"}}
      ]}}},
   {"request": {"method": "GET", "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100"},
    "response": {"status": 200, "headers": {}, "body": {"total_count": 1, "workflow_runs": [

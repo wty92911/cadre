@@ -226,17 +226,81 @@ impl Kernel {
         error: &str,
         kind: Option<&str>,
     ) -> Result<EffectState> {
+        self.record_effect_failed_detail(id, error, kind, serde_json::Value::Null)
+    }
+
+    /// 同 [`Self::record_effect_failed_as`]，另把插件给的结构化细节（例如合并失败后读回的实际字段、
+    /// 限流的下次允许时间，审计 005 E4、E5）记进 `effect.failed` 的 `detail`。细节来自插件，只供人核对。
+    pub fn record_effect_failed_detail(
+        &self,
+        id: &str,
+        error: &str,
+        kind: Option<&str>,
+        detail: serde_json::Value,
+    ) -> Result<EffectState> {
         let kind = kind.map(str::trim).filter(|k| !k.is_empty());
         self.write(|cx| {
-            let (st, failed) = Self::transition_event(
-                cx,
-                id,
-                kinds::EFFECT_FAILED,
-                EffectStatus::Failed,
-                |_| json!({ "id": id, "error": error, "kind": kind }),
-            )?;
+            let (st, failed) =
+                Self::transition_event(cx, id, kinds::EFFECT_FAILED, EffectStatus::Failed, |_| {
+                    let mut p = json!({ "id": id, "error": error, "kind": kind });
+                    if !detail.is_null() {
+                        p["detail"] = detail.clone();
+                    }
+                    p
+                })?;
             crate::wiring::after_effect_failed(cx, &st, kind, &failed)?;
             Ok(st)
+        })
+    }
+
+    /// 宿主执行一次失败、随后会退避重试同一申请（审计 005 E5）：落 `effect.attempt_failed`，
+    /// 不改副作用状态。`detail` 带插件给的类别、等待和下次允许执行的时间，供值守人逐次核对；
+    /// 宿主也按这些记录数已经重试过几次，重启后不从零开始。只对待执行（Approved）的副作用有效。
+    pub fn record_effect_attempt_failed(
+        &self,
+        id: &str,
+        error: &str,
+        detail: serde_json::Value,
+    ) -> Result<()> {
+        self.write(|cx| {
+            let st = effect_state(cx.conn, id)?;
+            if st.status != EffectStatus::Approved {
+                return Err(invalid_state(
+                    format!("副作用 {id} 处于 {:?}，不能记一次执行失败", st.status),
+                    "只有待执行的副作用会被宿主重试",
+                ));
+            }
+            let mut p = json!({ "id": id, "error": error });
+            if let serde_json::Value::Object(m) = detail.clone() {
+                for (k, v) in m {
+                    p[k] = v;
+                }
+            }
+            cx.emit(
+                Draft::new(
+                    &st.record.scope,
+                    kinds::EFFECT_ATTEMPT_FAILED,
+                    &Actor::Watcher {
+                        plugin: st.record.request.plugin.clone(),
+                    },
+                    p,
+                )
+                .taint(plugin_text(&st.record.request.plugin)),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// 副作用已经落账的执行失败次数（`effect.attempt_failed` 条数），宿主据此限制重试次数。
+    pub fn effect_attempts_failed(&self, id: &str) -> Result<usize> {
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM events WHERE kind = ?1 AND json_extract(payload, '$.id') = ?2",
+                rusqlite::params![kinds::EFFECT_ATTEMPT_FAILED, id],
+                |r| r.get::<_, i64>(0),
+            )
+            .st()
+            .map(|n| n as usize)
         })
     }
 
