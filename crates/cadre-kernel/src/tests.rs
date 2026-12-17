@@ -773,7 +773,11 @@ fn gate_rule4_each_check_needs_passing_receipt() {
     let claim = claim_with(&k, &t, &c.id, SHA, &[&test_ok, &clippy_bad]);
     assert_fails(&k, &c, &claim, "规则4");
     assert_eq!(claim.gate.failures.len(), 1);
-    assert!(claim.gate.failures[0].contains("cadre run -- cargo clippy"));
+    assert!(
+        claim.gate.failures[0].contains("`cadre run -- 'cargo clippy'`"),
+        "{:?}",
+        claim.gate.failures
+    );
 
     // 没跑的检查
     let claim = claim_with(&k, &t, &c.id, SHA, &[&test_ok]);
@@ -1368,4 +1372,28 @@ fn decide_only_in_own_scope_or_below() {
     let (_, tg) = join_as(&k, Seat::Steward, &child.id).unwrap();
     decide(&tg, &b.id).unwrap();
     assert_eq!(code(decide(&tg, &root.id)), ErrorCode::InvalidInput);
+}
+
+#[test]
+fn gate_rule4_hint_quotes_compound_check_verbatim() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let check = "cargo fmt --all --check && echo 'ok' | cat";
+    let c = commit(&k, &g.id, &[check]);
+    let (_, t) = join(&k, &c.id);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[]);
+    assert_fails(&k, &c, &claim, "规则4");
+    assert!(
+        claim.gate.failures[0]
+            .contains(r"`cadre run -- 'cargo fmt --all --check && echo '\''ok'\'' | cat'`"),
+        "{:?}",
+        claim.gate.failures
+    );
+    // 判定不放松：加引号的命令（凭证里多一层引号）不算满足检查。
+    let quoted = rec(&k, &t, &format!("'{check}'"), 0);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&quoted]);
+    assert_fails(&k, &c, &claim, "规则4");
+    let exact = rec(&k, &t, check, 0);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&exact]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
 }

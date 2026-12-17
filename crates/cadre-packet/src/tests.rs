@@ -297,6 +297,8 @@ fn acceptance_for_commitment_and_goal() {
     let a = &section(&p, "验收").content;
     assert!(a.contains("1. `cargo test`"));
     assert!(a.contains("2. `cargo clippy -- -D warnings`"));
+    assert!(a.contains("复制执行：`cadre run -- 'cargo test'`"));
+    assert!(a.contains("复制执行：`cadre run -- 'cargo clippy -- -D warnings'`"));
     assert!(a.contains("错误信息可读"));
     assert!(a.contains("风险：medium") && a.contains("分支：cadre/G-3/C-1"));
 

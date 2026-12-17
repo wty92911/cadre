@@ -510,3 +510,35 @@ pub trait ReadModel {
     fn events(&self, stream: Option<&str>, after: Option<&str>, limit: usize)
     -> Result<Vec<Event>>;
 }
+
+/// 整串用单引号包起来，内部的单引号写成 `'\''`；空串得到 `''`。
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// 给人复制粘贴用的验收命令：`cadre run -- '<检查文本>'`。
+/// 检查文本整体当作一个参数，`cadre run` 只收到一个参数时原样交给 `sh -c`，
+/// 记录的命令与检查文本逐字一致，闸门判定无需放松。
+pub fn run_command_line(check: &str) -> String {
+    format!("cadre run -- {}", shell_single_quote(check.trim()))
+}
+
+#[cfg(test)]
+mod quote_tests {
+    use super::*;
+
+    #[test]
+    fn single_quote_escapes_embedded_quotes() {
+        assert_eq!(shell_single_quote("a b"), "'a b'");
+        assert_eq!(shell_single_quote("echo 'hi'"), r"'echo '\''hi'\'''");
+        assert_eq!(shell_single_quote(""), "''");
+    }
+
+    #[test]
+    fn run_command_line_wraps_whole_check() {
+        assert_eq!(
+            run_command_line(" cargo fmt --all --check && cargo test "),
+            "cadre run -- 'cargo fmt --all --check && cargo test'"
+        );
+    }
+}
