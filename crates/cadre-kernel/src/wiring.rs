@@ -1195,6 +1195,19 @@ mod tests {
     }
 
     #[test]
+    fn failing_check_on_verified_head_reopens_as_rework() {
+        // 原有返工规则不变：同 head 的失败检查重开，原因是检查失败，不带 drift_head。
+        let (k, c) = verified_with_change("sha1");
+        let mut ev = change_event("k1", ExternalKind::CheckCompleted, "sha1");
+        ev.data = json!({ "conclusion": "failure" });
+        let p = poll(&k, vec![ev]);
+        assert!(p.wakes[0].reopened);
+        let u = updates(&k, &c.id);
+        assert_eq!(u[0]["reason"], "检查失败");
+        assert!(u[0].get("drift_head").is_none());
+    }
+
+    #[test]
     fn closed_or_merged_change_does_not_reopen() {
         let (k, c) = verified_with_change("sha1");
         let p = poll(

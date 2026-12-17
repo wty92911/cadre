@@ -531,22 +531,23 @@ fn h3_review_and_check_route_by_change_and_head() {
     // 无关的：议题评论、推到 main 的负责人推送、main 上的工作流运行（head 不同）。
     assert_eq!(polled.unrouted, 3);
     assert_eq!(polled.recorded.len(), 5);
-    // 失败检查按机制重开承诺并发 actionable 消息。
-    assert!(
-        polled
-            .wakes
-            .iter()
-            .any(|w| w.kind == ExternalKind::CheckCompleted && w.reopened),
-        "{:?}",
-        polled.wakes
-    );
+    // 夹具里 PR 的 head（aaa111）不是验收的提交：PR 已开这条就按 head 漂移重开承诺（C-32）；
+    // 同 head 的失败检查照常落账，承诺已在进行中，不再重开，仍发 actionable 消息要求返工。
+    let reopened: Vec<ExternalKind> = polled
+        .wakes
+        .iter()
+        .filter(|w| w.reopened)
+        .map(|w| w.kind)
+        .collect();
+    assert_eq!(reopened, [ExternalKind::ChangeOpened], "{:?}", polled.wakes);
     assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
-    assert!(
-        k.events(Some(&c), None, 10_000)
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
-    );
+    let actionable = k
+        .events(Some(&c), None, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+        .count();
+    assert_eq!(actionable, 2);
     // 处理完才推进游标。
     assert!(k.watch_cursor("github").unwrap().unwrap().contains("1005"));
 }
@@ -616,7 +617,20 @@ fn h3_check_on_stale_head_is_not_routed() {
         .unwrap();
     assert_eq!(polled.recorded.len(), 1);
     assert_eq!(polled.unrouted, 1);
-    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    // 承诺因为 head 离开验收提交而重开（C-32），不是因为旧 head 上的失败检查。
+    assert_eq!(polled.wakes.len(), 1);
+    assert_eq!(polled.wakes[0].kind, ExternalKind::ChangeUpdated);
+    assert!(polled.wakes[0].reopened);
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    let reason = k
+        .events(Some(&c), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|e| e.kind == kinds::COMMITMENT_UPDATED && e.payload.get("status").is_some())
+        .map(|e| e.payload)
+        .unwrap();
+    assert_eq!(reason["drift_head"], "new222");
     assert_eq!(k.watch_cursor("github").unwrap().as_deref(), Some("c1"));
 }
 
@@ -765,16 +779,18 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
         Some("https://github.com/acme/widgets/pull/8")
     );
 
-    // 5. 反例：负责人批准前，别人往分支又推了 sha3（没有过闸门）。内核照常落账，申请仍绑定 sha2。
+    // 5. 反例：负责人批准前，别人往分支又推了 sha3（没有过闸门）。平台的事件接口有延迟，
+    //    这一轮还没看到推送事件；申请仍绑定 sha2，批准成功。
     no_error(&wiring.round(&k));
-    assert!(observed_ids(&k, &c).contains(&"gh-event:3006".to_string()));
+    assert!(!observed_ids(&k, &c).contains(&"gh-event:3006".to_string()));
     assert_eq!(
         k.effect(&m2.id).unwrap().status,
         EffectStatus::AwaitingPrincipal
     );
     k.approve_effect(&m2.id, Some("可以合")).unwrap();
 
-    // 6. 下一轮执行：插件按 sha2 请求合并，平台以 head 不符拒绝（409），副作用落 failed。
+    // 6. 下一轮执行：插件按 sha2 请求合并，平台以 head 不符拒绝（409，插件归为 rejected），
+    //    副作用落 failed。
     let logs = wiring.round(&k);
     assert!(
         logs.iter()
@@ -787,20 +803,53 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
     assert_eq!(put.len(), 1);
     assert_eq!(put[0]["body"]["sha"], sha2.as_str());
 
-    // 7. 不重试成功：再跑一轮，不再发合并请求，也不按旧验收重新申请。
+    // 7. 合并被拒即自动重开（C-32）：承诺回到 active、带原因，发 actionable 消息，可以重新派工；
+    //    不靠评审 request_changes，也不按旧验收重新申请合并。
+    assert!(
+        logs.iter().any(|l| l.contains("被平台拒绝，已重开")),
+        "{logs:?}"
+    );
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    let reopens = |k: &Kernel| -> Vec<serde_json::Value> {
+        k.events(Some(&c), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kinds::COMMITMENT_UPDATED && e.payload["status"] == "active")
+            .map(|e| e.payload)
+            .collect()
+    };
+    let r = reopens(&k);
+    assert_eq!(r.len(), 2, "第 3 步评审返工一次、这里合并被拒一次：{r:?}");
+    assert!(
+        r[1]["reason"].as_str().unwrap().contains("被平台拒绝"),
+        "{r:?}"
+    );
+    assert!(r[1]["drift_head"].is_string(), "{r:?}");
+    let actionable = |k: &Kernel| {
+        k.events(Some(&c), None, 10_000)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+            .count()
+    };
+    let before = actionable(&k);
+    // 再跑一轮：迟到的推送事件（head 是 sha3）这时才到，照常落账；承诺已在进行中，不再重开。
     no_error(&wiring.round(&k));
+    assert!(observed_ids(&k, &c).contains(&"gh-event:3006".to_string()));
     assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
     assert_eq!(merge_requests(&log).len(), 1);
     assert_eq!(merges(&k).len(), 2);
     assert!(k.awaiting_effects().unwrap().is_empty());
+    assert_eq!(reopens(&k).len(), 2);
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
 
-    // 承诺仍是已验收（sha2），合并失败后内核不会自己回到进行中：要有人在 PR 上要求返工
-    // （或负责人介入）才能重新派工。这一步由评审在 sha3 上 request_changes 完成。
-    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    // 7′. 评审在 sha3 上 request_changes：只是一条返工消息，承诺已经重开过，不再重开。
     let logs = wiring.round(&k);
     no_error(&logs);
-    assert!(logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
+    assert!(!logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
     assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    assert_eq!(reopens(&k).len(), 2);
+    assert!(actionable(&k) > before);
     assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
     assert_eq!(merge_requests(&log).len(), 1);
 
@@ -828,5 +877,5 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
     assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
 
     // 回放刚好用完：插件没有多发、也没有少发请求。
-    assert_eq!(sent(&log).len(), 47);
+    assert_eq!(sent(&log).len(), 45);
 }
