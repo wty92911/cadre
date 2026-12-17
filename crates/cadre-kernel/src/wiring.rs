@@ -5,6 +5,9 @@
 //! - 事件按所属变更请求路由：事件的 `change`（没有时退回 `external_ref`）等于某个承诺上
 //!   change.open 执行结果的 `change`（没有时退回 `external_ref`），就落到那个承诺上。
 //!   事件自身的链接（评审、运行的地址）不参与路由。
+//!   旧格式开单（执行结果没有 `change`）另认插件在 `data.change_link` 给的变更链接，只和
+//!   同插件 change.open 执行结果的 `external_ref` 逐字相等才算（审计 004 A2）；带变更关联却
+//!   对不上的事件会暂停旧开单上已批准、未执行的合并。
 //! - `check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近一次落账的
 //!   change.* 事件或过闸门声明里的 sha，取较新的）。没带 `change` 的检查只在活动变更里按 head
 //!   和来源分支（`data.branch`）找，候选不唯一就不路由、不返工（审计 004 B1）。
@@ -16,6 +19,8 @@
 //!   最近一次验收的提交，或承诺上绑定当前验收提交的 git.merge 执行失败、插件归为 `rejected`，
 //!   承诺重开为 active（`commitment.updated` 带 `reason`、`drift_head`）并发 actionable 消息。
 //!   同一个 head 只自动重开一次；再出现时承诺不动，给目标发 actionable 消息请负责人处理。
+//!   按每个变更本批的最终 head 判断；插件给了 `occurred_at` 时，迟到的旧事件不覆盖更新的 head
+//!   （审计 004 B2）。
 //! - 已验收、有分支的承诺：还没有变更请求就申请 change.open；变更请求开出之后承诺再次过闸门，
 //!   或在最近一次过闸门之后收到 `review.submitted(approve)`，就申请 git.merge。门级按静态表。
 //! - git.merge 绑定最近一次验收的提交（`params.sha`，审计 003 H4）。承诺因返工离开已验收状态时，
