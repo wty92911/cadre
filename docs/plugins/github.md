@@ -75,7 +75,9 @@ attests_principal = true
 | 负责人账号做的上述动作 | | 额外一条 `principal.acted`，`data.action` 说明动作 | `<原事件ID>:principal` |
 | `PushEvent` | 仅负责人 | `principal.acted`（`action = pushed`）| `gh-event:<事件ID>:principal` |
 
-每条事件的 `external_ref` 是它自己的链接（评审、行评、运行的地址）；所属 PR 写在 `change`，格式 `owner/repo#编号`（PR 事件、评审、行评、PR 下的讨论）；提交写在 `head_sha`（PR 事件是 PR 的 head，check run 和工作流运行是被检查的提交，评审和行评是它们针对的提交）。check run 和工作流运行不填 `change`，由内核按 head 找变更。`change.open` 的执行结果也带 `change`。
+每条事件的 `external_ref` 是它自己的链接（评审、行评、运行的地址）；所属 PR 写在 `change`，格式 `owner/repo#编号`（PR 事件、评审、行评、PR 下的讨论）；提交写在 `head_sha`（PR 事件是 PR 的 head，check run 和工作流运行是被检查的提交，评审和行评是它们针对的提交）。check run 和工作流运行保留平台给的 PR 关联（审计 005 E2）：只认 `pull_requests` 里基线仓库是本仓库的条目，唯一一个就填 `change`；多个时不填 `change`，候选写进 `data.change_candidates`；来源分支写进 `data.branch`（工作流运行取 `head_branch`，check run 取 `check_suite.head_branch`，有才带）。`data.attribution` 说明归属依据：`change`（唯一关联）、`branch`（没有关联、有来源分支，由内核按 head 和分支核对）、`ambiguous`（多个候选，或既没有关联也没有分支，内核不据此返工）。
+
+**外部时间。** 每条事件的 `occurred_at` 是平台给的时间换算成的毫秒级 Unix 时间戳：仓库事件取 `created_at`，check run 取 `completed_at`，工作流运行取 `updated_at`。时间不是合法的 RFC 3339 就不填，宁可缺也不填错。`change.open` 的执行结果也带 `change`。
 
 `check.completed` 的 `data.conclusion` 归一成 `success` / `failure` / `cancelled` / `neutral`，原值在 `data.raw_conclusion`。其他仓库事件（star、fork 等）忽略。
 
@@ -103,7 +105,7 @@ attests_principal = true
 | `change.open` | `params.branch`（源分支，填进 PR 的 `head`）、`title`，可选 `base`、`body`、`draft` | 基线没给时先取 `--base`，再取 `GET /repos/{repo}` 的 `default_branch`；然后 `POST /repos/{repo}/pulls` | PR 链接 | PR 存在 |
 | `change.comment` | `target` PR，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 `…#issuecomment-<ID>` | 评论存在 |
 | `change.label` | `target` PR，`params.labels`、`params.reviewers`（至少一个）| `POST …/issues/{n}/labels`、`POST …/pulls/{n}/requested_reviewers` | `…/pull/<n>#labels=a,b` | 标签都在 |
-| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.base`（目标基线）、`params.method`（`merge` / `squash` / `rebase`）| 先 `GET /repos/{repo}/pulls/{n}`：head 不是 `sha` 报 `head_mismatch`、基线不是 `base` 报 `base_mismatch`，都不发合并请求；一致再 `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`。409 报 `head_mismatch`；5xx / 传输失败先再读 PR，已合并按成功返回，没合并报 `not_applied`，读不到报 `unknown` | `…/pull/<n>#merged` | 已合并 |
+| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.base`（目标基线）、`params.method`（`merge` / `squash` / `rebase`）| 先 `GET /repos/{repo}/pulls/{n}`：head 不是 `sha` 报 `head_mismatch`、基线不是 `base` 报 `base_mismatch`，都不发合并请求；一致再 `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`，响应要写明 `merged: true` 才算成功。409 报 `head_mismatch`；5xx / 传输失败先再读 PR：编号、head、基线都和申请一致且 `merged: true` 才按成功返回，一致且 `merged: false` 报 `not_applied`，读不到、缺字段或不一致报 `unknown`（`data.observed` 带读到的字段）| `…/pull/<n>#merged` | 已合并 |
 | `issue.comment` | `target` Issue，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 | 评论存在 |
 
 `target` 可以是编号（`7`、`#7`）或本仓库的 PR / Issue 链接；别的仓库的链接拒收。目标种类必须和副作用类型一致（审计 002 N1）：`change.*` 和 `git.merge` 只作用于 PR，`issue.comment` 只作用于 Issue。链接写明了种类（`…/pull/n`、`…/issues/n`）就当场核对，不一致直接拒绝、不发请求；`change.comment`、`change.label`、`issue.comment` 执行前再向平台确认（`GET …/pulls/{n}` 要存在；`GET …/issues/{n}` 不能带 `pull_request`），不对就不执行。门级由内核按协议 §8 的默认表决定，插件只执行已经过门的请求。`notify.send` 不归这个插件。
@@ -120,6 +122,8 @@ HTTP 错误翻成带类别的 JSON-RPC 错误，`data.status` 是 HTTP 状态码
 | -32004 | `unauthorized` | 401，或没传 `GITHUB_TOKEN`（不发请求）|
 | -32005 | `rejected` | 405 / 409 / 422，例如 PR 不可合并、合并带的 `sha` 不是 head。`git.merge` 的 409 改报 `head_mismatch`，内核据此重开承诺；405 / 422 不自动返工，转负责人（协议 §8「合并失败分层」）|
 | -32006 | 传输失败 | curl 起不来或连不上 |
+
+`plugin.describe` 的 `retry_safe` 只有 `git.merge`：它执行前会重新读取 PR、核对 head 和基线，已合并的会被拒绝，重复执行不会合两次。开单、评论、打标签、请评审人重复发会留下重复结果，限流后宿主不自动重试，直接落账交值守人；`change.label` 先打标签再请评审人，后一步失败时错误写明"标签已加上"，`data.done_steps = ["labels"]`。
 | -32602 | 参数不对 | 缺参数、`target` 不在本仓库，不发请求 |
 
 ## 闭环演练
@@ -153,7 +157,7 @@ HTTP 错误翻成带类别的 JSON-RPC 错误，`data.status` 是 HTTP 状态码
 2. **独立的机器人账号，最小权限。** 开 PR、合并用的令牌属于单独的机器人账号，不是负责人本人；按上文「令牌权限」只授权试验仓库、设短有效期、只给开 PR 和合并所需的权限；机器人不在分支保护的绕过名单里。`--principal` 和 `plugins.toml` 的 `principals` 写负责人的真实账号，不能和机器人同一个，免得机器人的动作被当成负责人动作。
 3. **平台侧分支保护，先做负向验证。** 目标分支开保护：作者（负责人）是唯一有效审批人；新提交使旧批准失效；锁定基线（禁止直接推送、禁止改投）。接合并权限前先在平台上证明"作者没批准就合不进去"：用机器人令牌对一个未经作者批准的 PR 调合并，确认被拒。平台做不到这一条时，撤掉令牌的合并权限，只演练开 PR 和收评审。
 4. **批准前在平台上核对。** 本地 `cadre approve` 之前，在平台上看一遍仓库、PR 编号、基线、完整 head SHA、当前 head 上的评审和检查，和 `cadre show E-n` 的参数一致再批准。
-5. **异常先停。** 出现迟到事件、关联歧义、超时、任何 4xx，先停 `cadre serve`，到平台上查清现状再决定批准、拒绝还是返工；不要靠重跑碰运气。合并失败按原因分层（审计 004 B5，协议 §8「合并失败分层」）：限流和确认没合并的由内核重新申请、仍要负责人再批；结果不明的先到平台上确认是否已合并。
+5. **异常先停。** 试运行用 `cadre serve --halt-on-effect-error` 启动：不自动重试，任一副作用失败就停止后续写入并退出。出现迟到事件、关联歧义、超时、任何 4xx，先停 `cadre serve`，到平台上查清现状再决定批准、拒绝还是返工；不要靠重跑碰运气。合并失败按原因分层（审计 004 B5，协议 §8「合并失败分层」）：限流和确认没合并的由内核重新申请、仍要负责人再批；结果不明的先到平台上确认是否已合并。
 6. **事件延迟和漏读。** 仓库事件接口有几十秒延迟、只留最近 300 条。确认轮询间隔下评审和同步事件不会漏；试运行期间一个仓库只开一个 PR，事件量远低于 300 条。
 7. **旧 head 和同 SHA 的检查（审计 004 B1）。** 游标里 PR 的旧 head 不会因为新提交移除，PR 关闭时也只移除关闭那一刻的 head，更早的要等超过 30 个才被挤掉。演练里 sha1、sha2 的检查每轮都会再查一次；检查结果按 head 核对：插件给了所属 PR 的，只认那个 PR 的当前 head；只有提交级结果的（工作流运行、check run 不带 PR），内核只在未关闭未合并的变更里按 head 和来源分支找，候选不唯一或分支不符就不路由、只记作未路由，不重开也不作废。所以不会因为别的分支上同 SHA 的失败而返工，但两个 PR 共用同一 SHA 且检查不带分支时，这条检查谁也不归，要人去平台上看。另外多耗额度。PR 多、提交多时留意额度。
 8. **请求体和 409。** 抓一次真实请求，确认 `POST /pulls` 的 `head` / `base` / `title` 和合并的 `merge_method` / `sha` 被平台接受；验收后再推一个提交，用旧 SHA 调 `PUT /pulls/{n}/merge`（绕过插件执行前的读取，直接验证平台这一道），确认返回 409、PR 没被合并；再走一次插件路径，确认 `effect.failed` 的 `kind` 是 `head_mismatch`（405 / 422 是 `rejected`）、承诺按 VER-10 自动重开（[协议 §8「接线」](../design/04-protocol.md#接线m1-闭环)）。同一个 head 第二次被拒时承诺停在 verified、发消息请负责人处理，确认这条消息有人看。

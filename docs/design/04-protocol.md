@@ -238,7 +238,7 @@ spec 包括：
 
 | 方法 | 方向 | 说明 |
 |---|---|---|
-| `plugin.describe` | 内核 → 插件 | 返回插件 ID、支持的事件类型和副作用类型、需要的凭据名 |
+| `plugin.describe` | 内核 → 插件 | 返回插件 ID、支持的事件类型和副作用类型、需要的凭据名；可选 `retry_safe`：可以安全重复执行的副作用类型（宿主只对这些自动重试，见「接线」第 4 步） |
 | `watch.poll(cursor)` | 内核 → 插件 | 拉取自游标以来的外部事件，返回中性事件和新游标；也可以由插件主动推 `watch.event` 通知 |
 | `effect.execute(request)` | 内核 → 插件 | 执行一个**已经过守门**的副作用，返回结果和外部引用 |
 | `effect.observe(ref)` | 内核 → 插件 | 查询副作用是否已经生效（用于观察窗口）|
@@ -305,12 +305,14 @@ LOG_LEVEL = "info"
 
 `cadre serve` 每一轮先跑插件，再派工。对每个插件依次：
 
-1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时（只有提交级结果），只在未关闭未合并的变更里按 head 找，`data.branch` 有值还要等于承诺分支；候选不唯一或分支不符就不路由，不重开、不作废（审计 004 B1）。旧格式开单（执行结果只有 `external_ref`、没有 `change`）另认事件 `data.change_link`：与同插件 `change.open` 执行结果的 `external_ref` 逐字相等才算同一变更；带 `change` 却对不上任何承诺的事件，暂停（作废）旧开单上已批准、未执行的合并，重新过闸门后再申请（审计 004 A2）。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
+1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时（只有提交级结果），只在未关闭未合并的变更里按 head 找，`data.branch` 有值还要等于承诺分支；候选不唯一或分支不符就不路由，不重开、不作废（审计 004 B1）。插件标明无法区分归属的检查（`data.attribution = "ambiguous"`，或带非空的 `data.change_candidates`）不按提交找，直接不路由（审计 005 E2）。旧格式开单（执行结果只有 `external_ref`、没有 `change`）另认事件 `data.change_link`：与同插件 `change.open` 执行结果的 `external_ref` 逐字相等才算同一变更；带 `change` 却对不上任何承诺的事件，暂停（作废）旧开单上已批准、未执行的合并，重新过闸门后再申请（审计 004 A2）。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；`change.opened` / `change.updated` 的 `head_sha` 不等于承诺最近一次验收的提交时，按下文「验收漂移即重开」处理；带的 `data.base` 和未执行合并申请绑定的基线不同时，按下文「合并绑定目标基线」作废；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
 
    **评审绑定提交（审计 004 B3）。** `review.submitted` 的 `head_sha` 是被评审的提交（GitHub 的 `commit_id`）。带了提交、且不是变更请求当前的 head（第 1 步的算法），就是针对旧提交的评审：approve 和 request_changes 都只发 fyi 消息说明，不重开承诺、不作废也不产生合并申请。第 3 步只认针对最近一次验收提交的 approve。没带提交的评审标为未知，照旧处理，消息里写明"针对哪一版未知"。
 3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数见下文「中性副作用」：`branch` 是承诺分支，内核不传 `base`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求，`params.sha` 是最近一次过闸门的声明里的提交，`params.base` 是变更请求当前的目标基线）。同一次过闸门只申请一次；例外是上一条因限流、确认没生效失败，或因基线改投作废的，按当前状态重新申请，每次过闸门最多 3 条。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
-4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次（依据失效的转待拍板或被拒），再由内核做执行前核对（`Kernel::preflight_effect`，见下文「合并绑定验收提交」）；两次都过了才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`，否则不调用插件。插件返回 JSON-RPC 错误时，`error.data.kind` 是中性的失败类别，宿主记进 `effect.failed` 的 `kind`；插件没给类别（进程退出、协议出错）的记为 `unknown`。类别 `rate_limited` 时宿主先退避（`error.data.retry_after` 秒，没给就用默认，有上限）再重试同一申请，重试前把执行前重新核验和执行前核对再走一遍；次数用完才记失败。`git.merge` 的失败按下文「合并失败分层」处理。
+4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次（依据失效的转待拍板或被拒），再由内核做执行前核对（`Kernel::preflight_effect`，见下文「合并绑定验收提交」）；两次都过了才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`，否则不调用插件。插件返回 JSON-RPC 错误时，`error.data.kind` 是中性的失败类别，宿主记进 `effect.failed` 的 `kind`；插件没给类别（进程退出、协议出错）的记为 `unknown`。类别 `rate_limited` 时，只有插件在 `retry_safe` 里声明过的副作用类型才由宿主自动重试同一申请（审计 005 E5）：等待按 `error.data.retry_after` 秒，没有就按 `error.data.reset`（额度恢复的 Unix 秒），都没有用默认；单次和同一申请的累计等待都有上限（默认 120 秒、300 秒），需要等更久就不等；等待可被 `cadre serve` 的 Ctrl-C 取消；重试前把执行前重新核验和执行前核对再走一遍。每次失败都落账：要重试的落 `effect.attempt_failed`（不改状态，带类别、第几次、等待毫秒 `wait_ms` 和下次允许执行的时间 `retry_at`），不再重试的落 `effect.failed`，`detail.stopped` 写明为什么停（没声明可重复、次数用完、超过单次或累计上限、被取消）。重试次数按账本里的 `effect.attempt_failed` 计，进程重启不清零（默认同一申请最多再试 2 次）。限流后到 `retry_at` 之前宿主不再调用这个插件执行别的申请，留到之后的轮次。多步动作（例如 GitHub 的打标签再请评审人）不声明可重复，后一步失败时插件在 `error.data.done_steps` 写明已完成的步骤。
+
+   **停机开关。** `cadre serve --halt-on-effect-error`（试运行用）：关闭自动重试；任一副作用执行失败，本轮立即停止后面的执行和观察，不再派工，serve 以错误 `EFFECT_HALTED` 退出。失败细节已落账，先到平台上核对再处置。`git.merge` 的失败按下文「合并失败分层」处理。
 5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`。
 
 出错只记日志，下一轮重试。
@@ -339,7 +341,9 @@ LOG_LEVEL = "info"
 | `unknown` | 结果不明，平台状态也读不到；或插件没给类别 | 承诺不动、不重新申请；给目标发 actionable，请负责人先在平台上看是否已合并 |
 | `rejected`、`base_mismatch` 等其余 | 平台拒绝（如 405 不可合并、422 校验不过）或基线不符 | 不自动返工；给目标发 actionable，请负责人核对后决定 |
 
-结果不明时插件先读平台状态：读到已合并就按成功返回（带合并提交），不报失败。
+结果不明时插件先读平台状态（审计 005 E4）：读回的是同一个变更请求、head 等于 `params.sha`、基线等于 `params.base`，且明确 `merged = true`，才按成功返回（带合并提交，`detail.readback` 是读到的字段）；同样一致且明确 `merged = false` 才报 `not_applied`；字段缺失、不一致（包括申请没绑基线）一律报 `unknown`，`error.data.observed` 保留读到的实际字段，宿主记进 `effect.failed` 的 `detail`。合并请求本身返回成功，也要响应写明 `merged = true`，否则报 `unknown`。
+
+本轮验收的合并申请用满 3 条后，再失败的那条给目标的消息写明"不再自动重新申请"，与实际行为一致。
 
 **验收漂移即重开（VER-10，答复 M-13）。** 验收的是某个提交；变更请求的 head 离开了它，"已验收"就不再成立。触发有两种，都只对处在 `verified` 的承诺生效：
 
