@@ -211,7 +211,7 @@ fn human_output_is_chinese_and_errors_go_to_stderr() {
     assert_eq!(out.code, 1);
     assert!(out.stdout.is_empty());
     assert!(
-        out.stderr.contains("NO_TOKEN") && out.stderr.contains("修复："),
+        out.stderr.contains("NO_TOKEN") && out.stderr.contains("→ "),
         "{}",
         out.stderr
     );
@@ -302,7 +302,7 @@ fn describe_shows_lease_and_shift_remaining() {
     assert!(v["data"]["session"]["shift"].is_null());
     assert_eq!(v["notices"].as_array().unwrap().len(), 0, "{v}");
     let human = env.exec(Some(&token), &env.repo, &["describe"]);
-    assert!(human.stdout.contains("租约到期："), "{}", human.stdout);
+    assert!(human.stdout.contains("租约到期 "), "{}", human.stdout);
     assert!(human.stdout.contains("还剩"), "{}", human.stdout);
     assert!(!human.stdout.contains("班次截止"), "{}", human.stdout);
 
@@ -383,7 +383,7 @@ fn principal_creates_goal_and_commitment() {
 
     let human = env.exec(None, &env.repo, &["status"]);
     assert!(
-        human.stdout.contains("目标 G-1") && human.stdout.contains("承诺 C-1"),
+        human.stdout.contains("G-1") && human.stdout.contains("○ C-1"),
         "{}",
         human.stdout
     );
@@ -912,7 +912,7 @@ fn status_shows_latest_checkpoint_next_action_and_age() {
     assert!(
         env.exec(None, &env.repo, &["status"])
             .stdout
-            .contains("承诺 C-1")
+            .contains("C-1")
     );
     assert!(
         !env.exec(None, &env.repo, &["status"])
@@ -947,7 +947,7 @@ fn status_shows_latest_checkpoint_next_action_and_age() {
     );
 
     let human = env.exec(None, &env.repo, &["status"]).stdout;
-    assert!(human.contains("下一步：做二（刚刚）"), "{human}");
+    assert!(human.contains("下一步：做二"), "{human}");
     assert!(!human.contains("做一"), "{human}");
     assert_eq!(human.matches("下一步").count(), 1, "{human}");
 }

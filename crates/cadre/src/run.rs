@@ -12,6 +12,7 @@ use crate::ctx::Ctx;
 use crate::git;
 use crate::ops::shell_quote;
 use crate::output::{CliError, CliResult, Reply};
+use crate::style::{Mark, Style, truncate};
 
 /// 凭证里保留输出的末尾字符数。
 const TAIL_CHARS: usize = 4000;
@@ -254,25 +255,43 @@ fn run_inner(
             err
         })?;
 
+    let st = Style::stderr();
     let sha_short = sha
         .as_deref()
         .map(|s| s[..s.len().min(10)].to_string())
-        .unwrap_or_else(|| "无".into());
+        .unwrap_or_else(|| "无 sha".into());
+    let mark = if exit_code != 0 {
+        Mark::Failed
+    } else if dirty || sha.is_none() {
+        Mark::Attention
+    } else {
+        Mark::Verified
+    };
+    let secs = ((receipt.ended_at - receipt.started_at).max(0) as f64 / 1000.0).round() as i64;
     let human = format!(
-        "{} {}：退出码 {}，sha {}{}",
-        if evidence.is_some() {
-            "证据凭证"
-        } else {
-            "凭证"
-        },
-        receipt.id,
-        exit_code,
-        sha_short,
-        if dirty {
-            "，工作区有未提交改动（claim 会被闸门拒绝）"
-        } else {
-            ""
-        }
+        "{} {}  {} {}",
+        st.mark(mark),
+        truncate(&receipt.cmd, 60),
+        st.mark(Mark::Sep),
+        st.meta(&[
+            format!("退出码 {exit_code}"),
+            format!("{secs} 秒"),
+            sha_short,
+            if dirty {
+                "工作区有未提交改动".into()
+            } else {
+                String::new()
+            },
+            format!(
+                "{} {}",
+                if evidence.is_some() {
+                    "证据凭证"
+                } else {
+                    "凭证"
+                },
+                receipt.id
+            ),
+        ])
     );
     let mut notices = Vec::new();
     if sha.is_none() {
@@ -370,12 +389,13 @@ pub fn print_run_reply(json: bool, reply: &Reply) {
         println!("{}", reply.envelope());
         return;
     }
-    eprintln!("cadre: {}", reply.human);
+    let st = Style::stderr();
+    eprintln!("{}", reply.human);
     for n in &reply.notices {
-        eprintln!("cadre: 注意：{n}");
+        eprintln!("{}", st.attention(n));
     }
     for n in &reply.next {
-        eprintln!("cadre: 下一步：{n}");
+        eprintln!("{}", st.next(n));
     }
 }
 

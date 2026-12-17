@@ -39,8 +39,8 @@ pub enum Cmd {
         #[command(subcommand)]
         action: GoalCmd,
     },
-    /// 目标、承诺、租约、运行中的会话
-    Status,
+    /// 目标、承诺、租约、运行中的会话（默认隐藏已关闭的目标）
+    Status(StatusArgs),
     /// 承诺
     Commit {
         #[command(subcommand)]
@@ -84,6 +84,13 @@ pub enum Cmd {
     Serve(ServeArgs),
     /// stdio MCP 服务（令牌来自环境变量 CADRE_SESSION_TOKEN）
     Mcp,
+}
+
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    /// 连已关闭的目标一起显示
+    #[arg(long)]
+    pub all: bool,
 }
 
 #[derive(Subcommand, Debug)]
