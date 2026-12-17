@@ -227,6 +227,30 @@ $ cadre show D-9
   怎么办：用 `cadre status` 看现有对象，或检查 ID 有没有写错
 [exit 1]
 
+$ cadre report --since 2000-01-01 --until 2100-01-01
+进展：1 个承诺已验证，1 个声明被拒
+花费：1 个会话；token 和美元成本拿不到，账本里没有用量记录
+要你做：没有
+简报 · 2000-01-01T00:00:00Z 至 2100-01-01T00:00:00Z
+
+## 完成项与凭证
+
+✓ C-1  交接包与闸门给出可直接复制的验收命令               L-2 · <sha> · R-2
+
+## 被拒的声明
+
+✕ C-1  交接包与闸门给出可直接复制的验收命令                     L-1 · <sha>
+  未过：规则3（干净）：凭证 R-1 是在有未提交改动时跑的。复现：提交…（另有 1 项）
+
+→ cadre report --since 2000-01-01T00:00:00Z --until 2100-01-01T00:00:00Z --json  # 同一份数据的 JSON
+[exit 0]
+
+$ cadre report --since 2000-01-01 --until 2000-01-02
+2000-01-01T00:00:00Z 至 2000-01-02T00:00:00Z 之间账本里没有事件，也没有等你拍板的事。
+
+→ cadre report --since 2000-01-01T00:00:00Z --until 2000-01-02T00:00:00Z --json  # 同一份数据的 JSON
+[exit 0]
+
 $ cadre describe
 cadre  组织协议 v1 · realm personal · <tmp>/ledger.db
 
@@ -263,6 +287,8 @@ cadre  组织协议 v1 · realm personal · <tmp>/ledger.db
       写最后一个检查点，释放租约，结束班次
   cadre show <ID> [--events] [--checkpoints]
       查看任意对象或它的事件
+  cadre report [--since 7d] [--until <UTC 时间>]
+      负责人简报：进展、花费、待拍板，同一时间窗输出不变
   cadre tick | cadre verify
       手动 tick；校验哈希链
   cadre serve [--runner claude-code] [--plugins <文件>] [--once]

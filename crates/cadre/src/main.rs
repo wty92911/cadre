@@ -6,6 +6,7 @@ mod git;
 mod mcp;
 mod ops;
 mod output;
+mod report;
 mod run;
 mod serve;
 mod style;
@@ -261,6 +262,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
         ),
         Cmd::Approve(a) => effect_resolve(ctx, &a.effect, true, a.note),
         Cmd::Reject(a) => effect_resolve(ctx, &a.effect, false, a.reason),
+        Cmd::Report(a) => report(ctx, &a.since, a.until.as_deref()),
         Cmd::Tick => tick(ctx),
         Cmd::Verify => verify(ctx),
         Cmd::Run { .. } | Cmd::Evidence(_) | Cmd::Serve(_) | Cmd::Mcp => {

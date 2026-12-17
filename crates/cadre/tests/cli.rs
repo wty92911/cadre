@@ -237,6 +237,7 @@ fn help_lists_all_commands() {
         "message",
         "release",
         "show",
+        "report",
         "tick",
         "verify",
         "serve",
@@ -1565,6 +1566,14 @@ fn transcript(color: bool) -> String {
     step(None, &["show", "D-1"]);
     step(None, &["show", "M-1"]);
     step(None, &["show", "D-9"]);
+    step(
+        None,
+        &["report", "--since", "2000-01-01", "--until", "2100-01-01"],
+    );
+    step(
+        None,
+        &["report", "--since", "2000-01-01", "--until", "2000-01-02"],
+    );
     step(None, &["describe"]);
 
     // 每次运行都不同的部分：临时目录、提交 sha。
@@ -1607,6 +1616,31 @@ fn snapshot_color() {
     let t = transcript(true);
     assert!(t.contains("\x1b[32m✓\x1b[0m"), "有色模式下 ✓ 是绿色");
     check_snapshot("color.txt", &t);
+}
+
+#[test]
+fn report_is_byte_identical_for_the_same_window_and_json_is_the_same_projection() {
+    let env = Env::new();
+    let (_, c) = env.goal_and_commitment(&["true"]);
+    let token = env.join(&c);
+    env.s(&token, &["checkpoint", "--situation", "s", "--next", "n"]);
+    let args = ["report", "--since", "2000-01-01", "--until", "2100-01-01"];
+    let a = env.exec(None, &env.repo, &args);
+    let b = env.exec(None, &env.repo, &args);
+    assert_eq!(a.code, 0, "{}", a.stderr);
+    assert_eq!(a.stdout, b.stdout);
+    assert!(a.stdout.starts_with("进展："), "{}", a.stdout);
+    assert!(a.stdout.contains("token 和美元成本拿不到"), "{}", a.stdout);
+    let j1 = env.p(&args);
+    let j2 = env.p(&args);
+    assert_eq!(j1.stdout, j2.stdout);
+    let v = j1.json();
+    let progress = v["data"]["headline"]["progress"].as_str().unwrap();
+    assert!(a.stdout.contains(progress), "人看的和 JSON 同源");
+    assert_eq!(v["data"]["spend"]["usage"], Value::Null);
+    assert_eq!(v["data"]["spend"]["sessions"], 1);
+    let bad = env.p(&["report", "--since", "昨天"]);
+    assert_error(&bad, "INVALID_INPUT");
 }
 
 #[test]
