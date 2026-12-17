@@ -26,6 +26,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "新建目标（Principal）",
     ),
     (
+        "cadre goal close <G-n> [--reason R] [--force]",
+        "关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭",
+    ),
+    (
         "cadre goal list | cadre status",
         "目标、承诺、租约、运行中的会话",
     ),
@@ -191,6 +195,13 @@ pub struct GoalNewIn {
     pub charter_file: Option<PathBuf>,
     pub mode: GoalMode,
     pub project: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalCloseIn {
+    pub goal: String,
+    pub reason: Option<String>,
+    pub force: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -534,6 +545,69 @@ pub fn goal_new(ctx: &Ctx, i: GoalNewIn) -> CliResult<Reply> {
         g.id
     )];
     Ok(Reply::new(&g, human).with_next(next))
+}
+
+/// 关闭目标。有会话持有租约、或有未完结（open/active/claimed）的承诺时拒绝，
+/// 除非 `--force`；原因记成目标上的一条 fyi 消息（内核的关闭事件不带原因）。
+pub fn goal_close(ctx: &Ctx, i: GoalCloseIn) -> CliResult<Reply> {
+    if ctx.token.is_some() {
+        return Err(CliError::invalid(
+            "会话不能关闭目标，这是 Principal 的动作",
+            "Principal 在不带 CADRE_SESSION_TOKEN 的环境里运行；会话需要关闭时请用 `cadre message` 告知 Principal",
+        ));
+    }
+    let k = ctx.kernel()?;
+    let goal = k.goal(&i.goal)?;
+    let mut blockers = Vec::new();
+    if let Some(l) = k.lease(&goal.id)? {
+        blockers.push(format!("目标 {} 被会话 {} 持有租约", goal.id, l.session));
+    }
+    for c in k.commitments_of(&goal.id)? {
+        if let Some(l) = k.lease(&c.id)? {
+            blockers.push(format!("承诺 {} 被会话 {} 持有租约", c.id, l.session));
+        }
+        if matches!(
+            c.status,
+            CommitmentStatus::Open | CommitmentStatus::Active | CommitmentStatus::Claimed
+        ) {
+            blockers.push(format!(
+                "承诺 {} 未完结（{:?}）：{}",
+                c.id, c.status, c.title
+            ));
+        }
+    }
+    if !blockers.is_empty() && !i.force {
+        let mut e = CliError::new(
+            "INVALID_STATE",
+            format!("目标 {} 还不能关闭：{}", goal.id, blockers.join("；")),
+            "先等承诺 verified 或放弃、会话交班；确认要强行关闭就加 --force",
+        );
+        e.details = blockers;
+        return Err(e);
+    }
+    let reason = i.reason.filter(|r| !r.trim().is_empty());
+    let g = k.close_goal(&Actor::Principal, &goal.id)?;
+    if let Some(r) = &reason {
+        k.send_message(
+            &Actor::Principal,
+            NewMessage {
+                to: g.id.clone(),
+                kind: MessageKind::Fyi,
+                body: format!("目标关闭原因：{r}"),
+                taint: Taint::Trusted,
+            },
+            WriteOpts::default(),
+        )?;
+    }
+    let mut notices = Vec::new();
+    if !blockers.is_empty() {
+        notices.push(format!("已强行关闭；关闭时存在：{}", blockers.join("；")));
+    }
+    let human = match &reason {
+        Some(r) => format!("已关闭目标 {}：{}（原因：{r}）", g.id, g.title),
+        None => format!("已关闭目标 {}：{}", g.id, g.title),
+    };
+    Ok(Reply::new(&g, human).with_notices(notices))
 }
 
 fn overview_data(k: &Kernel) -> CliResult<Value> {

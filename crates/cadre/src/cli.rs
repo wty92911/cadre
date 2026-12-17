@@ -90,6 +90,20 @@ pub enum GoalCmd {
     New(GoalNewArgs),
     /// 列出目标与承诺
     List,
+    /// 关闭目标（Principal）；有会话持有租约或有未完结承诺时默认拒绝
+    Close(GoalCloseArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct GoalCloseArgs {
+    #[arg(value_name = "G-n")]
+    pub goal: String,
+    /// 关闭原因，作为一条 fyi 消息记在目标上
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// 明知有会话持有租约或有未完结承诺，仍然关闭
+    #[arg(long)]
+    pub force: bool,
 }
 
 #[derive(Subcommand, Debug)]
