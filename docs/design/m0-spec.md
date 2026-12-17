@@ -29,6 +29,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 
 - `open_commitment`（会话）：会话范围是该目标，或该目标下的某个承诺。`open_commitment_by`（Principal 或内核）：无此限制。目标必须 open。
 - `branch` 为空时默认 `cadre/<目标ID>/<承诺ID>`。
+- 会话（`open_commitment`）显式给的 `branch` 必须同时满足（审计 002 N4）：在 `cadre/<本目标ID>/` 下；紧跟目标的那一段不是 `C-<数字>`（留给默认分支，免得占住以后承诺的默认名）；是合法的 git 分支名（按 `git check-ref-format --branch` 的规则，内核自己判，不调 git）；在账本里唯一，且不和已有承诺的分支互为路径前缀（git 里 `a/b` 和 `a/b/c` 不能并存）。负责人显式指定的分支不受这些限制。
 - 状态：open → active（被取得租约）→ verified（闸门通过）。`claimed` 只作为事件，不长期停留。
 
 ### 检查点（CON-3）

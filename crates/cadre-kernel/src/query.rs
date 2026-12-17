@@ -85,6 +85,11 @@ pub(crate) fn commitments_of(conn: &Connection, goal_id: &str) -> Result<Vec<Com
     )
 }
 
+/// 账本里全部承诺（跨目标），按编号排序。
+pub(crate) fn all_commitments(conn: &Connection) -> Result<Vec<Commitment>> {
+    list(conn, "SELECT data FROM commitments ORDER BY num", [])
+}
+
 pub(crate) fn put_commitment(conn: &Connection, c: &Commitment) -> Result<()> {
     conn.execute(
         "INSERT INTO commitments(id, num, goal, status, data) VALUES (?1, ?2, ?3, ?4, ?5)

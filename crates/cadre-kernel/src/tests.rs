@@ -866,6 +866,114 @@ fn claim_scope_rules() {
 
 // ------------------------------------------------------------------ 承诺
 
+/// 审计 002 N4：会话把承诺分支设成同项目别的目标下承诺的分支，抢救就会写到别人的分支上。
+/// 会话新开承诺的分支必须在 `cadre/<本目标>/` 下、账本里唯一、且是合法的 git 分支名。
+#[test]
+fn session_branch_is_owned_by_its_goal_unique_and_well_formed() {
+    let (k, _) = setup();
+    let g1 = goal(&k);
+    let g2 = goal(&k);
+    let other = k
+        .open_commitment_by(
+            &Actor::Principal,
+            new_commit(&g2.id, &[]),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    let other_branch = other.branch.clone().unwrap();
+    let (_, steward) = join_as(&k, Seat::Steward, &g1.id).unwrap();
+    let open = |branch: &str| {
+        let mut input = new_commit(&g1.id, &[]);
+        input.branch = Some(branch.into());
+        k.open_commitment(&steward, input, WriteOpts::default())
+    };
+    let g1p = format!("cadre/{}", g1.id);
+    let g2p = format!("cadre/{}", g2.id);
+    for bad in [
+        // 别的目标的承诺分支，及其命名空间
+        other_branch.clone(),
+        format!("{g2p}/mine"),
+        "cadre/feat/x".to_string(),
+        // 只给到目标本身，或占用默认名 cadre/<目标>/C-<n>
+        g1p.clone(),
+        format!("{g1p}/"),
+        format!("{g1p}/C-99"),
+        format!("{g1p}/C-99/x"),
+        // 不合法的引用名
+        format!("{g1p}/x."),
+        format!("{g1p}/x.lock"),
+        format!("{g1p}/.x"),
+        format!("{g1p}/a..b"),
+        format!("{g1p}/a@{{b"),
+        format!("{g1p}/a b"),
+        format!("{g1p}/a\\b"),
+        format!("{g1p}/a\u{7f}"),
+        format!("{g1p}//x"),
+    ] {
+        assert_eq!(code(open(&bad)), ErrorCode::InvalidInput, "{bad:?}");
+    }
+    let mine = open(&format!("{g1p}/feat/x")).unwrap();
+    assert_eq!(mine.branch, Some(format!("{g1p}/feat/x")));
+    // 账本里唯一：同名、互为路径前缀都不行
+    for dup in [
+        format!("{g1p}/feat/x"),
+        format!("{g1p}/feat"),
+        format!("{g1p}/feat/x/y"),
+    ] {
+        assert_eq!(code(open(&dup)), ErrorCode::InvalidInput, "{dup}");
+    }
+    open(&format!("{g1p}/feat/y")).unwrap();
+    open(&format!("{g1p}/C-x")).unwrap();
+    // 负责人显式指定的分支照旧
+    let mut input = new_commit(&g1.id, &[]);
+    input.branch = Some("release/x".into());
+    k.open_commitment_by(&Actor::Principal, input, WriteOpts::default())
+        .unwrap();
+}
+
+/// 内核的分支名判定不比 git 宽：凡是内核接受的，`git check-ref-format --branch` 也接受。
+#[test]
+fn session_branch_rules_are_no_looser_than_git() {
+    let cases = [
+        "cadre/G-1/ok",
+        "cadre/G-1/a.b/c",
+        "cadre/G-1/x.",
+        "cadre/G-1/x./y",
+        "cadre/G-1/.x",
+        "cadre/G-1/x.lock",
+        "cadre/G-1/x.lock/y",
+        "cadre/G-1/a..b",
+        "cadre/G-1/a@{b",
+        "cadre/G-1/@",
+        "cadre/G-1/a@b",
+        "cadre/G-1/a b",
+        "cadre/G-1/a\\b",
+        "cadre/G-1/a~b",
+        "cadre/G-1/a^b",
+        "cadre/G-1/a:b",
+        "cadre/G-1/a?b",
+        "cadre/G-1/a*b",
+        "cadre/G-1/a[b",
+        "cadre/G-1/a\tb",
+        "cadre/G-1/中文",
+        "cadre/G-1/x/",
+        "cadre/G-1//x",
+        "cadre/G-1/-x",
+    ];
+    for case in cases {
+        let ours = super::valid_branch_name(case);
+        let git = std::process::Command::new("git")
+            .args(["check-ref-format", "--branch", case])
+            .output()
+            .expect("需要 git 来对照分支名规则");
+        if ours {
+            assert!(git.status.success(), "内核接受了 git 不接受的 {case:?}");
+        }
+    }
+    assert!(super::valid_branch_name("cadre/G-1/ok"));
+    assert!(!super::valid_branch_name("cadre/G-1/x."));
+}
+
 #[test]
 fn open_commitment_by_session_scope_rules() {
     let (k, _) = setup();
@@ -894,11 +1002,11 @@ fn open_commitment_by_session_scope_rules() {
             "{bad}"
         );
     }
-    input.branch = Some("cadre/feat/x".into());
+    input.branch = Some(format!("cadre/{}/feat/x", g1.id));
     let c = k
         .open_commitment(&steward, input, WriteOpts::default())
         .unwrap();
-    assert_eq!(c.branch.as_deref(), Some("cadre/feat/x"));
+    assert_eq!(c.branch, Some(format!("cadre/{}/feat/x", g1.id)));
     assert_eq!(
         code(k.open_commitment(&steward, new_commit(&g2.id, &[]), WriteOpts::default())),
         ErrorCode::InvalidInput
