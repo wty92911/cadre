@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use cadre_types::{
     EffectKind, EffectObservation, EffectOutcome, EffectRequest, ExternalActor, ExternalKind,
-    PluginDescription, PollResult, WatchEvent,
+    PluginDescription, PollResult, TargetKind, WatchEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -431,8 +431,14 @@ impl<T: Transport> Plugin<T> {
                 })
             }
             EffectKind::ChangeComment | EffectKind::IssueComment => {
-                let n = self.target_number(req.target.as_deref())?;
+                let want = if req.kind == EffectKind::ChangeComment {
+                    TargetKind::Change
+                } else {
+                    TargetKind::Issue
+                };
+                let n = self.target_of(req, want)?;
                 let body = str_param(p, "body")?;
+                self.confirm_kind(n, want)?;
                 let r = self.send(
                     "POST",
                     &self.repo_path(&format!("/issues/{n}/comments")),
@@ -455,12 +461,13 @@ impl<T: Transport> Plugin<T> {
                 })
             }
             EffectKind::ChangeLabel => {
-                let n = self.target_number(req.target.as_deref())?;
+                let n = self.target_of(req, TargetKind::Change)?;
                 let labels = str_list(p, "labels");
                 let reviewers = str_list(p, "reviewers");
                 if labels.is_empty() && reviewers.is_empty() {
                     return Err(RpcError::invalid("labels 和 reviewers 至少给一个"));
                 }
+                self.confirm_kind(n, TargetKind::Change)?;
                 if !labels.is_empty() {
                     self.send(
                         "POST",
@@ -483,7 +490,8 @@ impl<T: Transport> Plugin<T> {
                 })
             }
             EffectKind::GitMerge => {
-                let n = self.target_number(req.target.as_deref())?;
+                // 合并接口本身只认变更请求，只需静态核对。
+                let n = self.target_of(req, TargetKind::Change)?;
                 let method = p.get("method").and_then(Value::as_str).unwrap_or("merge");
                 if !["merge", "squash", "rebase"].contains(&method) {
                     return Err(RpcError::invalid(format!(
@@ -509,14 +517,59 @@ impl<T: Transport> Plugin<T> {
         }
     }
 
-    /// 作用对象：`7`、`#7` 或本仓库的 `.../pull/7`、`.../issues/7` 链接。
-    fn target_number(&self, target: Option<&str>) -> R<u64> {
+    /// 副作用的作用对象（审计 002 N1）：目标种类必须和副作用类型一致。
+    /// 链接写明了种类（`.../pull/N` 是变更请求，`.../issues/N` 是议题）就当场核对，不一致直接拒绝；
+    /// 只给编号的，执行前再用 [`Self::confirm_kind`] 向平台确认。
+    fn target_of(&self, req: &EffectRequest, want: TargetKind) -> R<u64> {
+        let (n, kind) = self.parse_target(req.target.as_deref())?;
+        if let Some(kind) = kind
+            && kind != want
+        {
+            return Err(RpcError::invalid(format!(
+                "{} 只能作用于{}，target {} 是{}",
+                req.kind.as_str(),
+                kind_name(want),
+                req.target.as_deref().unwrap_or(""),
+                kind_name(kind)
+            )));
+        }
+        Ok(n)
+    }
+
+    /// 向平台确认编号 `n` 的种类：变更请求查 `/pulls/N`；议题查 `/issues/N` 且不能带
+    /// `pull_request`（平台上变更请求也是议题）。
+    fn confirm_kind(&mut self, n: u64, want: TargetKind) -> R<()> {
+        match want {
+            TargetKind::Change => {
+                match self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None) {
+                    Ok(_) => Ok(()),
+                    Err(mut e) if e.code == codes::NOT_FOUND => {
+                        e.message = format!("#{n} 不是本仓库的变更请求（或不存在）：{}", e.message);
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            TargetKind::Issue => {
+                let r = self.send("GET", &self.repo_path(&format!("/issues/{n}")), None, None)?;
+                if r.body.get("pull_request").is_some_and(|v| !v.is_null()) {
+                    return Err(RpcError::invalid(format!(
+                        "#{n} 是变更请求，issue.comment 只能作用于议题"
+                    )));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 解析 `7`、`#7` 或本仓库的 `.../pull/7`、`.../issues/7` 链接：(编号, 链接写明的种类)。
+    fn parse_target(&self, target: Option<&str>) -> R<(u64, Option<TargetKind>)> {
         let t =
             target.ok_or_else(|| RpcError::invalid("缺少 target（变更请求或议题的编号或链接）"))?;
         let t = t.trim().trim_start_matches('#');
         let t = t.split('#').next().unwrap_or(t).trim_end_matches('/');
         if let Ok(n) = t.parse() {
-            return Ok(n);
+            return Ok((n, None));
         }
         let prefix = format!("https://github.com/{}/", self.config.repo);
         let rest = t.strip_prefix(&prefix).ok_or_else(|| {
@@ -525,11 +578,15 @@ impl<T: Transport> Plugin<T> {
         let (kind, n) = rest
             .split_once('/')
             .ok_or_else(|| RpcError::invalid(format!("看不懂 target {t}")))?;
-        if kind != "pull" && kind != "issues" {
-            return Err(RpcError::invalid(format!("看不懂 target {t}")));
-        }
-        n.parse()
-            .map_err(|_| RpcError::invalid(format!("看不懂 target {t}")))
+        let kind = match kind {
+            "pull" => TargetKind::Change,
+            "issues" => TargetKind::Issue,
+            _ => return Err(RpcError::invalid(format!("看不懂 target {t}"))),
+        };
+        let n = n
+            .parse()
+            .map_err(|_| RpcError::invalid(format!("看不懂 target {t}")))?;
+        Ok((n, Some(kind)))
     }
 
     // ---------- effect.observe ----------
@@ -539,7 +596,7 @@ impl<T: Transport> Plugin<T> {
     /// `#issuecomment-ID` 看评论存在。
     pub fn observe(&mut self, r: &str) -> R<EffectObservation> {
         let (base, frag) = r.split_once('#').unwrap_or((r, ""));
-        let n = self.target_number(Some(base))?;
+        let (n, _) = self.parse_target(Some(base))?;
         if let Some(id) = frag.strip_prefix("issuecomment-") {
             let id: u64 = id
                 .parse()
@@ -587,6 +644,13 @@ impl<T: Transport> Plugin<T> {
             effective: if frag == "merged" { merged } else { true },
             detail: json!({ "number": n, "state": state, "merged": merged }),
         })
+    }
+}
+
+fn kind_name(k: TargetKind) -> &'static str {
+    match k {
+        TargetKind::Change => "变更请求",
+        TargetKind::Issue => "议题",
     }
 }
 

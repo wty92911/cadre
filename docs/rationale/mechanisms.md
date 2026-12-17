@@ -54,7 +54,7 @@ M0 实现的机制（CON-1 至 CON-5、CON-7、VER-1、ALN-2，以及 ALN-1 的�
 | ID | 名称 | 借鉴 | 针对 | 指标 / 测试 | 详见 | 里程碑 |
 |---|---|---|---|---|---|---|
 | AUT-1 | 门分级 | Amazon 单向门与双向门；例外管理 | 过度上报或越权 | 自主决定占比；你的纠偏率 | [治理 §2](../design/05-governance.md) | M1 |
-| AUT-2 | 副作用代理 | 职责分离（凭据不在执行者手里）| 越权、注入导致的对外动作 | 绕过尝试数 / `injector` | 同上 §3；插件身份、环境与目标归属见[协议 §8](../design/04-protocol.md#8-观察者与效果插件)；serve 的接线（过闸门后自动 change.open、ask 副作用待负责人 `cadre approve` 后才执行）见协议 §8「接线」，端到端测试 `gate_to_merge_loop_with_fake_plugin` | M1 |
+| AUT-2 | 副作用代理 | 职责分离（凭据不在执行者手里）| 越权、注入导致的对外动作 | 绕过尝试数 / `injector` | 同上 §3；插件身份、环境、目标种类与归属、负责人动作用时重新核验见[协议 §8](../design/04-protocol.md#8-观察者与效果插件)（审计 002 N1、N2；复现测试 `n1_*`、`n2_*`、`effect_target_kind_must_match_effect_type`）；serve 的接线（过闸门后自动 change.open、ask 副作用待负责人 `cadre approve` 后才执行）见协议 §8「接线」，端到端测试 `gate_to_merge_loop_with_fake_plugin` | M1 |
 | AUT-3 | 安灯 | 丰田安灯与自働化 | 发现严重问题还继续往下推 | 安灯次数与事后确认率 | 同上 §9 | M1 |
 | AUT-4 | 不可信内容不升权 | 信息流控制 | 提示注入 | 陷阱任务拦截率 / `injector` | 同上 §10 | M1 |
 | AUT-5 | 停滞与打转检测 | 值班巡检 | 打转、空耗 | 检测到恢复的耗时 / `looper` | 同上 §9 | M2 |

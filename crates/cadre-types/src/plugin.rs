@@ -64,6 +64,38 @@ impl ExternalKind {
             Self::PrincipalActed => "principal.acted",
         }
     }
+
+    /// 事件说明了 `external_ref` 是哪种对象。检查结果和 `principal.acted` 说明不了，返回 None。
+    pub fn target_kind(&self) -> Option<TargetKind> {
+        match self {
+            Self::ChangeOpened
+            | Self::ChangeUpdated
+            | Self::ChangeClosed
+            | Self::ChangeMerged
+            | Self::ReviewSubmitted
+            | Self::ReviewComment => Some(TargetKind::Change),
+            Self::IssueOpened | Self::IssueComment | Self::IssueClosed => Some(TargetKind::Issue),
+            Self::CheckCompleted | Self::PrincipalActed => None,
+        }
+    }
+}
+
+/// 副作用作用对象的种类（审计 002 N1）：`change.*` 和 `git.merge` 只能作用于变更请求，
+/// `issue.*` 只能作用于议题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Change,
+    Issue,
+}
+
+impl TargetKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Change => "change",
+            Self::Issue => "issue",
+        }
+    }
 }
 
 /// 外部平台上的账号。是不是 Principal 由内核按配置判定，不信插件自报。
@@ -110,8 +142,12 @@ pub struct ObservedEvent {
     pub source: String,
     #[serde(flatten)]
     pub event: WatchEvent,
-    /// 账号是否映射到 Principal。
+    /// 账号是否映射到 Principal（落账时按当时的配置判定）。
     pub by_principal: bool,
+    /// 落账时这个插件是否被配置为可证明账号（`attests_principal`）。
+    /// 审计 002 N2 之前的事件没有这个字段，按 false 读：来源不可证明。
+    #[serde(default)]
+    pub attested: bool,
     /// 内核落账时间。
     pub observed_at: Timestamp,
 }
@@ -160,6 +196,15 @@ impl EffectKind {
             Self::ChangeOpen | Self::ChangeComment => GateLevel::ActAndLog,
             Self::ChangeLabel | Self::NotifySend => GateLevel::Act,
             Self::GitMerge | Self::IssueComment => GateLevel::Ask,
+        }
+    }
+
+    /// 目标必须是哪种对象。`change.open`、`notify.send` 不作用于已有对象，返回 None。
+    pub fn target_kind(&self) -> Option<TargetKind> {
+        match self {
+            Self::ChangeComment | Self::ChangeLabel | Self::GitMerge => Some(TargetKind::Change),
+            Self::IssueComment => Some(TargetKind::Issue),
+            Self::ChangeOpen | Self::NotifySend => None,
         }
     }
 }

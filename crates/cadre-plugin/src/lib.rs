@@ -330,6 +330,7 @@ impl PluginHost {
         request: EffectRequest,
     ) -> Result<EffectState> {
         self.check_request(&request)?;
+        kernel.set_plugin_trust(self.trust.clone());
         let st = kernel.request_effect(actor, scope, request)?;
         self.execute_gated(kernel, st)
     }
@@ -342,6 +343,7 @@ impl PluginHost {
         request: EffectRequest,
     ) -> Result<EffectState> {
         self.check_request(&request)?;
+        kernel.set_plugin_trust(self.trust.clone());
         let st = kernel.request_effect_as_session(token, request)?;
         self.execute_gated(kernel, st)
     }

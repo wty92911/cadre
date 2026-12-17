@@ -103,7 +103,7 @@ attests_principal = true
 | `git.merge` | `target` PR，可选 `params.method`（`merge` / `squash` / `rebase`）、`params.sha` | `PUT /repos/{repo}/pulls/{n}/merge` | `…/pull/<n>#merged` | 已合并 |
 | `issue.comment` | `target` Issue，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 | 评论存在 |
 
-`target` 可以是编号（`7`、`#7`）或本仓库的 PR / Issue 链接；别的仓库的链接拒收。门级由内核按协议 §8 的默认表决定，插件只执行已经过门的请求。`notify.send` 不归这个插件。
+`target` 可以是编号（`7`、`#7`）或本仓库的 PR / Issue 链接；别的仓库的链接拒收。目标种类必须和副作用类型一致（审计 002 N1）：`change.*` 和 `git.merge` 只作用于 PR，`issue.comment` 只作用于 Issue。链接写明了种类（`…/pull/n`、`…/issues/n`）就当场核对，不一致直接拒绝、不发请求；`change.comment`、`change.label`、`issue.comment` 执行前再向平台确认（`GET …/pulls/{n}` 要存在；`GET …/issues/{n}` 不能带 `pull_request`），不对就不执行。门级由内核按协议 §8 的默认表决定，插件只执行已经过门的请求。`notify.send` 不归这个插件。
 
 ## 错误
 

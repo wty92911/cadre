@@ -216,10 +216,10 @@ fn effects_call_rest_and_observe() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen[0].body.as_ref().unwrap()["head"], "cadre/G-6/C-14");
     assert_eq!(
-        seen[3].body.as_ref().unwrap()["reviewers"],
+        seen[5].body.as_ref().unwrap()["reviewers"],
         json!(["owner"])
     );
-    assert_eq!(seen[4].body.as_ref().unwrap()["merge_method"], "squash");
+    assert_eq!(seen[6].body.as_ref().unwrap()["merge_method"], "squash");
 }
 
 #[test]
@@ -279,6 +279,57 @@ fn effect_input_is_validated_before_any_request() {
         );
     }
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn effect_target_kind_must_match_effect_type() {
+    // 审计 002 N1：change.comment 的目标填成议题地址，插件照常评论，绕过了 issue.comment 的审批。
+    let (mut p, seen) = plugin("target_kind.json");
+    let issue_url = "https://github.com/acme/widgets/issues/3";
+    let pull_url = "https://github.com/acme/widgets/pull/8";
+    // 链接写明了种类：当场拒绝，不发任何请求。
+    for r in [
+        eff(
+            EffectKind::ChangeComment,
+            Some(issue_url),
+            json!({"body": "x"}),
+        ),
+        eff(
+            EffectKind::ChangeLabel,
+            Some(issue_url),
+            json!({"labels": ["a"]}),
+        ),
+        eff(EffectKind::GitMerge, Some(issue_url), json!({})),
+        eff(
+            EffectKind::IssueComment,
+            Some(pull_url),
+            json!({"body": "x"}),
+        ),
+    ] {
+        let e = p.execute(&r).unwrap_err();
+        assert_eq!(e.code, codes::INVALID_PARAMS, "{r:?}");
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    // 只给编号：向平台确认种类，不对就不执行（回放里没有任何写请求）。
+    let e = p
+        .execute(&eff(
+            EffectKind::ChangeComment,
+            Some("3"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    let e = p
+        .execute(&eff(
+            EffectKind::IssueComment,
+            Some("#8"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::INVALID_PARAMS);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r.method == "GET"), "{seen:?}");
 }
 
 #[test]

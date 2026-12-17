@@ -77,6 +77,9 @@ pub struct Kernel {
     clock: Arc<dyn Clock>,
     /// 受信执行路径（见 [`exec`]）。默认 [`ProcessExecutor`]，由构造内核的一方替换。
     executor: Arc<dyn Executor>,
+    /// 当前的插件信任配置，按插件 ID。由组合根或插件宿主登记（[`Kernel::set_plugin_trust`]）；
+    /// 没登记的插件，它报过的负责人动作一律不可信。
+    trust: Mutex<std::collections::BTreeMap<String, PluginTrust>>,
 }
 
 /// [`Kernel::execute`] 的请求：在 `cwd` 里执行 `cmd`。
@@ -93,6 +96,8 @@ struct Ctx<'a> {
     conn: &'a Connection,
     now: Timestamp,
     config: &'a KernelConfig,
+    /// 当前登记的插件信任配置（快照）。授权时按它重新核验负责人动作（审计 002 N2）。
+    trust: Vec<PluginTrust>,
 }
 
 impl Ctx<'_> {
@@ -188,6 +193,7 @@ impl Kernel {
             config,
             clock,
             executor: Arc::new(ProcessExecutor),
+            trust: Mutex::new(Default::default()),
         })
     }
 
@@ -202,6 +208,19 @@ impl Kernel {
         &self.config
     }
 
+    /// 登记（或替换）一个插件当前的信任配置。授权和投影用到负责人动作时，
+    /// 按这里的配置重新核验：插件现在仍是可证明账号、账号现在仍是负责人（审计 002 N2）。
+    /// 只该由组合根或插件宿主按 realm 配置调用。
+    pub fn set_plugin_trust(&self, trust: PluginTrust) {
+        let mut m = self.trust.lock().unwrap_or_else(|e| e.into_inner());
+        m.insert(trust.plugin.clone(), trust);
+    }
+
+    fn trust_snapshot(&self) -> Vec<PluginTrust> {
+        let m = self.trust.lock().unwrap_or_else(|e| e.into_inner());
+        m.values().cloned().collect()
+    }
+
     fn write<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn
@@ -211,6 +230,7 @@ impl Kernel {
             conn: &tx,
             now: self.clock.now(),
             config: &self.config,
+            trust: self.trust_snapshot(),
         };
         let out = f(&ctx)?; // 出错时事务随 drop 回滚
         tx.commit().st()?;
