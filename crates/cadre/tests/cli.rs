@@ -810,6 +810,72 @@ fn show_checkpoints_and_events() {
 }
 
 #[test]
+fn status_shows_latest_checkpoint_next_action_and_age() {
+    let env = Env::new();
+    let (_g, c) = env.goal_and_commitment(&[]);
+    let c2 = {
+        let o = env.p(&[
+            "commit",
+            "new",
+            "--goal",
+            "G-1",
+            "--title",
+            "没有检查点的承诺",
+            "--check",
+            "true",
+        ]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        o.json()["data"]["id"].as_str().unwrap().to_string()
+    };
+
+    // 还没有检查点：JSON 里是 null，人类输出里没有“下一步”行
+    let before = env.p(&["status"]).json();
+    let cs = &before["data"]["goals"][0]["commitments"];
+    assert!(cs[0]["latest_checkpoint"].is_null());
+    assert!(
+        env.exec(None, &env.repo, &["status"])
+            .stdout
+            .contains("承诺 C-1")
+    );
+    assert!(
+        !env.exec(None, &env.repo, &["status"])
+            .stdout
+            .contains("下一步")
+    );
+
+    let token = env.join(&c);
+    for n in ["一", "二"] {
+        let o = env.s(
+            &token,
+            &["checkpoint", "--situation", n, "--next", &format!("做{n}")],
+        );
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    }
+
+    let v = env.p(&["status"]).json();
+    let cs = v["data"]["goals"][0]["commitments"].as_array().unwrap();
+    let of = |id: &str| {
+        cs.iter()
+            .find(|x| x["commitment"]["id"] == json!(id))
+            .unwrap()
+    };
+    let latest = &of(&c)["latest_checkpoint"];
+    assert_eq!(latest["next_action"], json!("做二"), "取最新一条");
+    assert_eq!(latest["id"], json!("K-2"));
+    assert!(latest["at"].as_i64().unwrap() > 0);
+    assert!(latest["age_ms"].as_i64().unwrap() >= 0);
+    assert!(
+        of(&c2)["latest_checkpoint"].is_null(),
+        "没检查点的承诺是 null"
+    );
+
+    let human = env.exec(None, &env.repo, &["status"]).stdout;
+    assert!(human.contains("下一步：做二（刚刚）"), "{human}");
+    assert!(!human.contains("做一"), "{human}");
+    assert_eq!(human.matches("下一步").count(), 1, "{human}");
+}
+
+#[test]
 fn serve_once_with_nothing_to_do() {
     let env = Env::new();
     let out = env.p(&["serve", "--once", "--runner", "script"]);
