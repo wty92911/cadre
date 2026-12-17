@@ -1,0 +1,21 @@
+[package]
+name = "cadre-plugin-github"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GitHub 第一方插件：把 PR、评审、检查、Issue 映射成中性事件，执行受门级约束的副作用（协议 §8）"
+
+[[bin]]
+name = "cadre-plugin-github"
+path = "src/main.rs"
+
+[dependencies]
+cadre-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+cadre-kernel.workspace = true
+cadre-plugin = { path = "../cadre-plugin" }
+tempfile.workspace = true

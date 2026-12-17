@@ -1,0 +1,343 @@
+//! 全部用录制的响应回放（tests/fixtures/*.json），不访问网络。
+
+use super::transport::{Interaction, ReplayTransport};
+use super::*;
+
+fn fixture(name: &str) -> Vec<Interaction> {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn config() -> Config {
+    Config::from_args(
+        &["--repo", "acme/widgets", "--principal", "owner"].map(String::from),
+        Some("tok".into()),
+    )
+    .unwrap()
+}
+
+fn plugin(
+    name: &str,
+) -> (
+    Plugin<ReplayTransport>,
+    std::sync::Arc<std::sync::Mutex<Vec<Request>>>,
+) {
+    let t = ReplayTransport::new(fixture(name));
+    let seen = t.seen.clone();
+    (Plugin::new(config(), t), seen)
+}
+
+fn kinds(evs: &[WatchEvent]) -> Vec<(&str, &str)> {
+    evs.iter()
+        .map(|e| (e.kind.as_str(), e.actor.account.as_str()))
+        .collect()
+}
+
+#[test]
+fn config_requires_repo_and_reads_principals() {
+    assert!(Config::from_args(&[], None).is_err());
+    assert!(Config::from_args(&["--repo".into(), "bad".into()], None).is_err());
+    let c = config();
+    assert_eq!(c.principals, vec!["owner".to_string()]);
+    assert_eq!(c.api, DEFAULT_API);
+}
+
+#[test]
+fn describe_lists_neutral_types_and_token() {
+    let d = Plugin::<ReplayTransport>::describe();
+    assert_eq!(d.id, "github");
+    assert_eq!(d.events.len(), ExternalKind::ALL.len());
+    assert!(!d.effects.contains(&EffectKind::NotifySend));
+    assert_eq!(d.credentials, vec!["GITHUB_TOKEN".to_string()]);
+}
+
+#[test]
+fn first_poll_pages_maps_and_marks_trust() {
+    let (mut p, seen) = plugin("poll_first.json");
+    let r = p.poll(None).unwrap();
+    assert_eq!(
+        kinds(&r.events),
+        vec![
+            ("change.opened", "bot-dev"),
+            ("review.comment", "reviewer"),
+            ("review.submitted", "owner"),
+            ("principal.acted", "owner"),
+            ("issue.comment", "stranger"),
+            ("principal.acted", "owner"),
+            ("check.completed", "app/github-actions"),
+            ("check.completed", "owner"),
+        ]
+    );
+    let by_id = |id: &str| r.events.iter().find(|e| e.id == id).unwrap();
+    // 非负责人正文不可信，负责人的可信。
+    let inj = by_id("gh-event:1004");
+    assert_eq!(inj.data["body_trusted"], false);
+    assert_eq!(
+        inj.external_ref,
+        "https://github.com/acme/widgets/issues/3#issuecomment-77"
+    );
+    let review = by_id("gh-event:1003");
+    assert_eq!(review.data["verdict"], "approve");
+    assert_eq!(review.data["body_trusted"], true);
+    assert_eq!(by_id("gh-event:1003:principal").data["action"], "reviewed");
+    assert_eq!(by_id("gh-event:1005:principal").data["action"], "pushed");
+    let rc = by_id("gh-event:1002");
+    assert_eq!(rc.data["path"], "src/lib.rs");
+    assert_eq!(rc.data["line"], 12);
+    let run = by_id("gh-check-run:9001");
+    assert_eq!(run.data["conclusion"], "failure");
+    assert_eq!(by_id("gh-workflow-run:501:1").data["conclusion"], "success");
+    // 令牌放在请求头里；没有正文的 GET 不带 body。
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].headers["Authorization"], "Bearer tok");
+    assert!(!seen[0].headers.contains_key("If-None-Match"));
+    let cur: Cursor = serde_json::from_str(r.cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(cur.event_id.as_deref(), Some("1005"));
+    assert_eq!(cur.etag.as_deref(), Some("W/\"e1\""));
+    assert_eq!(cur.runs_since.as_deref(), Some("2026-12-01T10:07:00Z"));
+    assert_eq!(cur.heads, vec!["aaa111".to_string()]);
+}
+
+#[test]
+fn second_poll_uses_etag_and_runs_since() {
+    let cur = Cursor {
+        event_id: Some("1005".into()),
+        etag: Some("W/\"e1\"".into()),
+        runs_since: Some("2026-12-01T10:07:00Z".into()),
+        heads: vec!["aaa111".into()],
+    };
+    let (mut p, seen) = plugin("poll_second.json");
+    let r = p.poll(Some(&serde_json::to_string(&cur).unwrap())).unwrap();
+    let ids: Vec<&str> = r.events.iter().map(|e| e.id.as_str()).collect();
+    // 9001 重复上报，由内核按事件 ID 去重；501 早于 runs_since，不再上报。
+    assert_eq!(
+        ids,
+        vec![
+            "gh-check-run:9001",
+            "gh-check-run:9002",
+            "gh-workflow-run:502:1",
+            "gh-workflow-run:503:2"
+        ]
+    );
+    assert_eq!(seen.lock().unwrap()[0].headers["If-None-Match"], "W/\"e1\"");
+    let next: Cursor = serde_json::from_str(r.cursor.as_deref().unwrap()).unwrap();
+    assert_eq!(next.event_id.as_deref(), Some("1005"));
+    assert_eq!(next.etag.as_deref(), Some("W/\"e1\""));
+    assert_eq!(next.runs_since.as_deref(), Some("2026-12-01T11:00:00Z"));
+}
+
+#[test]
+fn rate_limit_and_not_found_are_typed_errors() {
+    let (mut p, _) = plugin("poll_rate_limited.json");
+    let e = p.poll(None).unwrap_err();
+    assert_eq!(e.code, codes::RATE_LIMITED);
+    assert_eq!(e.data["reset"], 1765000000);
+    let (mut p, _) = plugin("poll_secondary_limit.json");
+    let e = p.poll(None).unwrap_err();
+    assert_eq!(e.code, codes::RATE_LIMITED);
+    assert_eq!(e.data["retry_after"], 60);
+    let (mut p, _) = plugin("poll_not_found.json");
+    assert_eq!(p.poll(None).unwrap_err().code, codes::NOT_FOUND);
+    let (mut p, _) = plugin("poll_not_found.json");
+    assert_eq!(
+        p.poll(Some("not json")).unwrap_err().code,
+        codes::INVALID_PARAMS
+    );
+}
+
+fn eff(kind: EffectKind, target: Option<&str>, params: Value) -> EffectRequest {
+    EffectRequest {
+        kind,
+        plugin: "github".into(),
+        target: target.map(String::from),
+        params,
+    }
+}
+
+#[test]
+fn effects_call_rest_and_observe() {
+    let (mut p, seen) = plugin("effects.json");
+    let o = p
+        .execute(&eff(
+            EffectKind::ChangeOpen,
+            None,
+            json!({"head": "cadre/G-6/C-14", "base": "main", "title": "C-14", "body": "说明"}),
+        ))
+        .unwrap();
+    assert_eq!(
+        o.external_ref.as_deref(),
+        Some("https://github.com/acme/widgets/pull/8")
+    );
+    let pr = o.external_ref.unwrap();
+    let o = p
+        .execute(&eff(
+            EffectKind::ChangeComment,
+            Some(&pr),
+            json!({"body": "已修"}),
+        ))
+        .unwrap();
+    assert_eq!(o.detail["comment_id"], 123);
+    let o = p
+        .execute(&eff(
+            EffectKind::ChangeLabel,
+            Some("#8"),
+            json!({"labels": ["cadre", "needs-review"], "reviewers": ["owner"]}),
+        ))
+        .unwrap();
+    let labels_ref = o.external_ref.unwrap();
+    assert_eq!(
+        labels_ref,
+        "https://github.com/acme/widgets/pull/8#labels=cadre,needs-review"
+    );
+    let o = p
+        .execute(&eff(
+            EffectKind::GitMerge,
+            Some("8"),
+            json!({"method": "squash"}),
+        ))
+        .unwrap();
+    let merge_ref = o.external_ref.unwrap();
+    assert_eq!(o.detail["sha"], "fff000");
+    let o = p
+        .execute(&eff(
+            EffectKind::IssueComment,
+            Some("https://github.com/acme/widgets/issues/3"),
+            json!({"body": "收到"}),
+        ))
+        .unwrap();
+    let comment_ref = o.external_ref.unwrap();
+
+    assert!(p.observe(&merge_ref).unwrap().effective);
+    let lab = p.observe(&labels_ref).unwrap();
+    assert!(!lab.effective);
+    assert_eq!(lab.detail["missing"], json!(["needs-review"]));
+    assert!(!p.observe(&comment_ref).unwrap().effective);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0].body.as_ref().unwrap()["head"], "cadre/G-6/C-14");
+    assert_eq!(
+        seen[3].body.as_ref().unwrap()["reviewers"],
+        json!(["owner"])
+    );
+    assert_eq!(seen[4].body.as_ref().unwrap()["merge_method"], "squash");
+}
+
+#[test]
+fn effect_errors_forbidden_not_found_rejected_unauthorized() {
+    let (mut p, _) = plugin("effect_errors.json");
+    let merge = eff(EffectKind::GitMerge, Some("9"), json!({}));
+    let e = p.execute(&merge).unwrap_err();
+    assert_eq!(e.code, codes::FORBIDDEN);
+    assert_eq!(e.data["status"], 403);
+    let e = p
+        .execute(&eff(
+            EffectKind::IssueComment,
+            Some("404"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    assert_eq!(p.execute(&merge).unwrap_err().code, codes::REJECTED);
+    let e = p
+        .execute(&eff(
+            EffectKind::ChangeComment,
+            Some("9"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::UNAUTHORIZED);
+}
+
+#[test]
+fn effect_input_is_validated_before_any_request() {
+    let (mut p, seen) = plugin("effect_errors.json");
+    let bad = [
+        eff(EffectKind::ChangeOpen, None, json!({"head": "x"})),
+        eff(EffectKind::ChangeComment, None, json!({"body": "x"})),
+        eff(
+            EffectKind::ChangeComment,
+            Some("https://github.com/other/repo/pull/1"),
+            json!({"body": "x"}),
+        ),
+        eff(EffectKind::ChangeLabel, Some("1"), json!({})),
+        eff(
+            EffectKind::GitMerge,
+            Some("1"),
+            json!({"method": "octopus"}),
+        ),
+        eff(EffectKind::NotifySend, None, json!({})),
+        EffectRequest {
+            plugin: "other".into(),
+            ..eff(EffectKind::GitMerge, Some("1"), json!({}))
+        },
+    ];
+    for r in bad {
+        assert_eq!(
+            p.execute(&r).unwrap_err().code,
+            codes::INVALID_PARAMS,
+            "{r:?}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn missing_token_is_unauthorized_without_request() {
+    let t = ReplayTransport::new(fixture("poll_first.json"));
+    let seen = t.seen.clone();
+    let mut c = config();
+    c.token = None;
+    let mut p = Plugin::new(c, t);
+    assert_eq!(p.poll(None).unwrap_err().code, codes::UNAUTHORIZED);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn closed_and_merged_changes_map_and_untrack_heads() {
+    let pr_event = |id: &str, action: &str, merged: bool| {
+        json!({"id": id, "type": "PullRequestEvent", "actor": {"login": "owner"},
+               "payload": {"action": action, "number": 7, "pull_request": {
+                 "html_url": "https://github.com/acme/widgets/pull/7", "merged": merged,
+                 "head": {"sha": "aaa111"}}}})
+    };
+    let p = vec!["owner".to_string()];
+    let m = map_repo_event(&pr_event("1", "closed", true), &p);
+    assert_eq!(m[0].kind, ExternalKind::ChangeMerged);
+    assert_eq!(m[1].data["action"], "merged");
+    assert_eq!(
+        map_repo_event(&pr_event("2", "closed", false), &p)[0].kind,
+        ExternalKind::ChangeClosed
+    );
+    assert_eq!(
+        map_repo_event(&pr_event("3", "synchronize", false), &[])[0].kind,
+        ExternalKind::ChangeUpdated
+    );
+    assert_eq!(
+        map_repo_event(&pr_event("3", "synchronize", false), &[]).len(),
+        1
+    );
+    let mut heads = vec!["aaa111".to_string()];
+    track_heads(&mut heads, &pr_event("4", "closed", true));
+    assert!(heads.is_empty());
+    let issue = json!({"id": "5", "type": "IssuesEvent", "actor": {"login": "x"},
+        "payload": {"action": "closed", "issue": {"number": 3, "html_url": "u"}}});
+    assert_eq!(
+        map_repo_event(&issue, &p)[0].kind,
+        ExternalKind::IssueClosed
+    );
+    let labeled = json!({"id": "6", "type": "IssuesEvent", "actor": {"login": "x"},
+        "payload": {"action": "labeled", "issue": {}}});
+    assert!(map_repo_event(&labeled, &p).is_empty());
+}
+
+#[test]
+fn link_header_parsing() {
+    assert_eq!(
+        next_link(Some(
+            "<https://a/x?page=2>; rel=\"next\", <https://a/x?page=5>; rel=\"last\""
+        )),
+        Some("https://a/x?page=2".into())
+    );
+    assert_eq!(next_link(Some("<https://a/x?page=1>; rel=\"prev\"")), None);
+    assert_eq!(next_link(None), None);
+}
