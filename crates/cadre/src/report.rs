@@ -179,9 +179,9 @@ fn advice(kind: &str, gate_source: &str, verified: bool, scope: &str) -> (String
     let recommendation = if gate_source == "ownership-unknown" {
         "先核对目标是不是 cadre 建的，确认后再批准".to_string()
     } else if verified {
-        format!("批准：{scope} 已过闸门")
+        format!("批准，{scope} 已过闸门")
     } else if scope.starts_with("C-") {
-        format!("暂不批：{scope} 还没过闸门")
+        format!("暂不批，{scope} 还没过闸门")
     } else {
         "看过目标和参数再定".to_string()
     };
