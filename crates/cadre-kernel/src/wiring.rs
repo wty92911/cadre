@@ -6,7 +6,8 @@
 //!   change.open 执行结果的 `change`（没有时退回 `external_ref`），就落到那个承诺上。
 //!   事件自身的链接（评审、运行的地址）不参与路由。
 //! - `check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近一次落账的
-//!   change.* 事件或过闸门声明里的 sha，取较新的）。没带 `change` 的检查按 head 找变更。
+//!   change.* 事件或过闸门声明里的 sha，取较新的）。没带 `change` 的检查只在活动变更里按 head
+//!   和来源分支（`data.branch`）找，候选不唯一就不路由、不返工（审计 004 B1）。
 //! - 对不上的事件不落账（只推进游标）。
 //! - `review.submitted` 且 `data.verdict = request_changes`、`check.completed` 且
 //!   `data.conclusion = failure`：已验收的承诺重开为 active（可派工），并发 actionable 消息；
@@ -594,16 +595,52 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
     let Some(sha) = nonempty(ev.head_sha.as_deref()) else {
         return Ok(None);
     };
-    let candidates = match change {
-        Some(k) => change_owner(conn, plugin, k)?.into_iter().collect(),
-        None => changed_commitments(conn, plugin)?,
-    };
-    for c in candidates {
-        if current_head(conn, &c, plugin)?.as_deref() == Some(sha) {
-            return Ok(Some(c));
-        }
+    if let Some(k) = change {
+        // 插件给了变更关联：只认这一个。
+        let Some(c) = change_owner(conn, plugin, k)? else {
+            return Ok(None);
+        };
+        return Ok((current_head(conn, &c, plugin)?.as_deref() == Some(sha)).then_some(c));
     }
-    Ok(None)
+    // 只有提交级结果（审计 004 B1）：按活动（未关闭未合并）变更、head 和来源分支缩小候选；
+    // 仍不唯一或来源分支不符就不路由（留在插件流上告警），不重开、不作废。
+    let branch = ev.data.get("branch").and_then(Value::as_str);
+    let mut found = Vec::new();
+    for c in changed_commitments(conn, plugin)? {
+        if !change_active(conn, &c, plugin)?
+            || current_head(conn, &c, plugin)?.as_deref() != Some(sha)
+        {
+            continue;
+        }
+        if let Some(b) = branch
+            && q::commitment(conn, &c)?.branch.as_deref() != Some(b)
+        {
+            continue;
+        }
+        found.push(c);
+    }
+    Ok(if found.len() == 1 { found.pop() } else { None })
+}
+
+/// 承诺上 `plugin` 开出的变更请求是否还开着：最近一条 change.* 不是关闭或合并。
+fn change_active(conn: &Connection, commitment: &str, plugin: &str) -> Result<bool> {
+    let last: Option<String> = conn
+        .query_row(
+            "SELECT json_extract(payload, '$.type') FROM events
+             WHERE stream = ?1 AND kind = ?2
+               AND json_extract(payload, '$.source') = ?3
+               AND json_extract(payload, '$.type') IN
+                   ('change.opened', 'change.updated', 'change.closed', 'change.merged')
+             ORDER BY pos DESC LIMIT 1",
+            rusqlite::params![commitment, kinds::EXTERNAL_OBSERVED, plugin],
+            |r| r.get(0),
+        )
+        .optional()
+        .st()?;
+    Ok(!matches!(
+        last.as_deref(),
+        Some("change.closed" | "change.merged")
+    ))
 }
 
 /// 由 `plugin` 开出过变更请求的承诺，最近的在前。
@@ -1016,11 +1053,17 @@ mod tests {
     /// 有分支的承诺，在 `sha` 过闸门，变更请求已开（`repo#1`）。
     fn verified_with_change(sha: &str) -> (Kernel, Commitment) {
         let (k, g) = kernel_and_goal();
+        let c = add_verified(&k, &g, "cadre/G-1/C-1", sha, CHANGE);
+        (k, c)
+    }
+
+    /// 在目标 `g` 下再开一个有分支的承诺，在 `sha` 过闸门，变更请求 `change` 已开。
+    fn add_verified(k: &Kernel, g: &str, branch: &str, sha: &str, change: &str) -> Commitment {
         let c = k
             .open_commitment_by(
                 &Actor::Principal,
                 NewCommitment {
-                    goal: g,
+                    goal: g.into(),
                     title: "加功能".into(),
                     traces_to: vec![],
                     acceptance: Acceptance {
@@ -1028,12 +1071,12 @@ mod tests {
                         criteria: vec![],
                     },
                     risk: Risk::Low,
-                    branch: Some("cadre/G-1/C-1".into()),
+                    branch: Some(branch.into()),
                 },
                 WriteOpts::default(),
             )
             .unwrap();
-        gate(&k, &c.id, sha);
+        gate(k, &c.id, sha);
         let open = k
             .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
             .unwrap();
@@ -1041,13 +1084,13 @@ mod tests {
         k.record_effect_executed(
             &open[0].record.id,
             EffectOutcome {
-                external_ref: Some("plat://changes/1".into()),
-                change: Some(CHANGE.into()),
+                external_ref: Some(format!("plat://changes/{change}")),
+                change: Some(change.into()),
                 detail: Value::Null,
             },
         )
         .unwrap();
-        (k, c)
+        c
     }
 
     /// 开一班，在 `sha` 上记一张通过的凭证并过闸门。
@@ -1268,6 +1311,66 @@ mod tests {
         let u = updates(&k, &c.id);
         assert_eq!(u[0]["reason"], "检查失败");
         assert!(u[0].get("drift_head").is_none());
+    }
+
+    /// 不带所属变更的失败检查（只有提交级结果）。
+    fn bare_failing_check(id: &str, sha: &str, branch: Option<&str>) -> WatchEvent {
+        let mut ev = change_event(id, ExternalKind::CheckCompleted, sha);
+        ev.change = None;
+        ev.data = json!({ "conclusion": "failure", "branch": branch });
+        ev
+    }
+
+    #[test]
+    fn bare_check_routes_only_to_unique_active_change_on_its_branch() {
+        // 审计 004 B1：来源分支相符、唯一候选，照常按检查失败重开。
+        let (k, c) = verified_with_change("sha1");
+        let p = poll(
+            &k,
+            vec![bare_failing_check("k1", "sha1", Some("cadre/G-1/C-1"))],
+        );
+        assert_eq!(p.unrouted, 0);
+        assert!(p.wakes[0].reopened);
+        assert_eq!(updates(&k, &c.id)[0]["reason"], "检查失败");
+    }
+
+    #[test]
+    fn bare_check_on_other_branch_with_same_sha_does_not_reopen() {
+        // 别的分支上同 SHA 的失败运行（例如推到 main 的 push 运行）：只告警，不重开、不作废。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let p = poll(&k, vec![bare_failing_check("k1", "sha1", Some("main"))]);
+        assert_eq!(p.unrouted, 1);
+        assert!(p.wakes.is_empty());
+        assert_eq!(
+            k.commitment(&c.id).unwrap().status,
+            CommitmentStatus::Verified
+        );
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+    }
+
+    #[test]
+    fn bare_check_shared_by_two_changes_does_not_reopen_either() {
+        // 两个变更请求共用同一个 SHA，检查又不带分支：仍有两个候选，只告警。
+        let (k, g) = kernel_and_goal();
+        let a = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
+        let b = add_verified(&k, &g, "cadre/G-1/C-2", "sha1", "repo#2");
+        let p = poll(&k, vec![bare_failing_check("k1", "sha1", None)]);
+        assert_eq!(p.unrouted, 1);
+        for c in [&a, &b] {
+            assert_eq!(
+                k.commitment(&c.id).unwrap().status,
+                CommitmentStatus::Verified
+            );
+        }
+        // 带分支就能分清：只重开那一个。
+        let p = poll(
+            &k,
+            vec![bare_failing_check("k2", "sha1", Some("cadre/G-1/C-2"))],
+        );
+        assert_eq!(p.unrouted, 0);
+        assert_eq!(p.wakes[0].commitment, b.id);
+        assert!(p.wakes[0].reopened);
     }
 
     #[test]
