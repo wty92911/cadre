@@ -586,9 +586,18 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
     let change = nonempty(ev.change.as_deref());
     if ev.kind != ExternalKind::CheckCompleted {
         let key = change.or(nonempty(Some(&ev.external_ref)));
-        return match key {
-            Some(k) => change_owner(conn, plugin, k),
-            None => Ok(None),
+        let Some(k) = key else {
+            return Ok(None);
+        };
+        if let Some(c) = change_owner(conn, plugin, k)? {
+            return Ok(Some(c));
+        }
+        // 旧格式开单（执行结果只有链接、没有 `change`）的别名（审计 004 A2）：
+        // 插件在 `data.change_link` 给出变更请求的链接，只和同插件的旧 change.open
+        // 执行结果的 `external_ref` 逐字相等时才认。
+        return match (change, ev.data.get("change_link").and_then(Value::as_str)) {
+            (Some(_), Some(link)) => legacy_change_owner(conn, plugin, link),
+            _ => Ok(None),
         };
     }
     // 检查结果：没有提交 SHA 就无从核对，不路由。
@@ -720,6 +729,40 @@ fn change_owner(conn: &Connection, plugin: &str, r: &str) -> Result<Option<Id>> 
         .st()?;
     let ids = stmt
         .query_map(rusqlite::params![kinds::EFFECT_EXECUTED, r], |row| {
+            row.get::<_, String>(0)
+        })
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    for id in ids {
+        let st = effect_state(conn, &id)?;
+        if st.record.request.plugin == plugin
+            && st.record.request.kind == EffectKind::ChangeOpen
+            && q::find_commitment(conn, &st.record.scope)?.is_some()
+        {
+            return Ok(Some(st.record.scope));
+        }
+    }
+    Ok(None)
+}
+
+/// 旧格式开单的别名：同插件、`outcome.change` 为空、`outcome.external_ref` 恰为 `link` 的
+/// change.open 执行结果属于哪个承诺。新格式开单不走这里，免得链接和稳定引用混认。
+fn legacy_change_owner(conn: &Connection, plugin: &str, link: &str) -> Result<Option<Id>> {
+    let link = link.trim();
+    if link.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.id') FROM events
+             WHERE kind = ?1 AND json_extract(payload, '$.outcome.change') IS NULL
+               AND json_extract(payload, '$.outcome.external_ref') = ?2
+             ORDER BY pos DESC",
+        )
+        .st()?;
+    let ids = stmt
+        .query_map(rusqlite::params![kinds::EFFECT_EXECUTED, link], |row| {
             row.get::<_, String>(0)
         })
         .st()?
@@ -1371,6 +1414,74 @@ mod tests {
         assert_eq!(p.unrouted, 0);
         assert_eq!(p.wakes[0].commitment, b.id);
         assert!(p.wakes[0].reopened);
+    }
+
+    #[test]
+    fn legacy_open_is_found_by_new_review_via_change_link() {
+        // 审计 004 A2：旧格式开单（执行结果只有链接），新格式评审带稳定引用和 change_link。
+        let (k, g) = kernel_and_goal();
+        let c = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "unused");
+        // 把这次开单改成旧格式：再开一个承诺，用只有链接的执行结果。
+        let legacy = k
+            .open_commitment_by(
+                &Actor::Principal,
+                NewCommitment {
+                    goal: g.clone(),
+                    title: "旧开单".into(),
+                    traces_to: vec![],
+                    acceptance: Acceptance {
+                        checks: vec![],
+                        criteria: vec![],
+                    },
+                    risk: Risk::Low,
+                    branch: None,
+                },
+                WriteOpts::default(),
+            )
+            .unwrap();
+        gate(&k, &legacy.id, "sha9");
+        let open = k
+            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
+            .unwrap();
+        let open = open.iter().find(|e| e.record.scope == legacy.id).unwrap();
+        k.record_effect_executed(
+            &open.record.id,
+            EffectOutcome {
+                external_ref: Some("plat://changes/9".into()),
+                change: None,
+                detail: Value::Null,
+            },
+        )
+        .unwrap();
+        // 评审批准 → 申请合并并批准。
+        let mut ok = change_event("r1", ExternalKind::ReviewSubmitted, "sha9");
+        ok.change = Some("repo#9".into());
+        ok.data = json!({ "verdict": "approve", "change_link": "plat://changes/9" });
+        assert_eq!(poll(&k, vec![ok]).unrouted, 0);
+        let m = k
+            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
+            .unwrap();
+        let merge = m.iter().find(|e| e.record.scope == legacy.id).unwrap();
+        k.approve_effect(&merge.record.id, None).unwrap();
+        // 回放同 SHA 的 request_changes：返工落账、合并作废，不再发合并。
+        let mut rc = change_event("r2", ExternalKind::ReviewSubmitted, "sha9");
+        rc.change = Some("repo#9".into());
+        rc.data = json!({ "verdict": "request_changes", "change_link": "plat://changes/9" });
+        let p = poll(&k, vec![rc]);
+        assert_eq!(p.unrouted, 0);
+        assert_eq!(p.wakes[0].commitment, legacy.id);
+        assert!(p.wakes[0].reopened);
+        assert_eq!(updates(&k, &legacy.id)[0]["reason"], "评审要求修改");
+        assert_eq!(
+            k.effect(&merge.record.id).unwrap().status,
+            EffectStatus::Rejected
+        );
+        // 另一个承诺不受影响；链接对不上的不认。
+        assert!(updates(&k, &c.id).is_empty());
+        let mut stray = change_event("r3", ExternalKind::ReviewSubmitted, "sha9");
+        stray.change = Some("repo#10".into());
+        stray.data = json!({ "verdict": "request_changes", "change_link": "plat://changes/10" });
+        assert_eq!(poll(&k, vec![stray]).unrouted, 1);
     }
 
     #[test]
