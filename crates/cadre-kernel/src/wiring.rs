@@ -300,9 +300,7 @@ fn wake(cx: &Ctx<'_>, commitment: &str, ev: &WatchEvent, event: &Event) -> Resul
         consumed: false,
         at: cx.now,
     };
-    cx.emit(
-        Draft::new(&m.to, kinds::MESSAGE_SENT, &m.from, to_value(&m)?).caused_by(event),
-    )?;
+    cx.emit(Draft::new(&m.to, kinds::MESSAGE_SENT, &m.from, to_value(&m)?).caused_by(event))?;
     Ok(Wake {
         commitment: c.id,
         kind: ev.kind,

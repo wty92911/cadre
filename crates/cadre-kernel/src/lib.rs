@@ -10,13 +10,13 @@
 
 pub mod exec;
 mod external;
-mod wiring;
 mod gate;
 mod projection;
 mod query;
 mod store;
 #[cfg(test)]
 mod tests;
+mod wiring;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -26,11 +26,11 @@ use cadre_types::*;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::json;
 
-pub use wiring::{RoutedPoll, Wake};
 pub use exec::{ExecIo, ExecOutcome, Executor, ProcessExecutor};
 use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
 use query::{self as q, LeaseState, Scope};
 use store::{Draft, Keyed, SqlExt, storage, to_value};
+pub use wiring::{RoutedPoll, Wake};
 
 /// 内核参数。默认值见 m0-spec。
 #[derive(Debug, Clone)]

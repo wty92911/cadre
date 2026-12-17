@@ -11,7 +11,6 @@ use serde_json::json;
 use crate::store::{self, Draft, SqlExt, storage, to_value};
 use crate::{Ctx, Kernel, invalid, invalid_state, query as q};
 
-
 /// meta 表里插件游标的键前缀。
 const CURSOR_PREFIX: &str = "watch_cursor:";
 
@@ -156,10 +155,16 @@ impl Kernel {
     /// 执行的是 change.open、且范围是承诺时，外部引用同时记在承诺上（`commitment.updated` 的 `change_ref`）。
     pub fn record_effect_executed(&self, id: &str, outcome: EffectOutcome) -> Result<EffectState> {
         self.write(|cx| {
-            let st = Self::transition_in(cx, id, kinds::EFFECT_EXECUTED, EffectStatus::Executed, |st| {
-                st.outcome = Some(outcome.clone());
-                json!({ "id": id, "outcome": outcome })
-            })?;
+            let st = Self::transition_in(
+                cx,
+                id,
+                kinds::EFFECT_EXECUTED,
+                EffectStatus::Executed,
+                |st| {
+                    st.outcome = Some(outcome.clone());
+                    json!({ "id": id, "outcome": outcome })
+                },
+            )?;
             if st.record.request.kind == EffectKind::ChangeOpen
                 && let Some(r) = outcome.external_ref.as_deref()
                 && q::find_commitment(cx.conn, &st.record.scope)?.is_some()
