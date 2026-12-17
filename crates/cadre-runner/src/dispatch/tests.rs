@@ -399,7 +399,7 @@ fn shift_cap_kill_without_remote_rescues_locally() -> Result<()> {
         "{subject}"
     );
     let body = rescue_message(&state, &commitment.id)?;
-    assert!(body.contains("没有远端"), "{body}");
+    assert!(body.contains("没有推送"), "{body}");
     state.config.max_concurrency = 1;
     state.config.shift_max = Duration::from_secs(60);
     redispatch_sees_work(&mut state, &project)

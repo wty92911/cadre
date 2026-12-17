@@ -81,6 +81,27 @@ pub trait RunningSession: Send {
     /// 非阻塞：还在跑返回 None。
     fn try_wait(&mut self) -> anyhow::Result<Option<SessionExit>>;
     fn kill(&mut self) -> anyhow::Result<()>;
+    /// 主进程结束后，确认它的整个进程组都已退出（残留的后台子进程会被终止）。
+    /// 返回 Err 表示无法确认，调用方不得抢救现场。
+    fn ensure_group_stopped(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// 进程组 `pgid` 里是否还有进程。
+#[cfg(unix)]
+pub(crate) fn group_alive(pgid: u32) -> anyhow::Result<bool> {
+    // SAFETY: 信号 0 只做存在性检查，不影响目标进程。
+    if unsafe { libc::killpg(pgid as libc::pid_t, 0) } == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        // 组里还有进程，只是不归我们管（或是僵尸），按仍在算。
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(err.into()),
+    }
 }
 
 pub trait Runner: Send + Sync {
@@ -328,6 +349,27 @@ impl RunningSession for Process {
         self.child.kill()?;
         self.child.wait()?;
         self.exit = Some(SessionExit::Killed);
+        Ok(())
+    }
+
+    fn ensure_group_stopped(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.exit.is_some(), "主进程仍在运行");
+        #[cfg(unix)]
+        {
+            // 主进程已回收，但同组的后台子进程可能还在写 worktree（审计 001 第 9 项）。
+            // 组里还有进程时内核不会把这个号分给新进程，所以按组号发信号仍指向同一组。
+            let pgid = self.pid();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while group_alive(pgid)? {
+                anyhow::ensure!(
+                    std::time::Instant::now() < deadline,
+                    "进程组 {pgid} 在限时内没有全部退出"
+                );
+                // SAFETY: 见上；ESRCH 表示组已空。
+                unsafe { libc::killpg(pgid as libc::pid_t, libc::SIGKILL) };
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
         Ok(())
     }
 }

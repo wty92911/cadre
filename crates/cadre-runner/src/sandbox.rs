@@ -168,47 +168,133 @@ fn ensure_on_branch(sandbox: &Sandbox) -> Result<()> {
     Ok(())
 }
 
+/// 抢救时不提交的文件：疑似凭据，或超过大小上限。文件留在目录里。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skipped {
+    pub path: String,
+    pub why: &'static str,
+}
+
+/// 抢救单个文件的大小上限。
+pub const RESCUE_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
 /// 现场抢救（CON-8）的结果。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rescued {
     /// 抢救后分支头的 sha。
     pub sha: String,
-    /// 是否新建了一条 `WIP（抢救）` 提交（否则只是推送已有的提交）。
+    /// 是否新建了一条 `WIP（抢救）` 提交（否则只是保全已有的提交）。
     pub committed: bool,
     /// 推送结果。抢救不再推送，恒为 None；字段保留给以后带检查的发布路径。
     pub push: Option<Result<(), String>>,
+    /// 没提交、留在目录里的文件。路径来自会话现场，是不可信内容。
+    pub skipped: Vec<Skipped>,
+}
+
+/// 疑似凭据的文件名（只看最后一段，不区分大小写）。
+fn sensitive(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let exact = [
+        ".env",
+        ".netrc",
+        ".pgpass",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+    ];
+    let prefixes = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env."];
+    let suffixes = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".ppk",
+        ".asc",
+        ".gpg",
+    ];
+    exact.contains(&name.as_str())
+        || prefixes.iter().any(|p| name.starts_with(p))
+        || suffixes.iter().any(|s| name.ends_with(s))
+}
+
+/// 抢救用的 git：禁用全部钩子和签名，路径按字面解释。
+fn rescue_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut full = vec![
+        "--literal-pathspecs",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+    ];
+    full.extend_from_slice(args);
+    git(dir, &full)
 }
 
 /// 把 worktree 里未提交的改动提交为一条抢救提交，只在本地保全，不推送。
-/// 现场没有改动也没有未推送的提交时返回 None。不拆 worktree。
+/// 疑似凭据或超过大小上限的文件不提交，留在目录里，列在 `skipped`。
+/// 调用前必须确认会话进程组已全部退出。现场没有可提交的改动也没有未推送的提交时返回 None。不拆 worktree。
 pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
     let dir = &sandbox.workdir;
     ensure_on_branch(sandbox)?;
-    let committed = dirty(dir)?;
-    if committed {
-        git(dir, &["add", "-A"])?;
-        // 保全现场不是交付：跳过钩子和签名，缺身份时用调度器的身份。
-        let mut args = vec!["-c", "commit.gpgsign=false"];
-        if git(dir, &["config", "user.email"]).is_err() {
-            args.extend(["-c", "user.email=cadre@localhost"]);
+    let mut skipped = Vec::new();
+    let mut committed = false;
+    if dirty(dir)? {
+        rescue_git(dir, &["add", "-A"])?;
+        let staged = rescue_git(
+            dir,
+            &["diff", "--cached", "--name-only", "-z", "--no-renames"],
+        )?;
+        for path in staged.split('\0').filter(|p| !p.is_empty()) {
+            let why = if sensitive(path) {
+                Some("疑似凭据")
+            } else {
+                match std::fs::symlink_metadata(dir.join(path)) {
+                    Ok(meta) if meta.len() > RESCUE_MAX_FILE_BYTES => Some("超过大小上限"),
+                    _ => None,
+                }
+            };
+            if let Some(why) = why {
+                skipped.push(Skipped {
+                    path: path.to_owned(),
+                    why,
+                });
+            }
         }
-        if git(dir, &["config", "user.name"]).is_err() {
-            args.extend(["-c", "user.name=cadre"]);
+        if !skipped.is_empty() {
+            let mut args = vec!["reset", "-q", "--"];
+            args.extend(skipped.iter().map(|s| s.path.as_str()));
+            rescue_git(dir, &args)?;
         }
-        args.extend(["commit", "--no-verify", "-q", "-m", message]);
-        git(dir, &args)?;
+        committed = !rescue_git(dir, &["diff", "--cached", "--name-only"])?.is_empty();
+        if committed {
+            // 保全现场不是交付：跳过全部钩子和签名，缺身份时用调度器的身份。
+            let mut args = vec![];
+            if git(dir, &["config", "user.email"]).is_err() {
+                args.extend(["-c", "user.email=cadre@localhost"]);
+            }
+            if git(dir, &["config", "user.name"]).is_err() {
+                args.extend(["-c", "user.name=cadre"]);
+            }
+            args.extend(["commit", "--no-verify", "-q", "-m", message]);
+            rescue_git(dir, &args)?;
+        }
     }
-    if !committed && unpushed(sandbox)?.0 == 0 {
+    // 提交后再确认一次：抢救只落在承诺自己的分支上。
+    ensure_on_branch(sandbox)?;
+    if !committed && skipped.is_empty() && unpushed(sandbox)?.0 == 0 {
         return Ok(None);
     }
     let sha = git(dir, &["rev-parse", "HEAD"])?;
-    // 抢救只在本地保全，不推送：现场里可能有未忽略的敏感文件或大文件，
-    // 推到远端（尤其是公开仓库）就无法收回。见独立审计 2026-12-17 第 1 项。
-    let push = None;
+    // 抢救只在本地保全，不推送：见独立审计 001 第 1 项。
     Ok(Some(Rescued {
         sha,
         committed,
-        push,
+        push: None,
+        skipped,
     }))
 }
 
@@ -219,10 +305,81 @@ pub fn remove_rescued(repo: &Path, sandbox: &Sandbox) -> Result<()> {
     Ok(())
 }
 
-/// 让旧 worktree 不再占用分支：切到 detached HEAD，改动原样留在目录里。
+/// 让旧 worktree 不再占用分支：只把 HEAD 改成 detached，不碰索引和工作区，改动原样留在目录里。
+/// 返回前核对 HEAD 确实已脱离分支；核对不过就返回 Err，调用方不得声称已释放。
+/// 遗留的锁文件（HEAD.lock 等）不删，失败交给人看。
 pub fn release_branch(sandbox: &Sandbox) -> Result<()> {
-    git(&sandbox.workdir, &["checkout", "-q", "--detach"])?;
+    let dir = &sandbox.workdir;
+    let head = run_git(dir, &["symbolic-ref", "-q", "HEAD"])?;
+    if head.status.success() {
+        let sha = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        git(
+            dir,
+            &[
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "cadre: release branch",
+                "HEAD",
+                &sha,
+            ],
+        )?;
+    }
+    ensure!(
+        !branch_checked_out_at(dir, &sandbox.branch)?,
+        "分支 {} 仍被占用",
+        sandbox.branch
+    );
     Ok(())
+}
+
+/// `dir` 这个 worktree 当前是否检出了 `branch`。
+fn branch_checked_out_at(dir: &Path, branch: &str) -> Result<bool> {
+    let head = run_git(dir, &["symbolic-ref", "-q", "HEAD"])?;
+    ensure!(
+        matches!(head.status.code(), Some(0 | 1)),
+        "无法读取 {} 的 HEAD",
+        dir.display()
+    );
+    Ok(head.status.success()
+        && String::from_utf8_lossy(&head.stdout).trim() == format!("refs/heads/{branch}"))
+}
+
+/// 仓库里检出了 `branch` 的 worktree 路径。
+pub(crate) fn worktrees_on(repo: &Path, branch: &str) -> Result<Vec<PathBuf>> {
+    let list = git(repo, &["worktree", "list", "--porcelain", "-z"])?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut found = Vec::new();
+    let mut path = None;
+    for field in list.split('\0') {
+        if let Some(p) = field.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p));
+        } else if field == want
+            && let Some(p) = path.take()
+        {
+            found.push(p);
+        }
+    }
+    Ok(found)
+}
+
+/// 重启后接管遗留 worktree：按已知的分支和目录重建 Sandbox。
+pub(crate) fn adopt(repo: &Path, workdir: PathBuf, branch: &str) -> Result<Sandbox> {
+    let base = default_base(repo)?;
+    let base_sha = git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )?;
+    Ok(Sandbox {
+        workdir,
+        branch: branch.into(),
+        base_sha,
+    })
 }
 
 /// 删除 worktree。删除前若有未提交或未推送的改动，返回 Err 并保留目录。
