@@ -171,7 +171,9 @@ fn checksum(prev: &str, gap: &str, token: &str) -> bool {
     .iter()
     .any(|(p, len)| token.strip_prefix(p).is_some_and(|body| b64(body, *len)));
     let in_integrity = prev.eq_ignore_ascii_case("integrity")
-        && gap.chars().all(|c| c == '"' || c == '\'' || c == ':' || c.is_whitespace());
+        && gap
+            .chars()
+            .all(|c| c == '"' || c == '\'' || c == ':' || c.is_whitespace());
     (in_integrity && sri) || (prev == "h1" && gap == ":" && b64(token, 44))
 }
 
@@ -476,7 +478,10 @@ mod tests {
         let small = time(8 * 1024).max(1e-4);
         let large = time(64 * 1024);
         // 线性时 8 倍长度约 8 倍耗时；平方增长约 64 倍。留余量给调度抖动
-        assert!(large / small < 32.0, "8 KiB {small:.5}s, 64 KiB {large:.5}s");
+        assert!(
+            large / small < 32.0,
+            "8 KiB {small:.5}s, 64 KiB {large:.5}s"
+        );
         // 赋值值照查，填充跟着值走
         let aws = fake("AK", "IAABCDEFGHIJKLMNOP");
         assert!(by_content(format!("x===={aws}====").as_bytes()).is_some());
@@ -493,7 +498,10 @@ mod tests {
             "Xy2Za3Bc4De5Fg6Hi7Jk8Lm9No==",
         ]
         .concat();
-        assert_eq!(by_content(format!("integrity sha512-{body88}").as_bytes()), None);
+        assert_eq!(
+            by_content(format!("integrity sha512-{body88}").as_bytes()),
+            None
+        );
         // 没有 integrity 上下文
         assert!(by_content(format!("token sha512-{body88}").as_bytes()).is_some());
         // 长度不符
