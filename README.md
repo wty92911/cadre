@@ -79,6 +79,8 @@ Cadre 不是 agent 看板，也不是 agent 框架，而是一个**组织内核*
 
 计划：[路线图](docs/roadmap.md)
 
+自用记录：[001 第一次用 cadre 开发 cadre](docs/dogfood/001-first-run.md)
+
 默认配置：[宪法](defaults/constitution.md) · [席位](defaults/seats.toml) · [授权策略](defaults/policies/base.cedar) · [默认偏好包](profiles/default/profile.toml) · [契约模板](templates/charter.md)
 
 ## 状态
