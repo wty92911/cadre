@@ -361,7 +361,7 @@ pub fn record_reported(ctx: &Ctx, i: EvidenceIn) -> CliResult<Reply> {
         "证据凭证 {}（调用方提交的结果，只能作为证据引用，不能满足验收检查）",
         receipt.id
     );
-    Ok(Reply::new(&json!({"receipt": receipt}), human))
+    Ok(Reply::new(json!({"receipt": receipt}), human))
 }
 
 /// `run` 的打印方式：stdout 属于命令输出，所以人看的提示全部走 stderr。
