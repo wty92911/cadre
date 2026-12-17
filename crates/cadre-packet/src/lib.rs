@@ -520,7 +520,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
             "生效的决定",
             decision_items,
             Some(pct(budget, PCT_DECISIONS)),
-            &format!("{show} --decisions"),
+            &show,
         ),
         &mut built,
     );
@@ -538,7 +538,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
             "待处理",
             pending_items,
             Some(pct(budget, PCT_PENDING)),
-            &format!("{show} --messages"),
+            &show,
         ),
         &mut built,
     );
@@ -579,12 +579,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
         });
     }
     let leftover = budget.saturating_sub(used);
-    let last = fit(
-        "不可信内容",
-        untrusted_items,
-        Some(leftover),
-        &format!("{show} --messages"),
-    );
+    let last = fit("不可信内容", untrusted_items, Some(leftover), &show);
     built.push(last);
 
     let mut sections = vec![protocol];

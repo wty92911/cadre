@@ -167,3 +167,30 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 
 - M0 的内核作为库链接进 CLI、serve 和 MCP 进程，靠 SQLite 事务保证"单一写入口"的语义，没有独立的守护进程。只有 `serve` 是常驻进程。
 - 检查点里"改代码必须带已推送的 sha"只由 CLI 检查并给出提示，不拒绝写入；M1 再强制。
+
+### 实现时确定的细节（M0 第一轮）
+
+内核：
+- 哈希的 JSON 按 `Event` 结构体字段顺序序列化（去掉 `hash`），不经 `Value` 排序，不受 serde_json `preserve_order` 影响。
+- `start_session` 遇到已过期但还没被 `tick` 收回的租约，当场收回（`lease.expired`，旧会话 `LeaseLost`）再发新租约。只有未过期才报 `LEASE_HELD`。
+- 幂等判定顺序：先验令牌，再查幂等键，最后 fencing。失租后用原 key 重试拿回第一次的结果；同一 key 用于另一种写入返回 `INVALID_INPUT`。
+- 打转"只报一次"：连续相同个数恰好等于阈值时写 `loop.detected`，只看检查点本身，重放安全。`tick` 的打转游标存在 `meta` 表，不属于投影。
+- `end_session` 对已结束会话原样返回，不写事件（tick 与调度器先后结束同一会话不冲突）。
+- 承诺 open → active 由 `lease.acquired` 的投影完成，不另写 `commitment.updated`。
+- 事件流与 payload 结构以 `crates/cadre-kernel/src/projection.rs` 顶部的定义为准。
+- 正常 API 路径下，失租的僵尸会话再写拿到的是 `SESSION_ENDED`（tick 收租时同时结束会话），`STALE_EPOCH` 只在 tick 之前的竞争窗口出现。两者都算 fencing 拒绝，M0 退出标准里的"100% 拒绝"按两者合计。
+
+交接包：
+- 第 10 段（不可信内容）拿前 9 段用剩的余量，不是固定占比。预算小到放不下标题加截断提示时，段落略超预算。
+- `message_ids` 只返回完整编入的消息；被截掉或截半的消息不算已送达，下一班还会收到。
+- 截断后的展开命令统一是 `cadre show <范围> [--checkpoints]`；`show` 对目标和承诺本来就列出全部决定和待处理消息。
+
+运行器与沙箱：
+- worktree 先用临时 ULID 目录创建，拿到会话 ID 后 `git worktree move` 成规定名称。
+- 会话进程放进独立进程组，`kill` 用 `killpg`，连带终止 CLI 派生的 shell 和测试命令。
+
+CLI：
+- `cadre run`：只给一个参数时按 shell 命令原样执行，凭证里的 cmd 就是这个字符串；多个参数逐个转义拼接。sha 和 dirty 取命令执行**之前**的状态。令牌无效时命令不执行。
+- 闸门不过时 envelope 带 `error.details`（逐条失败）和 `data`（声明全文），退出码 2。
+- 增加全局 `--idempotency-key`（env `CADRE_IDEMPOTENCY_KEY`），M0 不自动生成。
+- rmcp、ctrlc、tokio 暂时直接写在 `crates/cadre/Cargo.toml`，没进 `[workspace.dependencies]`。

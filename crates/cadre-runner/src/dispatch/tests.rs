@@ -96,7 +96,6 @@ fn fixture(project: &Project, script: &str) -> Result<(DispatchState, Commitment
 }
 
 #[test]
-#[ignore = "需要内核实现"]
 fn dispatch_consumes_messages_and_reaps_crash() -> Result<()> {
     let project = Project::new();
     let (mut state, commitment) = fixture(
@@ -145,7 +144,6 @@ fn dispatch_consumes_messages_and_reaps_crash() -> Result<()> {
 }
 
 #[test]
-#[ignore = "需要内核实现"]
 fn cap_terminates_running_shift_and_releases_lease() -> Result<()> {
     let project = Project::new();
     let (mut state, commitment) = fixture(&project, "sleep 30")?;
@@ -168,7 +166,6 @@ fn cap_terminates_running_shift_and_releases_lease() -> Result<()> {
 }
 
 #[test]
-#[ignore = "需要内核实现"]
 fn loop_ends_session_and_leaves_actionable_message() -> Result<()> {
     let project = Project::new();
     let (mut state, commitment) = fixture(&project, "true")?;
@@ -203,7 +200,6 @@ fn loop_ends_session_and_leaves_actionable_message() -> Result<()> {
 }
 
 #[test]
-#[ignore = "需要内核实现"]
 fn lease_expiry_keeps_kernel_end_reason_and_cleans_tree() -> Result<()> {
     use std::sync::atomic::{AtomicI64, Ordering};
     struct TestClock(AtomicI64);

@@ -454,7 +454,7 @@ fn truncated_untrusted_keeps_fence_closed_and_skips_cut_messages() {
     let p = compile(&m, &req("C-1", 1500)).unwrap();
     let u = section(&p, "不可信内容");
     assert!(u.truncated);
-    assert_eq!(u.expand.as_deref(), Some("cadre show C-1 --messages"));
+    assert_eq!(u.expand.as_deref(), Some("cadre show C-1"));
     let body = u.content.trim_end_matches(|c| c != '`');
     assert!(body.ends_with("```"), "围栏要闭合：{}", u.content);
     // 被截断的消息不算编进来，不会被标为已消费。
