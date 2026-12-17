@@ -474,7 +474,14 @@ impl DispatchState {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.strip_prefix(&prefix))
                 .map(str::to_owned);
-            let owned = dir.parent() == Some(self.config.work_root.as_path());
+            // git 给的是解析过符号链接的路径，两边都规范化后再比。
+            let owned = match (
+                dir.parent().map(std::fs::canonicalize),
+                std::fs::canonicalize(&self.config.work_root),
+            ) {
+                (Some(Ok(parent)), Ok(root)) => parent == root,
+                _ => false,
+            };
             let Some(id) = id.filter(|_| owned) else {
                 logs.push(format!(
                     "分支 {branch} 被 {} 占用，不是本调度器的 worktree，不动它",
