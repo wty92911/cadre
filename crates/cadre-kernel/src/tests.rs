@@ -874,10 +874,31 @@ fn open_commitment_by_session_scope_rules() {
     let (_, steward) = join_as(&k, Seat::Steward, &g1.id).unwrap();
     let mut input = new_commit(&g1.id, &[]);
     input.branch = Some("feat/x".into());
+    assert_eq!(
+        code(k.open_commitment(&steward, input.clone(), WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+    // 审计 001 第 1 项：会话只能用 cadre/ 命名空间里的分支
+    for bad in [
+        "main",
+        "release/audit",
+        "cadre/",
+        "cadre//x",
+        "cadre/../main",
+        "cadre/x.lock",
+    ] {
+        input.branch = Some(bad.into());
+        assert_eq!(
+            code(k.open_commitment(&steward, input.clone(), WriteOpts::default())),
+            ErrorCode::InvalidInput,
+            "{bad}"
+        );
+    }
+    input.branch = Some("cadre/feat/x".into());
     let c = k
         .open_commitment(&steward, input, WriteOpts::default())
         .unwrap();
-    assert_eq!(c.branch.as_deref(), Some("feat/x"));
+    assert_eq!(c.branch.as_deref(), Some("cadre/feat/x"));
     assert_eq!(
         code(k.open_commitment(&steward, new_commit(&g2.id, &[]), WriteOpts::default())),
         ErrorCode::InvalidInput

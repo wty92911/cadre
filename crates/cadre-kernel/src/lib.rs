@@ -679,6 +679,9 @@ impl Kernel {
                 return q::commitment(cx.conn, &id);
             }
             Self::fence(cx.conn, &s)?;
+            if let Some(b) = input.branch.as_deref().filter(|b| !blank(b)) {
+                check_session_branch(b.trim())?;
+            }
             let allowed = s.scope == input.goal
                 || matches!(q::find_commitment(cx.conn, &s.scope)?, Some(c) if c.goal == input.goal);
             if !allowed {
@@ -1141,5 +1144,27 @@ impl ReadModel for Kernel {
         limit: usize,
     ) -> Result<Vec<Event>> {
         self.read(|c| q::events(c, stream, after, limit))
+    }
+}
+
+/// 会话自己开承诺时，分支只能落在 `cadre/` 命名空间里（审计 001 第 1 项）：
+/// 抢救和派工都会在承诺分支上写，会话不能借此指向 `main`、`release/*` 等别人的分支。
+fn check_session_branch(branch: &str) -> Result<()> {
+    let ok = branch.strip_prefix("cadre/").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .split('/')
+                .all(|seg| !seg.is_empty() && !seg.starts_with('.') && !seg.ends_with(".lock"))
+    }) && !branch.contains("..")
+        && !branch
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\@".contains(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(
+            format!("会话不能把承诺分支设为 {branch}"),
+            "省略 --branch 用默认的 cadre/<目标>/<承诺>，或用 cadre/ 开头的分支名",
+        ))
     }
 }
