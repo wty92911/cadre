@@ -9,3 +9,7 @@ publish = false
 cadre-types.workspace = true
 cadre-kernel.workspace = true
 cadre-packet.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

@@ -169,6 +169,8 @@ dependencies = [
  "cadre-kernel",
  "cadre-packet",
  "cadre-types",
+ "rusqlite",
+ "tempfile",
 ]
 
 [[package]]
