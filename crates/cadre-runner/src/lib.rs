@@ -68,6 +68,9 @@ pub struct Usage {
         alias = "cache_write_input_tokens"
     )]
     pub cache_write_tokens: u64,
+    /// 美元成本：claude 结果事件里的 total_cost_usd；codex 不给，为 None（不估算）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -404,7 +407,10 @@ fn read_usage(path: &Path, runner: Builtin) -> Option<Usage> {
         if let Ok(event) = serde_json::from_slice::<serde_json::Value>(&line)
             && event["type"] == kind
         {
-            usage = Usage::deserialize(&event["usage"]).ok();
+            usage = Usage::deserialize(&event["usage"]).ok().map(|u| Usage {
+                cost_usd: event["total_cost_usd"].as_f64(),
+                ..u
+            });
         }
     }
     usage

@@ -116,6 +116,8 @@ pub mod kinds {
     pub const COMMITMENT_ABANDONED: &str = "commitment.abandoned";
     pub const SESSION_STARTED: &str = "session.started";
     pub const SESSION_ENDED: &str = "session.ended";
+    /// 运行器报告的会话用量（[`SessionUsage`]）；会话结束后由调度器写入，一个会话可以有多条。
+    pub const SESSION_USAGE: &str = "session.usage";
     pub const LEASE_ACQUIRED: &str = "lease.acquired";
     pub const LEASE_RENEWED: &str = "lease.renewed";
     pub const LEASE_EXPIRED: &str = "lease.expired";
@@ -451,6 +453,23 @@ pub struct NewCommitment {
     pub acceptance: Acceptance,
     pub risk: Risk,
     pub branch: Option<String>,
+}
+
+/// `session.usage` 的 payload：运行器报告的一次会话用量。
+/// 运行器给不出的字段：token 缺省为 0（没有这项），美元成本为 `None`（拿不到，不估算）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SessionUsage {
+    pub session: Id,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

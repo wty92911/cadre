@@ -1566,6 +1566,9 @@ fn transcript(color: bool) -> String {
     step(None, &["show", "D-1"]);
     step(None, &["show", "M-1"]);
     step(None, &["show", "D-9"]);
+    // C-25：调度器在进程退出后把运行器报告的用量写进账本；另开一班不报用量，简报要单独说出来。
+    record_usage(&env, "S-1", Some(1.234));
+    env.join("C-2");
     step(
         None,
         &["report", "--since", "2000-01-01", "--until", "2100-01-01"],
@@ -1587,6 +1590,25 @@ fn transcript(color: bool) -> String {
         log = log.replace(&format!("· {n} 秒 ·"), "· 0 秒 ·");
     }
     log
+}
+
+/// 模拟调度器：直接用内核写一条 `session.usage`（CLI 没有、也不该有写用量的命令）。
+fn record_usage(env: &Env, session: &str, cost_usd: Option<f64>) {
+    let k = cadre_kernel::Kernel::open(
+        &env.db,
+        cadre_kernel::KernelConfig::default(),
+        std::sync::Arc::new(cadre_types::SystemClock),
+    )
+    .unwrap();
+    k.record_usage(cadre_types::SessionUsage {
+        session: session.into(),
+        input_tokens: 12_345,
+        output_tokens: 678,
+        cache_read_tokens: 90_000,
+        cache_write_tokens: 4_321,
+        cost_usd,
+    })
+    .unwrap();
 }
 
 fn check_snapshot(name: &str, actual: &str) {

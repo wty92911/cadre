@@ -123,8 +123,9 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 
 ### 运行器
 
-- `claude-code`：`claude -p <prompt> --output-format stream-json --verbose --permission-mode bypassPermissions [--model m]`。工作目录为沙箱，stdout 和 stderr 写日志；结束后从最后一个 `result` 事件里解析用量（尽力而为）。
-- `codex`：`codex exec --json --dangerously-bypass-approvals-and-sandbox [-m m] <prompt>`，其余同上。
+- `claude-code`：`claude -p <prompt> --output-format stream-json --verbose --permission-mode bypassPermissions [--model m]`。工作目录为沙箱，stdout 和 stderr 写日志；结束后从最后一个 `result` 事件里解析用量（尽力而为），美元成本取它的 `total_cost_usd`。
+- `codex`：`codex exec --json --dangerously-bypass-approvals-and-sandbox [-m m] <prompt>`，其余同上；用量取最后一个 `turn.completed`，不给美元成本。
+- 用量入账：进程退出后，调度器把解析到的用量写成 `session.usage` 事件（payload 见 `cadre_types::SessionUsage`：四种 token 和可选的 `cost_usd`）。不写进 `session.ended`：正常交班时会话先 `release` 结束，进程退出在后，那时才拿得到用量。只要会话存在就能写，不看会话状态；拿不到用量（被杀、`script` 运行器）就不写，简报把这类会话单独计数，不估算。
 - `script`：`sh -c "$CADRE_SCRIPT"`，测试用。
 - 参数以本机 `--help` 为准；不一致时以实际为准，并在本篇"偏差"里记下来。
 - `available()`：命令在 PATH 里。

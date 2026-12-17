@@ -54,7 +54,7 @@ pub struct Event {
 goal.created        charter.drafted      charter.ratified     charter.amended
 tranche.funded      tranche.claimed      tranche.gated        goal.closed
 commitment.opened   commitment.updated   commitment.claimed   commitment.verified   commitment.abandoned
-session.started     session.ended        lease.acquired       lease.renewed         lease.expired
+session.started     session.ended        session.usage        lease.acquired        lease.renewed         lease.expired
 checkpoint.written  receipt.recorded     digest.written
 claim.submitted     gate.evaluated       audit.reported       challenge.raised      challenge.answered
 decision.recorded   decision.escalated   decision.resolved

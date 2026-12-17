@@ -506,6 +506,57 @@ fn release_writes_checkpoint_releases_lease_and_ends() {
 }
 
 #[test]
+fn usage_is_recorded_after_release_and_verifies_in_chain() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s, t) = join(&k, &c.id);
+    // 正常交班：会话先 release，进程退出后调度器才拿到用量。
+    k.release(&t, cp("交班")).unwrap();
+    let usage = SessionUsage {
+        session: s.id.clone(),
+        input_tokens: 3,
+        output_tokens: 4,
+        cache_read_tokens: 17_988,
+        cache_write_tokens: 24_835,
+        cost_usd: Some(0.42),
+    };
+    let e = k.record_usage(usage.clone()).unwrap();
+    assert_eq!(e.kind, kinds::SESSION_USAGE);
+    assert_eq!(e.stream, s.id);
+    let back: SessionUsage = serde_json::from_value(e.payload).unwrap();
+    assert_eq!(back, usage);
+    k.verify_chain().unwrap();
+    k.rebuild_projections().unwrap();
+
+    // 拿不到成本时不写字段，读回是 None，不是 0。
+    let e = k
+        .record_usage(SessionUsage {
+            session: s.id.clone(),
+            input_tokens: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(e.payload.get("cost_usd").is_none(), "{}", e.payload);
+
+    assert_eq!(
+        code(k.record_usage(SessionUsage {
+            session: "S-404".into(),
+            ..Default::default()
+        })),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(k.record_usage(SessionUsage {
+            session: s.id.clone(),
+            cost_usd: Some(-1.0),
+            ..Default::default()
+        })),
+        ErrorCode::InvalidInput
+    );
+}
+
+#[test]
 fn end_session_releases_lease_and_is_idempotent() {
     let (k, _) = setup();
     let g = goal(&k);
