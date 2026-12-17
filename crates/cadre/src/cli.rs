@@ -97,8 +97,8 @@ pub struct StatusArgs {
 pub enum GoalCmd {
     /// 新建目标
     New(GoalNewArgs),
-    /// 列出目标与承诺
-    List,
+    /// 列出目标与承诺（默认隐藏已关闭的目标）
+    List(StatusArgs),
     /// 关闭目标（Principal）；有会话持有租约或有未完结承诺时默认拒绝
     Close(GoalCloseArgs),
 }

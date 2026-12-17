@@ -177,7 +177,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                     project: a.project,
                 },
             ),
-            GoalCmd::List => goal_list(ctx),
+            GoalCmd::List(a) => goal_list(ctx, a.all),
             GoalCmd::Close(a) => goal_close(
                 ctx,
                 GoalCloseIn {

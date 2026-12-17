@@ -208,6 +208,17 @@ pub fn width(s: &str) -> usize {
     UnicodeWidthStr::width(s)
 }
 
+/// 右补空格到 `w` 列（按显示宽度，CJK 算两列）。同一列表里的 ID 按最宽的补齐，标题列才对齐。
+pub fn pad(s: &str, w: usize) -> String {
+    let n = w.saturating_sub(width(s));
+    format!("{s}{}", " ".repeat(n))
+}
+
+/// 一组字符串里最宽的显示宽度。
+pub fn max_width<'a>(items: impl IntoIterator<Item = &'a str>) -> usize {
+    items.into_iter().map(width).max().unwrap_or(0)
+}
+
 /// 截断到 `max` 列，超出时以 `…` 结尾。
 pub fn truncate(s: &str, max: usize) -> String {
     if width(s) <= max {
@@ -273,6 +284,19 @@ mod tests {
         assert!(r.contains('…'), "{r}");
         assert!(r.ends_with("S-5"), "{r}");
         assert!(width(&r) <= 30, "{r}");
+    }
+
+    #[test]
+    fn pad_aligns_by_display_width() {
+        assert_eq!(pad("C-1", 4), "C-1 ");
+        assert_eq!(pad("C-10", 4), "C-10");
+        assert_eq!(pad("C-100", 4), "C-100", "超宽不截断");
+        assert_eq!(width(&pad("目标", 6)), 6);
+        assert_eq!(max_width(["G-1", "G-12", "目标"]), 4);
+        let s = Style::plain(40);
+        let a = s.row(2, &format!("● {}", pad("C-1", 4)), "标题", "");
+        let b = s.row(2, &format!("● {}", pad("C-10", 4)), "标题", "");
+        assert_eq!(a.find("标题"), b.find("标题"), "{a}\n{b}");
     }
 
     #[test]

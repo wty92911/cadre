@@ -1525,6 +1525,7 @@ fn transcript(color: bool) -> String {
     step(None, &["status"]);
     step(None, &["status", "--all"]);
     step(None, &["goal", "list"]);
+    step(None, &["goal", "list", "--all"]);
     git(&env.repo, &["add", "."]);
     git(&env.repo, &["commit", "-q", "-m", "scratch"]);
     step(Some(&token), &["run", "--", "test -f ok.txt"]);
@@ -1532,13 +1533,44 @@ fn transcript(color: bool) -> String {
         Some(&token),
         &["claim", "--commitment", "C-1", "--receipt", "R-2"],
     );
+    step(
+        Some(&token),
+        &[
+            "decide",
+            "--question",
+            "快照用 NO_COLOR 还是 TERM=dumb 关色",
+            "--choice",
+            "用 NO_COLOR",
+            "--rationale",
+            "社区约定，CLI 都认",
+            "--cost",
+            "换一个环境变量，重生成快照",
+        ],
+    );
+    step(
+        None,
+        &[
+            "message",
+            "C-1",
+            "验收前先跑一遍 --json 输出\n第二行补充说明",
+        ],
+    );
     step(None, &["show", "C-1"]);
     step(None, &["show", "G-2"]);
+    step(None, &["show", "K-1"]);
+    step(None, &["show", "R-1"]);
+    step(None, &["show", "R-2"]);
+    step(None, &["show", "L-1"]);
+    step(None, &["show", "L-2"]);
+    step(None, &["show", "D-1"]);
+    step(None, &["show", "M-1"]);
     step(None, &["show", "D-9"]);
     step(None, &["describe"]);
 
     // 每次运行都不同的部分：临时目录、提交 sha。
-    let mut log = log.replace(&env._dir.path().display().to_string(), "<tmp>");
+    let log = log.replace(&env._dir.path().display().to_string(), "<tmp>");
+    // macOS 的临时目录经 /private 软链，cwd 里会多出这一段。
+    let mut log = log.replace("/private<tmp>", "<tmp>");
     for sha in git(&env.repo, &["log", "--format=%H"]).lines() {
         log = log.replace(&sha[..10], "<sha>");
     }
