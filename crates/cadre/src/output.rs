@@ -4,6 +4,8 @@ use cadre_types::CadreError;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::style::{Mark, Style};
+
 /// 一次成功调用的结果。`human` 是给人看的中文渲染，`data` 是同一内容的结构化形式。
 #[derive(Debug, Clone, Default)]
 pub struct Reply {
@@ -155,18 +157,37 @@ pub fn print_reply(json: bool, reply: &Reply) {
         println!("{}", reply.envelope());
         return;
     }
+    let out = Style::stdout();
     if !reply.human.is_empty() {
         println!("{}", reply.human.trim_end());
     }
+    let err = Style::stderr();
     for n in &reply.notices {
-        eprintln!("注意：{n}");
+        eprintln!("{}", err.attention(n));
     }
     if !reply.next.is_empty() && !reply.quiet_next {
-        println!("下一步：");
+        println!();
         for n in &reply.next {
-            println!("  - {n}");
+            println!("{}", out.next(n));
         }
     }
+}
+
+/// 失败的人类可读形式：发生了什么 → 为什么 → 怎么办。
+pub fn render_error(s: &Style, err: &CliError) -> String {
+    let mut lines = vec![format!("{} {}", s.mark(Mark::Failed), err.message)];
+    for d in &err.details {
+        lines.push(format!("  {} {d}", s.mark(Mark::Sep)));
+    }
+    lines.push(format!("  {}", s.dim(&format!("原因 {}", err.code))));
+    // 怎么办：是命令就给可粘贴的 `→`，否则写成明确的动作。
+    let fix = err.fix.trim();
+    if fix.starts_with("cadre ") || crate::style::split_next(fix).1.is_some() {
+        lines.push(s.next(fix));
+    } else {
+        lines.push(format!("  怎么办：{fix}"));
+    }
+    lines.join("\n")
 }
 
 /// 打印失败结果。
@@ -175,9 +196,5 @@ pub fn print_error(json: bool, err: &CliError) {
         println!("{}", err.envelope());
         return;
     }
-    eprintln!("错误 [{}]：{}", err.code, err.message);
-    for d in &err.details {
-        eprintln!("  - {d}");
-    }
-    eprintln!("修复：{}", err.fix);
+    eprintln!("{}", render_error(&Style::stderr(), err));
 }

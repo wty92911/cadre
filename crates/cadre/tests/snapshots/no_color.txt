@@ -1,0 +1,180 @@
+$ cadre brief
+[stderr]
+✕ 这个命令要以会话身份执行，但没有找到环境变量 CADRE_SESSION_TOKEN
+  原因 NO_TOKEN
+  怎么办：先用 `cadre join --seat operator --scope <承诺ID>` 取得令牌，再 `export CADRE_SESSION_TOKEN=<令牌>`
+[exit 1]
+
+$ cadre status
+cadre  0 个目标 · 0 个会话运行中
+
+还没有目标。
+
+→ cadre goal new --title <标题> --intent <意图>  # 新建目标
+[exit 0]
+
+$ cadre commit new --goal G-2 --title 交接包与闸门给出可直接复制的验收命令 --check test -f ok.txt
+○ C-1  交接包与闸门给出可直接复制的验收命令                  G-2 · cadre/G-2/C-1
+  · test -f ok.txt
+
+→ cadre join --seat operator --scope C-1  # 开工；或 cadre serve 自动派工
+[exit 0]
+
+$ cadre checkpoint --situation 写好了一半 --next 补端到端测试
+K-1 已记下 C-1 · 租约还剩 20 分钟
+  下一步：补端到端测试
+
+→ cadre run -- 'test -f ok.txt'  # 验收检查
+→ cadre claim --commitment C-1 --receipt <凭证ID>  # 检查都通过后
+→ cadre release --situation <现状> --next <下一步>  # 做完或到时间
+[exit 0]
+
+$ cadre run -- test -f ok.txt
+[stderr]
+! test -f ok.txt  · 退出码 0 · 0 秒 · <sha> · 工作区有未提交改动 · 凭证 R-1
+! 工作区有未提交的改动：先提交（并推送），再重新 `cadre run`，才能作为完成凭证
+[exit 0]
+
+$ cadre claim --commitment C-1 --receipt R-1
+[stderr]
+✕ 闸门未通过（2 项）；声明 L-1 已记录，承诺 C-1 保持 active
+  · 规则3（干净）：凭证 R-1 是在有未提交改动时跑的。复现：提交并推送改动后 `cadre run -- 'test -f ok.txt'`
+  · 规则4（检查）：检查 `test -f ok.txt` 没有满足的凭证，没有命令一致的凭证。复现：`cadre run -- 'test -f ok.txt'`
+  原因 GATE_FAILED
+  怎么办：按下面每一项处理（里面写了怎么复现），再用新的凭证重新 claim；觉得验收本身不对就 message 上报，不要改验收
+[exit 2]
+
+$ cadre status
+cadre  1 个目标 · 1 进行中 · 1 待开始 · 1 个会话运行中
+
+G-2  修掉第一次自用暴露的摩擦                                               open
+  ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
+       下一步：补端到端测试
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
+
+另有 1 个已关闭的目标未显示 · cadre status --all
+→ cadre show C-1  # 看进展
+[exit 0]
+
+$ cadre status --all
+cadre  2 个目标 · 1 进行中 · 1 待开始 · 1 个会话运行中
+
+G-1  旧目标                                                               closed
+
+G-2  修掉第一次自用暴露的摩擦                                               open
+  ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
+       下一步：补端到端测试
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
+
+→ cadre show C-1  # 看进展
+[exit 0]
+
+$ cadre goal list
+cadre  2 个目标 · 1 进行中 · 1 待开始
+
+G-1  旧目标                                                               closed
+
+G-2  修掉第一次自用暴露的摩擦                                               open
+  ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
+       下一步：补端到端测试
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
+
+→ cadre show C-1  # 看进展
+[exit 0]
+
+$ cadre run -- test -f ok.txt
+[stderr]
+✓ test -f ok.txt  · 退出码 0 · 0 秒 · <sha> · 凭证 R-2
+→ cadre claim --commitment C-1 --receipt R-2  # 检查都通过后
+[exit 0]
+
+$ cadre claim --commitment C-1 --receipt R-2
+✓ 闸门通过 · C-1 已验收  声明 L-2 · sha <sha> · 1 张凭证
+
+→ cadre release --situation <现状> --next <下一步>  # 结束班次
+[exit 0]
+
+$ cadre show C-1
+✓ C-1  交接包与闸门给出可直接复制的验收命令         S-1 · epoch 1 · 还剩 20 分钟
+  G-2 · cadre/G-2/C-1 · 风险 medium
+
+验收
+  · test -f ok.txt
+
+检查点
+  K-1  下一步：补端到端测试                                           S-1 · 刚刚
+
+凭证
+  ✓ R-1  test -f ok.txt                                          退出码 0 · 刚刚
+  ✓ R-2  test -f ok.txt                                          退出码 0 · 刚刚
+
+声明
+  ✕ L-1  闸门未过（2 项）                                  sha <sha> · 刚刚
+  ✓ L-2  闸门通过                                          sha <sha> · 刚刚
+
+→ cadre show C-1 --json  # 完整字段
+[exit 0]
+
+$ cadre show G-2
+G-2  修掉第一次自用暴露的摩擦                                               open
+  让新用户十分钟内跑通
+
+  ✓ C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
+
+→ cadre show G-2 --json  # 完整字段
+[exit 0]
+
+$ cadre show D-9
+[stderr]
+✕ 找不到对象 D-9
+  原因 NOT_FOUND
+  怎么办：用 `cadre status` 看现有对象，或检查 ID 有没有写错
+[exit 1]
+
+$ cadre describe
+cadre  组织协议 v1 · realm personal · <tmp>/ledger.db
+
+没有会话令牌（环境变量 CADRE_SESSION_TOKEN）
+
+命令
+  cadre init
+      建库
+  cadre describe
+      协议版本、当前令牌对应的席位与范围、命令清单
+  cadre goal new --title T --intent I [--charter-file F] [--mode deliver] [--project <repo路径>]
+      新建目标（Principal）
+  cadre goal close <G-n> [--reason R] [--force]
+      关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭
+  cadre goal list | cadre status
+      目标、承诺、租约、运行中的会话
+  cadre commit new --goal G --title T [--check "<cmd>"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]
+      新建承诺；有令牌时以会话身份，否则以 Principal
+  cadre join --seat <席位> --scope <ID> [--runner manual] [--model M]
+      开会话并取得租约，打印令牌
+  cadre brief [--budget 8000] [--consume]
+      当前会话的交接包
+  cadre checkpoint --situation S --next N [--known …]… [--ruled-out …]… [--risk …]… [--question …]… [--artifact branch@sha]… [--confidence low|medium|high] [--cite …]… | --from-json <文件|->
+      写检查点并续租
+  cadre run -- <cmd…>
+      执行命令并记录凭证（claim 要引用）
+  cadre claim --commitment C [--sha SHA] --receipt R-1… [--notes …]
+      提交完成声明并过闸门，不通过时退出码 2
+  cadre decide --question Q --choice C --rationale R --cost X [--one-way]
+      记录授权内的决定
+  cadre message <范围> <正文> [--fyi] [--untrusted <来源>]
+      给目标或承诺发消息
+  cadre release --situation S --next N
+      写最后一个检查点，释放租约，结束班次
+  cadre show <ID> [--events] [--checkpoints]
+      查看任意对象或它的事件
+  cadre tick | cadre verify
+      手动 tick；校验哈希链
+  cadre serve [--runner claude-code] [--once]
+      调度循环
+  cadre mcp
+      stdio MCP 服务
+
+→ cadre brief  # 协议全文
+[exit 0]
+

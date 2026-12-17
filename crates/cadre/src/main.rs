@@ -8,6 +8,7 @@ mod ops;
 mod output;
 mod run;
 mod serve;
+mod style;
 mod tools;
 
 use std::io::Read;
@@ -186,7 +187,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 },
             ),
         },
-        Cmd::Status => status(ctx),
+        Cmd::Status(a) => status(ctx, a.all),
         Cmd::Commit { action } => match action {
             CommitCmd::New(a) => commit_new(
                 ctx,
