@@ -1,0 +1,11 @@
+[package]
+name = "cadre-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+cadre-types.workspace = true
+cadre-kernel.workspace = true
+cadre-packet.workspace = true

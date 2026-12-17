@@ -1,0 +1,154 @@
+# 账本与连续性
+
+本篇要做到：沙箱只是算力，状态在外面，换任何 agent 来都能原地继续。对应机制 CON-1 至 CON-7，见[机制注册表](../rationale/mechanisms.md)。
+
+## 1. 账本即事实（CON-1）
+
+- 账本是只追加的事件流，每个 realm 一个库（SQLite，WAL 模式）。
+- 内核是唯一写入者。agent 通过 MCP 或 CLI 请内核写，不直接碰数据库。
+- 一切状态都是事件的投影，可删可重建：目标进度、承诺、决定、预算、教训都是。
+- 规矩：**没写回的就当没发生**。会话里的推理、草稿，沙箱里没推送的文件，会话一结束就没了。
+
+### 事件信封
+
+```rust
+pub struct Event {
+    pub id: Ulid,
+    pub realm: RealmId,
+    pub stream: StreamId,          // goal / commitment / session / …
+    pub seq: u64,                  // 流内序号，用于乐观并发
+    pub kind: EventKind,           // 例如 "checkpoint.written"
+    pub schema: u16,               // payload 版本，读取时升级
+    pub actor: Actor,              // Session{seat, runner, model} | Principal | Kernel(component) | Watcher(plugin)
+    pub epoch: Option<u64>,        // 租约 fencing token
+    pub causation: Option<Ulid>,   // 由哪个事件引起
+    pub correlation: Option<Ulid>, // 属于哪条因果链
+    pub idempotency_key: Option<String>,
+    pub taint: Taint,              // Trusted | Untrusted { source }
+    pub payload: serde_json::Value,
+    pub at: Timestamp,
+    pub prev_hash: [u8; 32],       // 哈希链，防篡改
+    pub hash: [u8; 32],
+}
+```
+
+### 主要对象（投影）
+
+| 对象 | 说明 |
+|---|---|
+| Goal | 目标：契约版本、当前期、状态、持租约的 Steward、涉及的项目 |
+| Charter | 契约，版本化。修改产生新版本；削弱验收要走单向门（VER-5）|
+| Commitment | 承诺：一块需要活过会话、可以交接的工作，带验收（检查、判断标准、不变量、风险）|
+| Session | 一次席位会话：席位、运行器、模型、沙箱、起止时间、结束原因、用量 |
+| Lease | 某个范围（目标或承诺）当前由谁持有：epoch、到期时间 |
+| Checkpoint | 交班记录，见第 3 节 |
+| Receipt | 执行凭证（VER-1）|
+| Claim / GateResult / AuditReport / Challenge | 声明、闸门结果、审计报告、质询 |
+| Decision | 决定（act / act_and_log / ask），带理由、选错的代价、可选的预测 |
+| Effect | 副作用的申请和执行结果 |
+| Lesson / Case / Tension / Proposal | 教训、判例、张力、制度提案，见[进化](06-evolution.md)|
+
+### 事件类型（初版）
+
+```
+goal.created        charter.drafted      charter.ratified     charter.amended
+tranche.funded      tranche.claimed      tranche.gated        goal.closed
+commitment.opened   commitment.updated   commitment.claimed   commitment.verified   commitment.abandoned
+session.started     session.ended        lease.acquired       lease.renewed         lease.expired
+checkpoint.written  receipt.recorded     digest.written
+claim.submitted     gate.evaluated       audit.reported       challenge.raised      challenge.answered
+decision.recorded   decision.escalated   decision.resolved
+effect.requested    effect.executed      effect.failed
+message.sent        andon.pulled         andon.released
+budget.reserved     budget.settled       budget.breached
+external.observed
+lesson.proposed     lesson.adopted       lesson.exposed       lesson.cited          lesson.retired
+case.recorded       prediction.recorded  prediction.scored
+tension.filed       proposal.filed       proposal.resolved    experiment.assigned
+```
+
+## 2. 租约与防僵尸写（CON-2）
+
+- 每个目标、每个承诺，同一时刻最多一个持有者。租约有到期时间，默认 20 分钟。
+- 续租的方式是写检查点（或轻量的 renew）。长时间不写回的会话会自然失去租约。
+- 每次取得租约，epoch 加 1。所有写操作都带 epoch，内核拒绝旧 epoch 的写入。这是分布式锁里 fencing token 的做法：旧会话哪怕还在跑，也改不了已经交出去的范围。
+- 租约过期后，范围标记为"无人"，按唤醒规则开新班次接手。
+
+## 3. 交班检查点（CON-3）
+
+参照医疗交班的 SBAR / I-PASS：
+
+```yaml
+checkpoint:
+  situation: 现在处于什么状态，一两句
+  background: [引用：契约条款、生效的决定、相关承诺]   # 只放引用，不复述
+  assessment:
+    known: [已确认的事实，带凭证或链接]
+    ruled_out: [已排除的路线和原因]                     # 最容易丢，也最值钱
+    risks: [...]
+  next_action: 下一步具体做什么                          # 必填，粒度要能直接执行
+  open_questions: [...]
+  artifacts: [branch@sha, blob 哈希]
+  confidence: low | medium | high
+  cites: [L-12]                                         # 用到的教训，进化统计用
+```
+
+- `next_action` 必填。同一个 `next_action` 连续出现 3 次，触发打转检测（AUT-5）。
+- 改代码的承诺，检查点必须带**已推送**的 sha（WIP 提交即可），内核会确认远端确实存在。沙箱随时可能被收走，没推送的改动等于没有。
+- 什么时候写：续租时；做完一个有意义的步骤时；做有风险的事之前；收到"请结束班次"时。
+
+## 4. 交接包编译（CON-4）
+
+交接包编译器是确定性的，不调用大模型。输入是（席位、范围、token 预算），输出是 markdown 加 JSON。
+
+| 顺序 | 段落 | 默认预算 | 说明 |
+|---|---|---|---|
+| 1 | 组织协议 | 固定 | 见[组织协议与接口](04-protocol.md)|
+| 2 | 你是谁 | ~300 | 席位、范围、授权摘要、剩余预算、租约 |
+| 3 | 意图链 | ~600 | 根目标和父目标意图的**原文**（ALN-2）|
+| 4 | 验收 | ~800 | 当前承诺或目标的检查、判断标准、不变量 |
+| 5 | 生效的决定 | ~800 | 与范围相关且仍然有效的决定 |
+| 6 | 最近检查点 | ~1200 | 上一班的交班记录 |
+| 7 | 待处理 | ~1000 | actionable 事件全文，加"期间的告知"摘要 |
+| 8 | 相关教训 | ~800 | 按适用条件匹配的前几条，带出处 |
+| 9 | 偏好 | ~400 | 与席位相关的偏好条目（审计席位不给）|
+| 10 | 怎么查更多 | ~200 | 每段的展开命令 |
+| 11 | 不可信内容 | 余量 | 用围栏包裹并标注来源（AUT-4）|
+
+- 超出预算时按优先级截断，截掉的部分留展开指针（渐进披露），agent 需要时自己查。
+- 长历史不直接塞进去。Curator 定期写"摘要"事件，编译器用摘要代替原始事件：总结由席位做，编译器只负责挑选和裁剪。
+- 每个交接包都记下哈希和组成，事后可以分析"接手成功率"和"交接包组成"的关系，据此调整各段预算（EVO-9）。
+- 不进交接包的东西：战绩和计分板（防止刷分，见 EVO-12）、审计席位看不到的执行者推理。
+
+## 5. 班次上限（CON-5）
+
+- 换班看上下文劣化，不看工时。时长、轮数、运行器报告的上下文占用，任一项到上限，内核就发"请写检查点并结束"，宽限 5 分钟后终止会话。
+- 默认值在 [defaults/seats.toml](../../defaults/seats.toml) 里。运行器不报告上下文占用时，只看时长和轮数。
+- 下一次触发时开新会话，拿新的交接包。一个长目标是一串短班次，而不是一个越来越长的会话。
+
+## 6. 唤醒分级（CON-6）
+
+前身项目的经验：发给负责人 agent 的叫醒消息里，大半是不需要动作的告知（补了评审人、检查还在跑……），却每条都叫醒一轮。
+
+- 事件分 `actionable` 和 `informational` 两类。观察者插件给默认分类，路由规则可以覆盖。
+- informational 先暂存，附在下一次交接包的"期间的告知"里，不单独唤醒。
+- 同一范围短时间内的多条 actionable 合并成一次唤醒。
+
+## 7. 混沌演练（CON-7）
+
+"换谁都能接着干"必须测出来，不能靠相信。
+
+- `cadre drill chaos`：在回放基准或真实的低风险目标上，随机终止会话、提前过期租约、重复投递消息。
+- 指标：
+  - 接手成功率：承诺在 1.2 倍预算内到达 verified；
+  - 丢步数：重复的凭证和重复劳动；
+  - 被拒的旧 epoch 写入数；
+  - 恢复耗时。
+- 内核本身用确定性仿真测（见[技术栈](08-tech-stack.md)）；混沌演练测的是"内核 + 交接包 + 真实 agent"这一整套。
+
+## 8. 存储、备份与导出
+
+- 账本放在 `~/.cadre/realms/<realm>/ledger.db`。大对象按内容寻址（BLAKE3），放本地目录或 S3 兼容存储。
+- 代码产出只认 git 远端上的分支，沙箱里没推送的不算。
+- 备份：SQLite 在线备份，或持续复制到对象存储。
+- 导出：按目标导出 markdown 加 JSONL，方便人看和归档；导出时校验哈希链，确认没被改过。

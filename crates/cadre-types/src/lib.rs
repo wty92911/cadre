@@ -1,0 +1,512 @@
+//! Cadre 领域类型：事件、对象、错误、读模型接口。
+//!
+//! 这是所有 crate 共享的契约。字段和语义的说明见 docs/design/m0-spec.md。
+
+use serde::{Deserialize, Serialize};
+
+/// 毫秒级 Unix 时间戳。内核通过 [`Clock`] 取时间，仿真里可以替换成假时钟。
+pub type Timestamp = i64;
+
+/// 对象 ID：人类可读的"前缀-序号"，例如 `G-1`、`C-3`、`S-12`、`R-40`。
+/// 前缀：G 目标，C 承诺，S 会话，K 检查点，R 凭证，L 声明，M 消息，D 决定。
+pub type Id = String;
+
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+/// 系统时钟。
+pub struct SystemClock;
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}
+
+// ------------------------------------------------------------------ 身份
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Seat {
+    Steward,
+    Operator,
+    Auditor,
+    Challenger,
+    Curator,
+    Chief,
+}
+
+impl Seat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Seat::Steward => "steward",
+            Seat::Operator => "operator",
+            Seat::Auditor => "auditor",
+            Seat::Challenger => "challenger",
+            Seat::Curator => "curator",
+            Seat::Chief => "chief",
+        }
+    }
+}
+
+/// 谁写的这条事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Actor {
+    Principal,
+    Kernel {
+        component: String,
+    },
+    Session {
+        id: Id,
+        seat: Seat,
+        runner: String,
+        model: String,
+    },
+    Watcher {
+        plugin: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Taint {
+    #[default]
+    Trusted,
+    Untrusted {
+        source: String,
+    },
+}
+
+// ------------------------------------------------------------------ 事件
+
+/// 账本事件。只追加；`prev_hash`/`hash` 组成每个 realm 库内的哈希链。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,   // ULID
+    pub stream: Id,   // 目标 / 承诺 / 会话 ID
+    pub seq: u64,     // 流内序号，从 1 开始
+    pub kind: String, // 见 [`kinds`]
+    pub schema: u16,  // payload 版本
+    pub actor: Actor,
+    pub epoch: Option<u64>, // 写入者持有的租约 epoch
+    pub causation: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub taint: Taint,
+    pub payload: serde_json::Value,
+    pub at: Timestamp,
+    pub prev_hash: String, // hex；创世为 64 个 0
+    pub hash: String,      // hex(blake3(prev_hash || canonical_json(其余字段)))
+}
+
+/// 事件类型常量（M0 用到的子集；完整列表见 docs/design/02-ledger-and-continuity.md）。
+pub mod kinds {
+    pub const GOAL_CREATED: &str = "goal.created";
+    pub const GOAL_CLOSED: &str = "goal.closed";
+    pub const COMMITMENT_OPENED: &str = "commitment.opened";
+    pub const COMMITMENT_UPDATED: &str = "commitment.updated";
+    pub const COMMITMENT_CLAIMED: &str = "commitment.claimed";
+    pub const COMMITMENT_VERIFIED: &str = "commitment.verified";
+    pub const COMMITMENT_ABANDONED: &str = "commitment.abandoned";
+    pub const SESSION_STARTED: &str = "session.started";
+    pub const SESSION_ENDED: &str = "session.ended";
+    pub const LEASE_ACQUIRED: &str = "lease.acquired";
+    pub const LEASE_RENEWED: &str = "lease.renewed";
+    pub const LEASE_EXPIRED: &str = "lease.expired";
+    pub const LEASE_RELEASED: &str = "lease.released";
+    pub const CHECKPOINT_WRITTEN: &str = "checkpoint.written";
+    pub const RECEIPT_RECORDED: &str = "receipt.recorded";
+    pub const CLAIM_SUBMITTED: &str = "claim.submitted";
+    pub const GATE_EVALUATED: &str = "gate.evaluated";
+    pub const DECISION_RECORDED: &str = "decision.recorded";
+    pub const MESSAGE_SENT: &str = "message.sent";
+    pub const MESSAGE_CONSUMED: &str = "message.consumed";
+    pub const LOOP_DETECTED: &str = "loop.detected";
+}
+
+// ------------------------------------------------------------------ 对象（投影）
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalMode {
+    Deliver,
+    Improve,
+    Explore,
+    Maintain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Goal {
+    pub id: Id,
+    pub parent: Option<Id>,
+    pub title: String,
+    /// 意图原文。交接包里逐字引用（ALN-2）。
+    pub intent: String,
+    /// 契约全文（markdown）。
+    pub charter: String,
+    pub mode: GoalMode,
+    pub status: GoalStatus,
+    /// 承诺默认继承的项目路径（git 仓库根目录），可以为空。
+    pub project: Option<String>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Expect {
+    /// 退出码为 0。
+    Exit0,
+}
+
+/// 一条机器检查：在提交的 sha 上跑 `run`，结果满足 `expect`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Check {
+    pub run: String,
+    pub expect: Expect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Acceptance {
+    pub checks: Vec<Check>,
+    /// 需要判断的标准（M0 不审计，只展示）。
+    pub criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitmentStatus {
+    Open,
+    Active,
+    Claimed,
+    Verified,
+    Abandoned,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Commitment {
+    pub id: Id,
+    pub goal: Id,
+    pub title: String,
+    /// 追溯到契约的哪些条款（ALN-4），例如 `charter#终态-2`。
+    pub traces_to: Vec<String>,
+    pub acceptance: Acceptance,
+    pub risk: Risk,
+    pub status: CommitmentStatus,
+    /// 改代码时使用的分支，例如 `cadre/G-1/C-3`。
+    pub branch: Option<String>,
+    pub created_at: Timestamp,
+}
+
+/// 同一范围（目标或承诺）同一时刻最多一个持有者（CON-2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub scope: Id,
+    pub session: Id,
+    pub epoch: u64,
+    pub expires_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Running,
+    Ended,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndReason {
+    Released,
+    Completed,
+    ShiftCap,
+    LeaseLost,
+    Killed,
+    Crashed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: Id,
+    pub seat: Seat,
+    pub scope: Id,
+    pub runner: String,
+    pub model: String,
+    /// 本会话取得租约时的 epoch；之后所有写入都按它做 fencing。
+    pub epoch: u64,
+    pub status: SessionStatus,
+    pub started_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    pub end_reason: Option<EndReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+/// 交班检查点（CON-3），参照 SBAR。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub id: Id,
+    pub scope: Id,
+    pub session: Id,
+    pub situation: String,
+    pub background: Vec<String>,
+    pub known: Vec<String>,
+    pub ruled_out: Vec<String>,
+    pub risks: Vec<String>,
+    /// 必填，能直接执行的下一步。
+    pub next_action: String,
+    pub open_questions: Vec<String>,
+    /// `branch@sha` 或 blob 哈希。
+    pub artifacts: Vec<String>,
+    pub confidence: Confidence,
+    pub cites: Vec<Id>,
+    pub at: Timestamp,
+}
+
+/// 执行凭证（VER-1）：`cadre run -- <cmd>` 产生。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub id: Id,
+    pub session: Id,
+    pub scope: Id,
+    pub cmd: String,
+    pub cwd: String,
+    pub sha: Option<String>,
+    pub dirty: bool,
+    pub exit_code: i32,
+    pub output_hash: String,
+    pub output_tail: String,
+    pub started_at: Timestamp,
+    pub ended_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateResult {
+    pub passed: bool,
+    /// 每项没过的原因，带复现方式。
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub id: Id,
+    pub commitment: Id,
+    pub session: Id,
+    pub sha: String,
+    pub receipts: Vec<Id>,
+    pub notes: String,
+    pub gate: GateResult,
+    pub at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageKind {
+    Actionable,
+    Fyi,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: Id,
+    pub to: Id,
+    pub from: Actor,
+    pub kind: MessageKind,
+    pub body: String,
+    pub taint: Taint,
+    pub consumed: bool,
+    pub at: Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Door {
+    TwoWay,
+    OneWay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub id: Id,
+    pub scope: Id,
+    pub question: String,
+    pub choice: String,
+    pub rationale: String,
+    pub cost_if_wrong: String,
+    pub door: Door,
+    pub by: Actor,
+    pub at: Timestamp,
+}
+
+// ------------------------------------------------------------------ 输入
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewGoal {
+    pub title: String,
+    pub intent: String,
+    pub charter: String,
+    pub mode: GoalMode,
+    pub parent: Option<Id>,
+    pub project: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewCommitment {
+    pub goal: Id,
+    pub title: String,
+    pub traces_to: Vec<String>,
+    pub acceptance: Acceptance,
+    pub risk: Risk,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartSession {
+    pub seat: Seat,
+    pub scope: Id,
+    pub runner: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct NewCheckpoint {
+    pub situation: String,
+    pub background: Vec<String>,
+    pub known: Vec<String>,
+    pub ruled_out: Vec<String>,
+    pub risks: Vec<String>,
+    pub next_action: String,
+    pub open_questions: Vec<String>,
+    pub artifacts: Vec<String>,
+    pub confidence: Option<Confidence>,
+    pub cites: Vec<Id>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewReceipt {
+    pub cmd: String,
+    pub cwd: String,
+    pub sha: Option<String>,
+    pub dirty: bool,
+    pub exit_code: i32,
+    pub output_hash: String,
+    pub output_tail: String,
+    pub started_at: Timestamp,
+    pub ended_at: Timestamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewClaim {
+    pub commitment: Id,
+    pub sha: String,
+    pub receipts: Vec<Id>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewMessage {
+    pub to: Id,
+    pub kind: MessageKind,
+    pub body: String,
+    pub taint: Taint,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewDecision {
+    pub scope: Id,
+    pub question: String,
+    pub choice: String,
+    pub rationale: String,
+    pub cost_if_wrong: String,
+    pub door: Door,
+}
+
+/// 写操作的公共上下文。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WriteOpts {
+    /// 同一个 key 重复提交时返回第一次的结果，不重复写入。
+    pub idempotency_key: Option<String>,
+}
+
+// ------------------------------------------------------------------ 错误
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    NotFound,
+    InvalidInput,
+    StaleEpoch,
+    LeaseHeld,
+    NoLease,
+    SessionEnded,
+    BadToken,
+    GateFailed,
+    InvalidState,
+    Storage,
+}
+
+/// 所有错误都带 `fix`：agent 读错误就知道怎么改（见 docs/design/04-protocol.md）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code:?}: {message}（{fix}）")]
+pub struct CadreError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub fix: String,
+}
+
+impl CadreError {
+    pub fn new(code: ErrorCode, message: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            fix: fix.into(),
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, CadreError>;
+
+// ------------------------------------------------------------------ 读模型
+
+/// 交接包编译器和 CLI 用的只读接口。内核实现它；测试可以用内存假实现。
+pub trait ReadModel {
+    fn goal(&self, id: &str) -> Result<Goal>;
+    fn commitment(&self, id: &str) -> Result<Commitment>;
+    fn commitments_of(&self, goal: &str) -> Result<Vec<Commitment>>;
+    fn session(&self, id: &str) -> Result<Session>;
+    fn lease(&self, scope: &str) -> Result<Option<Lease>>;
+    /// 范围内最新的 n 个检查点，新的在前。
+    fn checkpoints(&self, scope: &str, limit: usize) -> Result<Vec<Checkpoint>>;
+    /// 未消费的消息，旧的在前。
+    fn pending_messages(&self, scope: &str) -> Result<Vec<Message>>;
+    /// 与范围相关的决定（范围本身和它所属的目标链），新的在前。
+    fn decisions(&self, scope: &str) -> Result<Vec<Decision>>;
+    fn receipts_of(&self, scope: &str) -> Result<Vec<Receipt>>;
+    fn claims_of(&self, commitment: &str) -> Result<Vec<Claim>>;
+    /// 原始事件，按全局顺序。`after` 为某个事件 ID 时只返回其后的。
+    fn events(&self, stream: Option<&str>, after: Option<&str>, limit: usize)
+    -> Result<Vec<Event>>;
+}

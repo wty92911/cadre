@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/wty92911/cadre"
+
+[workspace.dependencies]
+cadre-types = { path = "crates/cadre-types" }
+cadre-kernel = { path = "crates/cadre-kernel" }
+cadre-packet = { path = "crates/cadre-packet" }
+cadre-runner = { path = "crates/cadre-runner" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+blake3 = "1"
+ulid = "1"
+clap = { version = "4", features = ["derive", "env"] }
+tempfile = "3"
