@@ -1422,7 +1422,11 @@ fn float_output_keeps_hash_chain_intact() {
     let out = env.exec(
         Some(&token),
         &env.repo,
-        &["run", "--", r#"echo '{"n":0.12345678901200014,"m":1e-7,"k":3.0}'"#],
+        &[
+            "run",
+            "--",
+            r#"echo '{"n":0.12345678901200014,"m":1e-7,"k":3.0}'"#,
+        ],
     );
     assert_eq!(out.code, 0, "{}", out.stderr);
     let verify = env.p(&["verify"]);
