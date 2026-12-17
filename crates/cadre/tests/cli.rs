@@ -285,6 +285,82 @@ fn init_and_describe_without_session() {
 }
 
 #[test]
+fn describe_shows_lease_and_shift_remaining() {
+    let env = Env::new();
+    let (_g, c) = env.goal_and_commitment(&["true"]);
+    let token = env.join(&c);
+
+    // 无班次环境变量：有租约信息，没有班次信息，不报错
+    let d = env.s(&token, &["describe"]);
+    assert_eq!(d.code, 0, "{}{}", d.stdout, d.stderr);
+    let v = d.json();
+    let lease = &v["data"]["session"]["lease"];
+    let mins = lease["remaining_minutes"].as_i64().unwrap();
+    assert!((1..=60).contains(&mins), "{lease}");
+    assert!(lease["expires_at_iso"].as_str().unwrap().ends_with('Z'));
+    assert!(v["data"]["session"]["shift"].is_null());
+    assert_eq!(v["notices"].as_array().unwrap().len(), 0, "{v}");
+    let human = env.exec(Some(&token), &env.repo, &["describe"]);
+    assert!(human.stdout.contains("租约到期："), "{}", human.stdout);
+    assert!(human.stdout.contains("还剩"), "{}", human.stdout);
+    assert!(!human.stdout.contains("班次截止"), "{}", human.stdout);
+
+    // 有班次截止时间：显示剩余分钟（约 20 分钟，向上取整）
+    let deadline = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 20 * 60_000;
+    let run = |deadline: &str, extra: &[&str]| {
+        let mut a = vec!["--json", "describe"];
+        a.extend_from_slice(extra);
+        let o = env
+            .command(Some(&token), &env.repo)
+            .env("CADRE_SHIFT_DEADLINE", deadline)
+            .args(a)
+            .output()
+            .unwrap();
+        assert!(o.status.success());
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let v = run(&deadline.to_string(), &[]);
+    let shift = &v["data"]["session"]["shift"];
+    assert_eq!(shift["deadline"], json!(deadline as i64));
+    assert!(
+        [19, 20].contains(&shift["remaining_minutes"].as_i64().unwrap()),
+        "{shift}"
+    );
+
+    // 已过截止时间：剩余 0 分钟；值不对：提示但不报错
+    let v = run("1000", &[]);
+    assert_eq!(v["data"]["session"]["shift"]["remaining_minutes"], json!(0));
+    assert_eq!(
+        v["data"]["session"]["shift"]["deadline_iso"],
+        json!("1970-01-01T00:00:01Z")
+    );
+    let v = run("soon", &[]);
+    assert!(v["data"]["session"]["shift"].is_null());
+    assert_eq!(v["ok"], json!(true));
+    assert_eq!(v["notices"].as_array().unwrap().len(), 1, "{v}");
+}
+
+#[test]
+fn describe_without_token_ignores_shift_deadline() {
+    let env = Env::new();
+    env.p(&["init"]);
+    let o = env
+        .command(None, &env.repo)
+        .env("CADRE_SHIFT_DEADLINE", "bad")
+        .args(["--json", "describe"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(v["data"]["session"].is_null());
+    assert_eq!(v["notices"].as_array().unwrap().len(), 0);
+}
+
+#[test]
 fn principal_creates_goal_and_commitment() {
     let env = Env::new();
     let (gid, cid) = env.goal_and_commitment(&["cargo test", "cargo clippy"]);

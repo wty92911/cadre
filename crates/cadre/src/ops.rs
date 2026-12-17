@@ -9,7 +9,7 @@ use cadre_types::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ctx::{Ctx, DB_ENV, TOKEN_ENV};
+use crate::ctx::{Ctx, DB_ENV, SHIFT_DEADLINE_ENV, TOKEN_ENV};
 use crate::git;
 use crate::output::{CliError, CliResult, Reply};
 use crate::tools;
@@ -217,6 +217,69 @@ fn remaining(expires_at: Timestamp, now: Timestamp) -> String {
     }
 }
 
+fn remaining_text(minutes: i64) -> String {
+    if minutes <= 0 {
+        "已到期".to_string()
+    } else {
+        format!("还剩 {minutes} 分钟")
+    }
+}
+
+/// 距离 `at` 还剩的整分钟数，向上取整；已过则为 0。
+fn minutes_left(at: Timestamp, now: Timestamp) -> i64 {
+    ((at - now).max(0) + 59_999) / 60_000
+}
+
+/// 毫秒时间戳 → UTC 的 `YYYY-MM-DDTHH:MM:SSZ`。
+fn iso_utc(ms: Timestamp) -> String {
+    let secs = ms.div_euclid(1000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // 公历日期换算（Howard Hinnant 的 civil_from_days）
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// 租约的 describe 视图：到期时间与剩余分钟。
+fn lease_view(l: &Option<Lease>, now: Timestamp) -> Value {
+    match l {
+        Some(l) => json!({
+            "session": l.session, "epoch": l.epoch, "expires_at": l.expires_at,
+            "expires_at_iso": iso_utc(l.expires_at),
+            "remaining_minutes": minutes_left(l.expires_at, now),
+        }),
+        None => Value::Null,
+    }
+}
+
+/// 班次截止时间：serve 派班时写进环境变量（毫秒时间戳）。
+/// 没设置返回 `Ok(None)`；值不对返回 `Err(提示)`。
+fn shift_view(raw: Option<&str>, now: Timestamp) -> std::result::Result<Option<Value>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let deadline: Timestamp = raw
+        .parse()
+        .map_err(|_| format!("{SHIFT_DEADLINE_ENV}={raw} 不是毫秒时间戳，班次剩余时长未显示"))?;
+    Ok(Some(json!({
+        "deadline": deadline,
+        "deadline_iso": iso_utc(deadline),
+        "remaining_minutes": minutes_left(deadline, now),
+    })))
+}
+
 /// 给人看的命令里需要引用时，整串用单引号包起来。
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
@@ -329,11 +392,18 @@ pub fn describe(ctx: &Ctx) -> CliResult<Reply> {
     if let Some(token) = &ctx.token {
         match k.authenticate(token) {
             Ok(s) => {
+                let t = now();
                 let lease = k.lease(&s.scope).ok().flatten();
+                let shift = shift_view(std::env::var(SHIFT_DEADLINE_ENV).ok().as_deref(), t)
+                    .unwrap_or_else(|msg| {
+                        notices.push(msg);
+                        None
+                    });
                 session = json!({
                     "id": s.id, "seat": s.seat, "scope": s.scope, "epoch": s.epoch,
                     "runner": s.runner, "model": s.model, "status": s.status,
-                    "lease": lease_json(&lease),
+                    "lease": lease_view(&lease, t),
+                    "shift": shift,
                     "scope_info": scope_info(&k, &s.scope),
                 });
             }
@@ -376,6 +446,27 @@ pub fn describe(ctx: &Ctx) -> CliResult<Reply> {
                 info["title"].as_str().unwrap_or("-"),
                 s["epoch"]
             );
+            match s["lease"].as_object() {
+                Some(l) => {
+                    let _ = writeln!(
+                        h,
+                        "租约到期：{}，{}",
+                        l["expires_at_iso"].as_str().unwrap_or(""),
+                        remaining_text(l["remaining_minutes"].as_i64().unwrap_or(0))
+                    );
+                }
+                None => {
+                    let _ = writeln!(h, "租约：当前没有持有");
+                }
+            }
+            if let Some(shift) = s["shift"].as_object() {
+                let _ = writeln!(
+                    h,
+                    "班次截止：{}，{}",
+                    shift["deadline_iso"].as_str().unwrap_or(""),
+                    remaining_text(shift["remaining_minutes"].as_i64().unwrap_or(0))
+                );
+            }
         }
         None => {
             let _ = writeln!(h, "当前没有会话令牌（环境变量 {TOKEN_ENV}）");
@@ -965,4 +1056,34 @@ pub fn verify(ctx: &Ctx) -> CliResult<Reply> {
         json!({"events": n, "intact": true}),
         format!("哈希链完整：{n} 条事件"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minutes_round_up_and_floor_at_zero() {
+        assert_eq!(minutes_left(60_000, 0), 1);
+        assert_eq!(minutes_left(60_001, 0), 2);
+        assert_eq!(minutes_left(1, 0), 1);
+        assert_eq!(minutes_left(0, 5), 0);
+        assert_eq!(minutes_left(-10, 0), 0);
+    }
+
+    #[test]
+    fn iso_utc_formats_known_instants() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(951_782_400_000), "2000-02-29T00:00:00Z");
+        assert_eq!(iso_utc(1_781_666_096_000), "2026-06-17T03:14:56Z");
+    }
+
+    #[test]
+    fn shift_view_handles_missing_and_bad_values() {
+        assert_eq!(shift_view(None, 0), Ok(None));
+        assert_eq!(shift_view(Some("  "), 0), Ok(None));
+        assert!(shift_view(Some("abc"), 0).is_err());
+        let v = shift_view(Some("120000"), 0).unwrap().unwrap();
+        assert_eq!(v["remaining_minutes"], json!(2));
+    }
 }
