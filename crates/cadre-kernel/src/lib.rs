@@ -31,7 +31,10 @@ pub use exec::{ExecIo, ExecOutcome, Executor, ProcessExecutor};
 use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
 use query::{self as q, LeaseState, Scope};
 use store::{Draft, Keyed, SqlExt, storage, to_value};
-pub use wiring::{FAILURE_REJECTED, RoutedPoll, Wake};
+pub use wiring::{
+    FAILURE_HEAD_MISMATCH, FAILURE_NOT_APPLIED, FAILURE_RATE_LIMITED, FAILURE_REJECTED,
+    FAILURE_UNKNOWN, RoutedPoll, Wake,
+};
 
 /// 内核参数。默认值见 m0-spec。
 #[derive(Debug, Clone)]

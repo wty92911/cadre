@@ -11,6 +11,8 @@
    "response": {"status": 200, "headers": {}, "body": [{"name": "cadre"}, {"name": "needs-review"}]}},
   {"request": {"method": "POST", "path": "/repos/acme/widgets/pulls/8/requested_reviewers"},
    "response": {"status": 201, "headers": {}, "body": {"number": 8}}},
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/pulls/8"},
+   "response": {"status": 200, "headers": {}, "body": {"number": 8, "state": "open", "merged": false, "head": {"sha": "abc123"}, "base": {"ref": "main"}}}},
   {"request": {"method": "PUT", "path": "/repos/acme/widgets/pulls/8/merge"},
    "response": {"status": 200, "headers": {}, "body": {"sha": "fff000", "merged": true, "message": "Pull Request successfully merged"}}},
   {"request": {"method": "GET", "path": "/repos/acme/widgets/issues/3"},

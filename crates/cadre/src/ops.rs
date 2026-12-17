@@ -833,11 +833,12 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     for e in data["awaiting"].as_array().into_iter().flatten() {
         let id = str_of(&e["record"]["id"]);
         tail.push(st.attention(&format!(
-            "{} 等你拍板：{} 申请 {}（{}）· cadre show {id}",
+            "{} 等你拍板：{} 申请 {}（{}{}）· cadre show {id}",
             id,
             str_of(&e["record"]["scope"]),
             str_of(&e["record"]["request"]["kind"]),
             e["record"]["request"]["target"].as_str().unwrap_or("无目标"),
+            merge_binding_text(&e["record"]["request"]),
         )));
     }
     if !tail.is_empty() {
@@ -1714,7 +1715,20 @@ fn decision_detail(st: &Style, h: &mut String, d: &Value, id: &str, t: Timestamp
     vec![format!("所属范围：cadre show {scope}")]
 }
 
-/// 副作用：种类 · 范围 · 状态；门级和来源、目标、参数；待拍板时给出选项和推荐。
+/// git.merge 申请绑定的验收提交和目标基线（审计 004 A3），拼在待拍板行里；别的副作用为空。
+fn merge_binding_text(req: &Value) -> String {
+    if req["kind"].as_str() != Some("git.merge") {
+        return String::new();
+    }
+    let p = &req["params"];
+    format!(
+        " · 提交 {} · 基线 {}",
+        p["sha"].as_str().unwrap_or("未绑定"),
+        p["base"].as_str().unwrap_or("未知")
+    )
+}
+
+/// 副作用：种类 · 范围 · 状态；门级和来源、目标、验收提交与基线、参数；待拍板时给出选项和推荐。
 fn effect_detail(st: &Style, h: &mut String, e: &Value, id: &str) -> Vec<String> {
     let r = &e["record"];
     let scope = str_of(&r["scope"]);
@@ -1744,6 +1758,11 @@ fn effect_detail(st: &Style, h: &mut String, e: &Value, id: &str) -> Vec<String>
         labeled(h, "授权", label);
     }
     labeled(h, "目标", r["request"]["target"].as_str().unwrap_or("无"));
+    if kind == "git.merge" {
+        let p = &r["request"]["params"];
+        labeled(h, "验收提交", p["sha"].as_str().unwrap_or("未绑定"));
+        labeled(h, "目标基线", p["base"].as_str().unwrap_or("未知"));
+    }
     labeled(h, "参数", &r["request"]["params"].to_string());
     if let Some(ext) = e["outcome"]["external_ref"].as_str() {
         labeled(h, "结果", ext);

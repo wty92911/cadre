@@ -789,7 +789,7 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
     );
     k.approve_effect(&m2.id, Some("可以合")).unwrap();
 
-    // 6. 下一轮执行：插件按 sha2 请求合并，平台以 head 不符拒绝（409，插件归为 rejected），
+    // 6. 下一轮执行：插件按 sha2 请求合并，平台以 head 不符拒绝（409，插件归为 head_mismatch），
     //    副作用落 failed。
     let logs = wiring.round(&k);
     assert!(
@@ -877,5 +877,5 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
     assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
 
     // 回放刚好用完：插件没有多发、也没有少发请求。
-    assert_eq!(sent(&log).len(), 45);
+    assert_eq!(sent(&log).len(), 47, "合并前各读一次变更（审计 004 A3）");
 }

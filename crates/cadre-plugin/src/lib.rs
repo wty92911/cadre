@@ -13,8 +13,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
-use cadre_kernel::Kernel;
+use cadre_kernel::{FAILURE_RATE_LIMITED, FAILURE_UNKNOWN, Kernel};
 use cadre_types::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -37,6 +38,8 @@ pub struct PluginError {
     pub message: String,
     /// 插件返回 JSON-RPC 错误时 `error.data.kind` 里的中性类别（例如 `rejected`）；别的出错没有。
     pub kind: Option<String>,
+    /// 限流时插件给的建议等待秒数（`error.data.retry_after`）。
+    pub retry_after: Option<u64>,
 }
 
 impl std::fmt::Display for PluginError {
@@ -62,6 +65,7 @@ fn perr(msg: impl Into<String>) -> PluginError {
     PluginError {
         message: msg.into(),
         kind: None,
+        retry_after: None,
     }
 }
 
@@ -145,6 +149,7 @@ impl PluginProcess {
                         return Err(PluginError {
                             message: format!("{method} 返回错误：{e}"),
                             kind,
+                            retry_after: e.pointer("/data/retry_after").and_then(Value::as_u64),
                         });
                     }
                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
@@ -225,6 +230,27 @@ pub struct PluginHost {
     proc: PluginProcess,
     desc: PluginDescription,
     trust: PluginTrust,
+    retry: RetryPolicy,
+}
+
+/// 执行副作用遇到限流时的退避重试（审计 004 B5）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RetryPolicy {
+    /// 限流后最多再试几次。
+    pub attempts: u32,
+    /// 插件没给 `retry_after` 时的等待；给了也不超过 `max_wait`。
+    pub wait: Duration,
+    pub max_wait: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 2,
+            wait: Duration::from_secs(5),
+            max_wait: Duration::from_secs(60),
+        }
+    }
 }
 
 impl PluginHost {
@@ -252,7 +278,18 @@ impl PluginHost {
             ))
             .into());
         }
-        Ok(Self { proc, desc, trust })
+        Ok(Self {
+            proc,
+            desc,
+            trust,
+            retry: RetryPolicy::default(),
+        })
+    }
+
+    /// 换一套限流重试策略（测试用零等待）。
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
     }
 
     /// 内核固定的插件 ID。
@@ -400,15 +437,34 @@ impl PluginHost {
         if st.status != EffectStatus::Approved {
             return Ok(st);
         }
-        let st = kernel.preflight_effect(&st.record.id)?;
-        if st.status != EffectStatus::Approved {
-            return Ok(st);
-        }
-        match self.proc.execute(&st.record.id, &st.record.request) {
-            Ok(outcome) => kernel.record_effect_executed(&st.record.id, outcome),
-            Err(e) => {
-                kernel.record_effect_failed_as(&st.record.id, &e.message, e.kind.as_deref())?;
-                Err(e.into())
+        let mut st = kernel.preflight_effect(&st.record.id)?;
+        let mut left = self.retry.attempts;
+        loop {
+            if st.status != EffectStatus::Approved {
+                return Ok(st);
+            }
+            match self.proc.execute(&st.record.id, &st.record.request) {
+                Ok(outcome) => return kernel.record_effect_executed(&st.record.id, outcome),
+                // 限流：退避后重试同一申请；重试前把授权依据、验收提交和基线再核一遍（审计 004 B5）。
+                Err(e) if e.kind.as_deref() == Some(FAILURE_RATE_LIMITED) && left > 0 => {
+                    left -= 1;
+                    let wait = e
+                        .retry_after
+                        .map(Duration::from_secs)
+                        .unwrap_or(self.retry.wait)
+                        .min(self.retry.max_wait);
+                    std::thread::sleep(wait);
+                    st = kernel.authorize_effect(&st.record.id)?;
+                    if st.status == EffectStatus::Approved {
+                        st = kernel.preflight_effect(&st.record.id)?;
+                    }
+                }
+                Err(e) => {
+                    // 插件没给类别（进程退出、协议出错）：结果不明，内核按 unknown 处理。
+                    let kind = e.kind.as_deref().unwrap_or(FAILURE_UNKNOWN);
+                    kernel.record_effect_failed_as(&st.record.id, &e.message, Some(kind))?;
+                    return Err(e.into());
+                }
             }
         }
     }

@@ -220,9 +220,11 @@ fn effects_call_rest_and_observe() {
         json!(["owner"])
     );
     assert_eq!(seen[0].body.as_ref().unwrap()["base"], "main");
-    assert_eq!(seen[6].body.as_ref().unwrap()["merge_method"], "squash");
+    // 合并前先读当前变更（审计 004 A3），再发合并请求。
+    assert_eq!(seen[6].method, "GET");
+    assert_eq!(seen[7].body.as_ref().unwrap()["merge_method"], "squash");
     // 合并绑定验收时的提交（审计 003 H4）。
-    assert_eq!(seen[6].body.as_ref().unwrap()["sha"], "abc123");
+    assert_eq!(seen[7].body.as_ref().unwrap()["sha"], "abc123");
 }
 
 #[test]
@@ -463,4 +465,109 @@ fn link_header_parsing() {
     );
     assert_eq!(next_link(Some("<https://a/x?page=1>; rel=\"prev\"")), None);
     assert_eq!(next_link(None), None);
+}
+
+/// 内联回放：每项是 (方法, 路径, 状态, 响应体)。
+fn inline(items: &[(&str, &str, u16, Value)]) -> Plugin<ReplayTransport> {
+    let script: Vec<Interaction> = items
+        .iter()
+        .map(|(m, p, st, b)| {
+            serde_json::from_value(json!({
+                "request": {"method": m, "path": p},
+                "response": {"status": st, "headers": {}, "body": b},
+            }))
+            .unwrap()
+        })
+        .collect();
+    Plugin::new(config(), ReplayTransport::new(script))
+}
+
+fn pr(head: &str, base: &str, merged: bool) -> Value {
+    json!({"number": 8, "state": "open", "merged": merged, "merge_commit_sha": "fff000",
+           "head": {"sha": head}, "base": {"ref": base}})
+}
+
+const PR8: &str = "/repos/acme/widgets/pulls/8";
+const MERGE8: &str = "/repos/acme/widgets/pulls/8/merge";
+
+#[test]
+fn merge_reads_change_first_and_refuses_mismatch_without_merging() {
+    // 审计 004 A3：执行前读当前变更，基线或 head 与申请不一致就拒绝，不发合并请求。
+    let merge = eff(
+        EffectKind::GitMerge,
+        Some("8"),
+        json!({"sha": "abc123", "base": "main"}),
+    );
+    let mut p = inline(&[("GET", PR8, 200, pr("abc123", "release", false))]);
+    let e = p.execute(&merge).unwrap_err();
+    assert_eq!(e.data["kind"], FAIL_BASE_MISMATCH);
+    let mut p = inline(&[("GET", PR8, 200, pr("def456", "main", false))]);
+    let e = p.execute(&merge).unwrap_err();
+    assert_eq!(e.data["kind"], FAIL_HEAD_MISMATCH);
+    // 一致才合并；409 归为 head 不符，405/422 仍是 rejected。
+    let mut p = inline(&[
+        ("GET", PR8, 200, pr("abc123", "main", false)),
+        (
+            "PUT",
+            MERGE8,
+            409,
+            json!({"message": "Head branch was modified"}),
+        ),
+        ("GET", PR8, 200, pr("abc123", "main", false)),
+        ("PUT", MERGE8, 422, json!({"message": "Validation Failed"})),
+    ]);
+    assert_eq!(
+        p.execute(&merge).unwrap_err().data["kind"],
+        FAIL_HEAD_MISMATCH
+    );
+    assert_eq!(p.execute(&merge).unwrap_err().data["kind"], "rejected");
+}
+
+#[test]
+fn merge_with_unclear_outcome_reads_platform_state_first() {
+    // 审计 004 B5：5xx/超时结果不明，先读平台：已合并当成功，没合并是 not_applied，读不到是 unknown。
+    let merge = eff(EffectKind::GitMerge, Some("8"), json!({"sha": "abc123"}));
+    let ok = pr("abc123", "main", false);
+    let mut p = inline(&[
+        ("GET", PR8, 200, ok.clone()),
+        ("PUT", MERGE8, 502, json!({"message": "Bad Gateway"})),
+        ("GET", PR8, 200, pr("abc123", "main", true)),
+        ("GET", PR8, 200, ok.clone()),
+        ("PUT", MERGE8, 504, json!({"message": "timeout"})),
+        ("GET", PR8, 200, ok.clone()),
+        ("GET", PR8, 200, ok),
+        ("PUT", MERGE8, 503, json!({})),
+        ("GET", PR8, 503, json!({})),
+    ]);
+    let o = p.execute(&merge).unwrap();
+    assert_eq!(o.detail["sha"], "fff000");
+    assert_eq!(
+        p.execute(&merge).unwrap_err().data["kind"],
+        FAIL_NOT_APPLIED
+    );
+    assert_eq!(p.execute(&merge).unwrap_err().data["kind"], FAIL_UNKNOWN);
+}
+
+#[test]
+fn change_open_records_repo_number_branch_base() {
+    let mut p = inline(&[(
+        "POST",
+        "/repos/acme/widgets/pulls",
+        201,
+        json!({"number": 8, "html_url": "https://github.com/acme/widgets/pull/8",
+               "base": {"ref": "main"}, "head": {"sha": "abc123"}}),
+    )]);
+    let o = p
+        .execute(&eff(
+            EffectKind::ChangeOpen,
+            None,
+            json!({"branch": "cadre/G-1/C-1", "base": "main", "title": "t"}),
+        ))
+        .unwrap();
+    assert_eq!(o.change.as_deref(), Some("acme/widgets#8"));
+    assert_eq!(
+        o.detail,
+        json!({"repo": "acme/widgets", "number": 8, "branch": "cadre/G-1/C-1",
+               "base": "main", "head_sha": "abc123"})
+    );
 }

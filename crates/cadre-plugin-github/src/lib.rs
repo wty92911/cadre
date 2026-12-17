@@ -459,7 +459,12 @@ impl<T: Transport> Plugin<T> {
                             .unwrap_or(format!("{html}/pull/{n}")),
                     ),
                     change: Some(change_key(&self.config.repo, n)),
-                    detail: json!({ "number": n, "head_sha": s(&r.body, "/head/sha") }),
+                    // 开单时记下仓库、编号、源分支、目标基线（审计 004 A3）：内核按 `base` 绑定合并目标。
+                    detail: json!({
+                        "repo": self.config.repo, "number": n, "branch": branch,
+                        "base": s(&r.body, "/base/ref").unwrap_or(&base),
+                        "head_sha": s(&r.body, "/head/sha"),
+                    }),
                 })
             }
             EffectKind::ChangeComment | EffectKind::IssueComment => {
@@ -532,22 +537,77 @@ impl<T: Transport> Plugin<T> {
                         "method 只能是 merge/squash/rebase，收到 {method}"
                     )));
                 }
-                // 合并绑定验收时的提交（审计 003 H4）：PR 的 head 不是这个提交，平台拒绝合并。
+                // 合并绑定验收时的提交（审计 003 H4）和目标基线（审计 004 A3）。
                 let sha = str_param(p, "sha")?;
+                let want_base = p
+                    .get("base")
+                    .and_then(Value::as_str)
+                    .filter(|b| !b.is_empty());
+                // 插件契约（协议 §8）：发合并请求前读取当前变更，head 或基线和申请不一致就拒绝，不发请求。
+                let pr = self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None)?;
+                let head = s(&pr.body, "/head/sha").unwrap_or("");
+                let base = s(&pr.body, "/base/ref").unwrap_or("");
+                if head != sha {
+                    return Err(merge_refused(
+                        FAIL_HEAD_MISMATCH,
+                        format!(
+                            "变更 #{n} 当前 head 是 {head}，申请绑定的是 {sha}；没有发合并请求"
+                        ),
+                    ));
+                }
+                if let Some(b) = want_base
+                    && b != base
+                {
+                    return Err(merge_refused(
+                        FAIL_BASE_MISMATCH,
+                        format!("变更 #{n} 当前基线是 {base}，申请绑定的是 {b}；没有发合并请求"),
+                    ));
+                }
                 let body = json!({ "merge_method": method, "sha": sha });
-                let r = self.send(
-                    "PUT",
-                    &self.repo_path(&format!("/pulls/{n}/merge")),
-                    Some(body),
-                    None,
-                )?;
+                let path = self.repo_path(&format!("/pulls/{n}/merge"));
+                let merged_sha = match self.send("PUT", &path, Some(body), None) {
+                    Ok(r) => r.body.get("sha").cloned().unwrap_or(Value::Null),
+                    Err(e) => self.merge_failed(n, e)?,
+                };
                 Ok(EffectOutcome {
                     change: None,
                     external_ref: Some(format!("{html}/pull/{n}#merged")),
-                    detail: json!({ "number": n, "sha": r.body.get("sha").cloned().unwrap_or(Value::Null) }),
+                    detail: json!({ "number": n, "sha": merged_sha, "base": base }),
                 })
             }
             EffectKind::NotifySend => Err(RpcError::invalid("github 插件不执行 notify.send")),
+        }
+    }
+
+    /// 合并请求失败后按原因分层（审计 004 B5）。409 是 GitHub 明确说 head 不符；
+    /// 405、422 等其余拒绝原样带 `rejected`；限流带 `rate_limited`。
+    /// 超时、连接断、5xx 结果不明：先读平台状态，已合并就当成功（返回合并提交），
+    /// 确认没合并返回 `not_applied`，读不到返回 `unknown`。
+    fn merge_failed(&mut self, n: u64, mut e: RpcError) -> R<Value> {
+        let kind = e.data.get("kind").and_then(Value::as_str).unwrap_or("");
+        let status = e.data.get("status").and_then(Value::as_u64);
+        if kind == "rejected" && status == Some(409) {
+            e.data["kind"] = json!(FAIL_HEAD_MISMATCH);
+            return Err(e);
+        }
+        let unclear = e.code == codes::TRANSPORT || status.is_some_and(|s| s >= 500);
+        if !unclear {
+            return Err(e);
+        }
+        match self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None) {
+            Ok(pr) if pr.body.get("merged").and_then(Value::as_bool) == Some(true) => Ok(pr
+                .body
+                .get("merge_commit_sha")
+                .cloned()
+                .unwrap_or(Value::Null)),
+            Ok(_) => Err(merge_refused(
+                FAIL_NOT_APPLIED,
+                format!("{}；随后读取变更 #{n}：没有合并", e.message),
+            )),
+            Err(read) => Err(merge_refused(
+                FAIL_UNKNOWN,
+                format!("{}；随后读取变更 #{n} 也失败：{}", e.message, read.message),
+            )),
         }
     }
 
@@ -717,6 +777,21 @@ fn str_list(p: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 合并失败的中性类别（协议 §8，内核按它分层处理）。
+pub const FAIL_HEAD_MISMATCH: &str = "head_mismatch";
+pub const FAIL_BASE_MISMATCH: &str = "base_mismatch";
+pub const FAIL_NOT_APPLIED: &str = "not_applied";
+pub const FAIL_UNKNOWN: &str = "unknown";
+
+/// 插件自己拒绝（或确认没生效）的合并：带中性类别。
+fn merge_refused(kind: &str, message: String) -> RpcError {
+    RpcError {
+        code: codes::REJECTED,
+        message,
+        data: json!({ "kind": kind }),
+    }
 }
 
 /// 把 HTTP 错误翻成 JSON-RPC 错误。
