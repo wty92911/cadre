@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use cadre_types::{
     EffectKind, EffectObservation, EffectOutcome, EffectRequest, ExternalActor, ExternalKind,
-    PluginDescription, PollResult, TargetKind, WatchEvent,
+    PluginDescription, PollResult, TargetKind, Timestamp, WatchEvent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -194,6 +194,9 @@ impl<T: Transport> Plugin<T> {
                 EffectKind::IssueComment,
             ],
             credentials: vec![TOKEN_ENV.into()],
+            // 只有合并可以安全重复（审计 005 E5）：执行前会重新读取变更、核对 head 和基线，
+            // 已合并的会被拒绝。开单、评论、标签和请评审人重复发会留下重复的结果，不让宿主自动重试。
+            retry_safe: vec![EffectKind::GitMerge],
         }
     }
 
@@ -378,7 +381,11 @@ impl<T: Transport> Plugin<T> {
                 .flatten()
             {
                 if s(run, "/status") == Some("completed") {
-                    events.push(map_check_run(run, &self.config.principals));
+                    events.push(map_check_run(
+                        run,
+                        &self.config.repo,
+                        &self.config.principals,
+                    ));
                 }
             }
         }
@@ -406,7 +413,11 @@ impl<T: Transport> Plugin<T> {
             if newest.as_deref().is_none_or(|n| u > n) {
                 newest = Some(u.to_string());
             }
-            events.push(map_workflow_run(run, &self.config.principals));
+            events.push(map_workflow_run(
+                run,
+                &self.config.repo,
+                &self.config.principals,
+            ));
         }
         cur.runs_since = newest;
 
@@ -515,12 +526,21 @@ impl<T: Transport> Plugin<T> {
                     )?;
                 }
                 if !reviewers.is_empty() {
+                    // 多步动作（审计 005 E5）：宿主不自动重试 change.label；后一步失败时写明前一步已经做了，
+                    // 由值守人决定要不要补，免得整条重发把标签再打一次。
                     self.send(
                         "POST",
                         &self.repo_path(&format!("/pulls/{n}/requested_reviewers")),
                         Some(json!({ "reviewers": reviewers })),
                         None,
-                    )?;
+                    )
+                    .map_err(|mut e| {
+                        if !labels.is_empty() {
+                            e.message = format!("标签已加上，请评审人这一步失败：{}", e.message);
+                            e.data["done_steps"] = json!(["labels"]);
+                        }
+                        e
+                    })?;
                 }
                 Ok(EffectOutcome {
                     change: None,
@@ -565,14 +585,41 @@ impl<T: Transport> Plugin<T> {
                 }
                 let body = json!({ "merge_method": method, "sha": sha });
                 let path = self.repo_path(&format!("/pulls/{n}/merge"));
-                let merged_sha = match self.send("PUT", &path, Some(body), None) {
-                    Ok(r) => r.body.get("sha").cloned().unwrap_or(Value::Null),
-                    Err(e) => self.merge_failed(n, e)?,
+                let bound = Bound {
+                    number: n,
+                    sha,
+                    base: want_base,
                 };
+                let (merged_sha, readback) = match self.send("PUT", &path, Some(body), None) {
+                    // 审计 005 E4：成功响应也要明确 merged=true，否则结果不明。
+                    Ok(r) if r.body.get("merged").and_then(Value::as_bool) == Some(true) => {
+                        (r.body.get("sha").cloned().unwrap_or(Value::Null), None)
+                    }
+                    Ok(r) => {
+                        return Err(merge_unclear(
+                            format!(
+                                "PUT {path} 返回 {}，但响应没有写明 merged=true；不当作已合并",
+                                r.status
+                            ),
+                            json!({ "response": {
+                                "status": r.status, "merged": r.body.get("merged"),
+                                "sha": r.body.get("sha"), "message": r.body.get("message"),
+                            }}),
+                        ));
+                    }
+                    Err(e) => {
+                        let (sha, seen) = self.merge_failed(&bound, e)?;
+                        (sha, Some(seen))
+                    }
+                };
+                let mut detail = json!({ "number": n, "sha": merged_sha, "base": base });
+                if let Some(seen) = readback {
+                    detail["readback"] = seen;
+                }
                 Ok(EffectOutcome {
                     change: None,
                     external_ref: Some(format!("{html}/pull/{n}#merged")),
-                    detail: json!({ "number": n, "sha": merged_sha, "base": base }),
+                    detail,
                 })
             }
             EffectKind::NotifySend => Err(RpcError::invalid("github 插件不执行 notify.send")),
@@ -581,9 +628,11 @@ impl<T: Transport> Plugin<T> {
 
     /// 合并请求失败后按原因分层（审计 004 B5）。409 是 GitHub 明确说 head 不符；
     /// 405、422 等其余拒绝原样带 `rejected`；限流带 `rate_limited`。
-    /// 超时、连接断、5xx 结果不明：先读平台状态，已合并就当成功（返回合并提交），
-    /// 确认没合并返回 `not_applied`，读不到返回 `unknown`。
-    fn merge_failed(&mut self, n: u64, mut e: RpcError) -> R<Value> {
+    /// 超时、连接断、5xx 结果不明：先读平台状态，按 [`judge_readback`] 的规则判断（审计 005 E4）：
+    /// 读回同一变更、head 和基线等于申请绑定值、明确 merged=true 才当成功（返回合并提交和读到的字段）；
+    /// 同样一致且明确 merged=false 返回 `not_applied`；其余返回 `unknown`，`data.observed` 带实际字段。
+    fn merge_failed(&mut self, bound: &Bound<'_>, mut e: RpcError) -> R<(Value, Value)> {
+        let n = bound.number;
         let kind = e.data.get("kind").and_then(Value::as_str).unwrap_or("");
         let status = e.data.get("status").and_then(Value::as_u64);
         if kind == "rejected" && status == Some(409) {
@@ -594,19 +643,35 @@ impl<T: Transport> Plugin<T> {
         if !unclear {
             return Err(e);
         }
-        match self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None) {
-            Ok(pr) if pr.body.get("merged").and_then(Value::as_bool) == Some(true) => Ok(pr
-                .body
-                .get("merge_commit_sha")
-                .cloned()
-                .unwrap_or(Value::Null)),
-            Ok(_) => Err(merge_refused(
-                FAIL_NOT_APPLIED,
-                format!("{}；随后读取变更 #{n}：没有合并", e.message),
+        let pr = match self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None) {
+            Ok(pr) => pr,
+            Err(read) => {
+                return Err(merge_unclear(
+                    format!("{}；随后读取变更 #{n} 也失败：{}", e.message, read.message),
+                    json!({ "readback_error": read.message }),
+                ));
+            }
+        };
+        let seen = observed_fields(&pr.body);
+        match judge_readback(bound, &pr.body) {
+            Readback::Merged => Ok((
+                pr.body
+                    .get("merge_commit_sha")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                seen,
             )),
-            Err(read) => Err(merge_refused(
-                FAIL_UNKNOWN,
-                format!("{}；随后读取变更 #{n} 也失败：{}", e.message, read.message),
+            Readback::NotMerged => Err(RpcError {
+                code: codes::REJECTED,
+                message: format!(
+                    "{}；随后读取变更 #{n}：head、基线与申请一致，明确没有合并",
+                    e.message
+                ),
+                data: json!({ "kind": FAIL_NOT_APPLIED, "observed": seen }),
+            }),
+            Readback::Unclear(why) => Err(merge_unclear(
+                format!("{}；随后读取变更 #{n}：{why}，结果不明", e.message),
+                json!({ "observed": seen }),
             )),
         }
     }
@@ -784,6 +849,78 @@ pub const FAIL_HEAD_MISMATCH: &str = "head_mismatch";
 pub const FAIL_BASE_MISMATCH: &str = "base_mismatch";
 pub const FAIL_NOT_APPLIED: &str = "not_applied";
 pub const FAIL_UNKNOWN: &str = "unknown";
+
+/// 合并申请绑定的值：变更编号、head 提交、目标基线（可能缺）。
+struct Bound<'a> {
+    number: u64,
+    sha: &'a str,
+    base: Option<&'a str>,
+}
+
+/// 失败后读回变更请求的结论（审计 005 E4）。
+#[derive(Debug, PartialEq)]
+enum Readback {
+    Merged,
+    NotMerged,
+    Unclear(String),
+}
+
+/// 读回的字段和申请绑定值逐项核对：编号、head、基线都一致才看 `merged`；
+/// `merged` 必须是明确的布尔值。缺字段或不一致一律结果不明。
+fn judge_readback(bound: &Bound<'_>, pr: &Value) -> Readback {
+    let number = pr.get("number").and_then(Value::as_u64);
+    if number != Some(bound.number) {
+        return Readback::Unclear(format!("读回的编号是 {number:?}，不是 #{}", bound.number));
+    }
+    let head = s(pr, "/head/sha");
+    if head != Some(bound.sha) {
+        return Readback::Unclear(format!(
+            "读回的 head 是 {}，申请绑定的是 {}",
+            head.unwrap_or("（缺失）"),
+            bound.sha
+        ));
+    }
+    let base = s(pr, "/base/ref");
+    match bound.base {
+        Some(want) if base == Some(want) => {}
+        Some(want) => {
+            return Readback::Unclear(format!(
+                "读回的基线是 {}，申请绑定的是 {want}",
+                base.unwrap_or("（缺失）")
+            ));
+        }
+        None => return Readback::Unclear("申请没有绑定基线，无从核对".into()),
+    }
+    match pr.get("merged").and_then(Value::as_bool) {
+        Some(true) => Readback::Merged,
+        Some(false) => Readback::NotMerged,
+        None => Readback::Unclear("读回的数据没有 merged 字段".into()),
+    }
+}
+
+/// 读回的实际字段，原样留给值守人核对。
+fn observed_fields(pr: &Value) -> Value {
+    json!({
+        "number": pr.get("number"), "head_sha": pr.pointer("/head/sha"),
+        "base": pr.pointer("/base/ref"), "merged": pr.get("merged"),
+        "state": pr.get("state"), "merge_commit_sha": pr.get("merge_commit_sha"),
+    })
+}
+
+/// 结果不明的合并：类别 `unknown`，`extra` 的字段并进 `data`。
+fn merge_unclear(message: String, extra: Value) -> RpcError {
+    let mut data = json!({ "kind": FAIL_UNKNOWN });
+    if let Value::Object(m) = extra {
+        for (k, v) in m {
+            data[k] = v;
+        }
+    }
+    RpcError {
+        code: codes::REJECTED,
+        message,
+        data,
+    }
+}
 
 /// 插件自己拒绝（或确认没生效）的合并：带中性类别。
 fn merge_refused(kind: &str, message: String) -> RpcError {
@@ -1078,7 +1215,111 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
         }
         _ => {}
     }
+    // 外部时间（审计 005 E1）：平台事件的创建时间，供内核按外部时间排序。
+    let occurred = at.and_then(rfc3339_ms);
+    for ev in &mut out {
+        ev.occurred_at = occurred;
+    }
     out
+}
+
+/// RFC 3339 时间（`2026-12-17T08:00:00Z`、带小数秒或 `+08:00` 偏移）→ 毫秒级 Unix 时间戳。
+/// 格式不对返回 `None`：宁可缺时间，也不填错的时间。
+pub fn rfc3339_ms(t: &str) -> Option<Timestamp> {
+    let b = t.trim().as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let s = std::str::from_utf8(b.get(r)?).ok()?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())
+            .flatten()
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut ms = 0i64;
+    if b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let frac = std::str::from_utf8(&b[start..i.min(start + 3)]).ok()?;
+        ms = frac.parse::<i64>().ok()? * 10i64.pow(3 - frac.len() as u32);
+    }
+    let offset_min = match b.get(i..)? {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let digits = [*h1, *h2, *m1, *m2];
+            if !digits.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let v = |x: u8, y: u8| i64::from((x - b'0') * 10 + (y - b'0'));
+            let m = v(*h1, *h2) * 60 + v(*m1, *m2);
+            if *sign == b'+' { m } else { -m }
+        }
+        _ => return None,
+    };
+    // 公历日期 → 自 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）。
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60;
+    Some(secs * 1000 + ms)
+}
+
+/// 检查结果和变更请求的关联（审计 005 E2）：平台在运行或 job 上给出的 `pull_requests`。
+/// 只认指向本仓库的条目：唯一一个就填 `change`；多个把候选放进 `data.change_candidates`，
+/// 不填 `change`；没有关联又不知道来源分支，标 `data.attribution = "ambiguous"`，内核不据此返工。
+fn check_link(run: &Value, repo: &str, branch: Option<&str>, data: &mut Value) -> Option<String> {
+    let suffix = format!("/repos/{repo}");
+    let mut keys: Vec<String> = Vec::new();
+    for pr in run
+        .get("pull_requests")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(n) = pr.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        // 平台会把别的仓库（例如 fork）的同 SHA 变更请求也列进来：基线仓库不是本仓库的不认。
+        let base_repo = s(pr, "/base/repo/url")
+            .or(s(pr, "/url").and_then(|u| u.rsplit_once("/pulls/").map(|(r, _)| r)));
+        if base_repo.is_some_and(|u| !u.ends_with(&suffix)) {
+            continue;
+        }
+        let k = change_key(repo, n);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let attribution = match (keys.len(), branch.is_some_and(|b| !b.is_empty())) {
+        (1, _) => "change",
+        (0, true) => "branch",
+        _ => "ambiguous",
+    };
+    data["attribution"] = json!(attribution);
+    if keys.len() > 1 {
+        data["change_candidates"] = json!(keys);
+    }
+    (keys.len() == 1).then(|| keys.remove(0))
 }
 
 fn conclusion(c: Option<&str>) -> &'static str {
@@ -1091,47 +1332,60 @@ fn conclusion(c: Option<&str>) -> &'static str {
 }
 
 /// check run → `check.completed`。执行者记为检查所属的应用。
-pub fn map_check_run(run: &Value, principals: &[String]) -> WatchEvent {
+/// PR 关联和来源分支按 [`check_link`] 处理；分支取 `check_suite.head_branch`（有就带）。
+pub fn map_check_run(run: &Value, repo: &str, principals: &[String]) -> WatchEvent {
     let id = run.get("id").map(|v| v.to_string()).unwrap_or_default();
     let app = s(run, "/app/slug").unwrap_or("unknown");
-    neutral(
+    let branch = s(run, "/check_suite/head_branch");
+    let mut data = json!({
+        "source_kind": "check_run", "name": run.get("name"),
+        "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
+        "head_sha": run.get("head_sha"), "completed_at": run.get("completed_at"),
+        "branch": branch,
+    });
+    let change = check_link(run, repo, branch, &mut data);
+    let mut ev = neutral(
         format!("gh-check-run:{id}"),
         ExternalKind::CheckCompleted,
         s(run, "/html_url").unwrap_or(""),
-        (None, s(run, "/head_sha").map(str::to_string)),
+        (change, s(run, "/head_sha").map(str::to_string)),
         &format!("app/{app}"),
         None,
-        json!({
-            "source_kind": "check_run", "name": run.get("name"),
-            "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
-            "head_sha": run.get("head_sha"), "completed_at": run.get("completed_at"),
-        }),
+        data,
         principals,
-    )
+    );
+    ev.occurred_at = s(run, "/completed_at").and_then(rfc3339_ms);
+    ev
 }
 
 /// Actions 工作流运行 → `check.completed`。同一运行重跑算新事件（ID 带 attempt）。
-pub fn map_workflow_run(run: &Value, principals: &[String]) -> WatchEvent {
+/// 保留平台给的 PR 关联（[`check_link`]）和来源分支 `head_branch`。
+pub fn map_workflow_run(run: &Value, repo: &str, principals: &[String]) -> WatchEvent {
     let id = run.get("id").map(|v| v.to_string()).unwrap_or_default();
     let attempt = run.get("run_attempt").and_then(Value::as_u64).unwrap_or(1);
     let actor = s(run, "/triggering_actor/login")
         .or(s(run, "/actor/login"))
         .unwrap_or("");
-    neutral(
+    let branch = s(run, "/head_branch");
+    let mut data = json!({
+        "source_kind": "workflow_run", "name": run.get("name"),
+        "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
+        "head_sha": run.get("head_sha"), "branch": branch,
+        "event": run.get("event"), "updated_at": run.get("updated_at"),
+    });
+    let change = check_link(run, repo, branch, &mut data);
+    let mut ev = neutral(
         format!("gh-workflow-run:{id}:{attempt}"),
         ExternalKind::CheckCompleted,
         s(run, "/html_url").unwrap_or(""),
-        (None, s(run, "/head_sha").map(str::to_string)),
+        (change, s(run, "/head_sha").map(str::to_string)),
         actor,
         None,
-        json!({
-            "source_kind": "workflow_run", "name": run.get("name"),
-            "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
-            "head_sha": run.get("head_sha"), "branch": run.get("head_branch"),
-            "event": run.get("event"), "updated_at": run.get("updated_at"),
-        }),
+        data,
         principals,
-    )
+    );
+    ev.occurred_at = s(run, "/updated_at").and_then(rfc3339_ms);
+    ev
 }
 
 /// 维护游标里的 head 列表：变更请求打开或推了新提交就加，关了就去掉旧的。

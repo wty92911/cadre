@@ -13,7 +13,9 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cadre_kernel::{FAILURE_RATE_LIMITED, FAILURE_UNKNOWN, Kernel};
 use cadre_types::*;
@@ -40,6 +42,10 @@ pub struct PluginError {
     pub kind: Option<String>,
     /// 限流时插件给的建议等待秒数（`error.data.retry_after`）。
     pub retry_after: Option<u64>,
+    /// 限流时额度恢复的 Unix 秒（`error.data.reset`）。
+    pub reset: Option<u64>,
+    /// 插件给的其余结构化细节（`error.data`），原样落账供人核对。
+    pub data: Value,
 }
 
 impl std::fmt::Display for PluginError {
@@ -66,6 +72,8 @@ fn perr(msg: impl Into<String>) -> PluginError {
         message: msg.into(),
         kind: None,
         retry_after: None,
+        reset: None,
+        data: Value::Null,
     }
 }
 
@@ -150,6 +158,8 @@ impl PluginProcess {
                             message: format!("{method} 返回错误：{e}"),
                             kind,
                             retry_after: e.pointer("/data/retry_after").and_then(Value::as_u64),
+                            reset: e.pointer("/data/reset").and_then(Value::as_u64),
+                            data: e.get("data").cloned().unwrap_or(Value::Null),
                         });
                     }
                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
@@ -231,16 +241,27 @@ pub struct PluginHost {
     desc: PluginDescription,
     trust: PluginTrust,
     retry: RetryPolicy,
+    /// 置位后正在进行的退避等待立即结束、不再重试（serve 的 Ctrl-C）。
+    cancel: Arc<AtomicBool>,
+    /// 本进程里因限流记下的最早下次可执行时间（Unix 毫秒）。之前不调用插件执行。
+    not_before: Option<i64>,
 }
 
-/// 执行副作用遇到限流时的退避重试（审计 004 B5）。
+/// 执行副作用遇到限流时的退避重试（审计 004 B5、审计 005 E5）。
+///
+/// 只对插件在 `plugin.describe` 的 `retry_safe` 里声明可以安全重复的副作用生效。
+/// 等待时间按插件给的 `retry_after`，没有就按 `reset`（额度恢复时间），都没有用 `wait`。
+/// 需要的等待超过 `max_wait`，或累计等待会超过 `max_total`，就不等了：记失败并写明下次允许执行的时间。
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryPolicy {
-    /// 限流后最多再试几次。
+    /// 同一申请限流后最多再试几次（按账本里的 `effect.attempt_failed` 计，重启不清零）。0 表示不自动重试。
     pub attempts: u32,
-    /// 插件没给 `retry_after` 时的等待；给了也不超过 `max_wait`。
+    /// 插件没给 `retry_after` 也没给 `reset` 时的等待。
     pub wait: Duration,
+    /// 单次等待的上限。
     pub max_wait: Duration,
+    /// 同一申请累计等待的上限。
+    pub max_total: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -248,9 +269,40 @@ impl Default for RetryPolicy {
         Self {
             attempts: 2,
             wait: Duration::from_secs(5),
-            max_wait: Duration::from_secs(60),
+            max_wait: Duration::from_secs(120),
+            max_total: Duration::from_secs(300),
         }
     }
+}
+
+impl RetryPolicy {
+    /// 不自动重试（试运行的 `--halt-on-effect-error` 用）。
+    pub fn none() -> Self {
+        Self {
+            attempts: 0,
+            ..Self::default()
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 限流后该等多久：`retry_after` 优先，其次 `reset`（Unix 秒），都没有用策略的默认等待。
+fn backoff(e: &PluginError, policy: &RetryPolicy, now_ms: i64) -> Duration {
+    if let Some(s) = e.retry_after {
+        return Duration::from_secs(s);
+    }
+    if let Some(reset) = e.reset {
+        let ms = (reset as i64).saturating_mul(1000).saturating_sub(now_ms);
+        // 额度恢复的时间点可能和本机时钟有偏差，多等一秒。
+        return Duration::from_millis(ms.max(0) as u64) + Duration::from_secs(1);
+    }
+    policy.wait
 }
 
 impl PluginHost {
@@ -283,13 +335,44 @@ impl PluginHost {
             desc,
             trust,
             retry: RetryPolicy::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            not_before: None,
         })
     }
 
-    /// 换一套限流重试策略（测试用零等待）。
+    /// 换一套限流重试策略（测试用零等待；试运行用 [`RetryPolicy::none`]）。
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = retry;
         self
+    }
+
+    /// 用外部的取消标志（serve 的 Ctrl-C）：置位后退避等待立即结束、不再重试。
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
+    pub fn set_retry(&mut self, retry: RetryPolicy) {
+        self.retry = retry;
+    }
+
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    /// 可以取消的等待：每 100 毫秒看一次取消标志。返回是否等满。
+    fn sleep_cancellable(&self, d: Duration) -> bool {
+        let step = Duration::from_millis(100);
+        let mut left = d;
+        while !left.is_zero() {
+            if self.cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            let t = left.min(step);
+            std::thread::sleep(t);
+            left -= t;
+        }
+        !self.cancel.load(Ordering::SeqCst)
     }
 
     /// 内核固定的插件 ID。
@@ -438,34 +521,90 @@ impl PluginHost {
             return Ok(st);
         }
         let mut st = kernel.preflight_effect(&st.record.id)?;
-        let mut left = self.retry.attempts;
+        if st.status == EffectStatus::Approved
+            && let Some(t) = self.not_before
+            && now_ms() < t
+        {
+            // 限流还没恢复：不调用插件，申请留着等下一轮。
+            return Err(CadreError::new(
+                ErrorCode::InvalidState,
+                format!(
+                    "插件 {} 限流中，{} 秒后才再执行 {}",
+                    self.trust.plugin,
+                    (t - now_ms() + 999) / 1000,
+                    st.record.id
+                ),
+                "等限流恢复；serve 之后的轮次会自动执行",
+            ));
+        }
+        let id = st.record.id.clone();
+        // 只有插件声明可以安全重复的副作用才自动重试（审计 005 E5）。
+        let safe = self.desc.retry_safe.contains(&st.record.request.kind);
+        // 已经重试过几次按账本数，进程重启不清零。
+        let mut tried = kernel.effect_attempts_failed(&id)? as u32;
+        let mut waited = Duration::ZERO;
         loop {
             if st.status != EffectStatus::Approved {
                 return Ok(st);
             }
-            match self.proc.execute(&st.record.id, &st.record.request) {
-                Ok(outcome) => return kernel.record_effect_executed(&st.record.id, outcome),
-                // 限流：退避后重试同一申请；重试前把授权依据、验收提交和基线再核一遍（审计 004 B5）。
-                Err(e) if e.kind.as_deref() == Some(FAILURE_RATE_LIMITED) && left > 0 => {
-                    left -= 1;
-                    let wait = e
-                        .retry_after
-                        .map(Duration::from_secs)
-                        .unwrap_or(self.retry.wait)
-                        .min(self.retry.max_wait);
-                    std::thread::sleep(wait);
-                    st = kernel.authorize_effect(&st.record.id)?;
-                    if st.status == EffectStatus::Approved {
-                        st = kernel.preflight_effect(&st.record.id)?;
-                    }
+            let e = match self.proc.execute(&id, &st.record.request) {
+                Ok(outcome) => {
+                    self.not_before = None;
+                    return kernel.record_effect_executed(&id, outcome);
                 }
-                Err(e) => {
-                    // 插件没给类别（进程退出、协议出错）：结果不明，内核按 unknown 处理。
-                    let kind = e.kind.as_deref().unwrap_or(FAILURE_UNKNOWN);
-                    kernel.record_effect_failed_as(&st.record.id, &e.message, Some(kind))?;
-                    return Err(e.into());
+                Err(e) => e,
+            };
+            let kind = e.kind.as_deref().unwrap_or(FAILURE_UNKNOWN).to_string();
+            let mut detail = json!({ "kind": kind, "plugin_data": e.data, "attempt": tried + 1 });
+            let mut stop = None;
+            if kind == FAILURE_RATE_LIMITED {
+                let wait = backoff(&e, &self.retry, now_ms());
+                let retry_at = now_ms().saturating_add(wait.as_millis() as i64);
+                self.not_before = Some(retry_at);
+                detail["wait_ms"] = json!(wait.as_millis() as u64);
+                detail["retry_at"] = json!(retry_at);
+                stop = if !safe {
+                    Some("插件没有声明这类副作用可以安全重复，不自动重试")
+                } else if tried >= self.retry.attempts {
+                    Some("自动重试次数已用完")
+                } else if wait > self.retry.max_wait {
+                    Some("需要的等待超过单次上限")
+                } else if waited + wait > self.retry.max_total {
+                    Some("累计等待会超过总上限")
+                } else {
+                    None
+                };
+                if stop.is_none() {
+                    // 每次失败都落账（审计 005 E5），再等。
+                    kernel.record_effect_attempt_failed(&id, &e.message, detail.clone())?;
+                    tried += 1;
+                    if !self.sleep_cancellable(wait) {
+                        detail["attempt"] = json!(tried + 1);
+                        detail["stopped"] = json!("等待被取消");
+                        let msg = format!("{}（退避等待被取消，没有再试）", e.message);
+                        kernel.record_effect_failed_detail(&id, &msg, Some(&kind), detail)?;
+                        return Err(PluginError { message: msg, ..e }.into());
+                    }
+                    waited += wait;
+                    self.not_before = None;
+                    // 重试前把授权依据、验收提交和基线再核一遍（审计 004 B5）。
+                    st = kernel.authorize_effect(&id)?;
+                    if st.status == EffectStatus::Approved {
+                        st = kernel.preflight_effect(&id)?;
+                    }
+                    continue;
                 }
             }
+            if let Some(why) = stop {
+                detail["stopped"] = json!(why);
+            }
+            // 插件没给类别（进程退出、协议出错）：结果不明，内核按 unknown 处理。
+            let msg = match stop {
+                Some(why) => format!("{}（{why}）", e.message),
+                None => e.message.clone(),
+            };
+            kernel.record_effect_failed_detail(&id, &msg, Some(&kind), detail)?;
+            return Err(PluginError { message: msg, ..e }.into());
         }
     }
 

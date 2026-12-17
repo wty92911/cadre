@@ -135,6 +135,8 @@ pub mod kinds {
     pub const EFFECT_REQUESTED: &str = "effect.requested";
     pub const EFFECT_EXECUTED: &str = "effect.executed";
     pub const EFFECT_FAILED: &str = "effect.failed";
+    /// 宿主执行一次失败、随后退避重试同一申请（审计 005 E5）。不改副作用状态，只为逐次留痕。
+    pub const EFFECT_ATTEMPT_FAILED: &str = "effect.attempt_failed";
     pub const EFFECT_OBSERVED: &str = "effect.observed";
     /// 负责人批准了待拍板的副作用（ask → 可执行）。
     pub const EFFECT_APPROVED: &str = "effect.approved";

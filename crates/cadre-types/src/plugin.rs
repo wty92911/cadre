@@ -367,6 +367,10 @@ pub struct PluginDescription {
     /// 需要的凭据名，由内核按 realm 发放。
     #[serde(default)]
     pub credentials: Vec<String>,
+    /// 可以安全重复执行的副作用（审计 005 E5）：宿主只对这些副作用在限流后自动退避重试。
+    /// 没声明的一律不自动重试，失败直接落账交值守人。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_safe: Vec<EffectKind>,
 }
 
 #[cfg(test)]

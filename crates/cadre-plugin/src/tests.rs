@@ -703,11 +703,7 @@ fn stale_poll_cannot_move_cursor_back() {
 fn rate_limited_effect_is_retried_after_backoff_then_recorded() {
     // 审计 004 B5：限流退避后重试同一申请（重试前内核再核一遍），用完次数才记失败。
     let mut s = setup();
-    s.host = s.host.with_retry(RetryPolicy {
-        attempts: 2,
-        wait: Duration::ZERO,
-        max_wait: Duration::ZERO,
-    });
+    s.host = s.host.with_retry(zero_wait(2));
     let actor = Actor::Kernel {
         component: "test".into(),
     };
@@ -738,5 +734,233 @@ fn rate_limited_effect_is_retried_after_backoff_then_recorded() {
     assert_eq!(
         log_lines(&s).iter().filter(|l| *l == "limited E-2").count(),
         3
+    );
+    // 审计 005 E5：每次失败都落账；重试过的两次是 attempt_failed，最后一次是 failed，写明为什么停。
+    assert_eq!(s.kernel.effect_attempts_failed("E-1").unwrap(), 2);
+    assert_eq!(s.kernel.effect_attempts_failed("E-2").unwrap(), 2);
+    assert_eq!(failed.payload["detail"]["stopped"], "自动重试次数已用完");
+    assert_eq!(failed.payload["detail"]["attempt"], 3);
+}
+
+fn zero_wait(attempts: u32) -> RetryPolicy {
+    RetryPolicy {
+        attempts,
+        wait: Duration::ZERO,
+        max_wait: Duration::from_secs(5),
+        max_total: Duration::from_secs(5),
+    }
+}
+
+fn failed_payload(s: &Setup, id: &str) -> serde_json::Value {
+    s.kernel
+        .events(Some(&s.goal), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == kinds::EFFECT_FAILED && e.payload["id"] == id)
+        .map(|e| e.payload)
+        .unwrap()
+}
+
+fn kernel_actor() -> Actor {
+    Actor::Kernel {
+        component: "test".into(),
+    }
+}
+
+#[test]
+fn effects_not_declared_retry_safe_are_not_retried() {
+    // 审计 005 E5：change.comment 没在 retry_safe 里，限流一次就落失败，不再发第二次。
+    let mut s = setup();
+    s.host = s.host.with_retry(zero_wait(2));
+    let mut r = req(EffectKind::ChangeComment, Some("fake://changes/7"));
+    r.params = json!({ "rate_limit_times": 1 });
+    let st = s
+        .host
+        .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    let id = "E-1";
+    s.kernel.approve_effect(id, None).unwrap();
+    assert!(s.host.execute_approved(&s.kernel, id).is_err());
+    assert_eq!(log_lines(&s), ["limited E-1"], "只发了一次");
+    assert_eq!(s.kernel.effect(id).unwrap().status, EffectStatus::Failed);
+    let f = failed_payload(&s, id);
+    assert_eq!(f["kind"], "rate_limited");
+    assert!(
+        f["detail"]["stopped"]
+            .as_str()
+            .unwrap()
+            .contains("没有声明")
+    );
+    assert_eq!(s.kernel.effect_attempts_failed(id).unwrap(), 0);
+}
+
+#[test]
+fn long_retry_after_is_not_waited_and_blocks_until_reset() {
+    // 审计 005 E5：Retry-After 超过单次上限就不等，落失败并写明下次允许执行的时间；
+    // 那之前不再调用插件执行别的申请。
+    let mut s = setup();
+    s.host = s.host.with_retry(zero_wait(2));
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 1, "rate_limit_retry_after": 3600 });
+    let before = SystemClock.now();
+    assert!(
+        s.host
+            .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+            .is_err()
+    );
+    let f = failed_payload(&s, "E-1");
+    assert_eq!(f["detail"]["stopped"], "需要的等待超过单次上限");
+    assert_eq!(f["detail"]["wait_ms"], 3_600_000);
+    assert!(f["detail"]["retry_at"].as_i64().unwrap() >= before + 3_600_000);
+
+    let st = s.host.effect(
+        &s.kernel,
+        &kernel_actor(),
+        &s.goal,
+        req(EffectKind::ChangeOpen, None),
+    );
+    assert!(st.unwrap_err().message.contains("限流中"));
+    assert_eq!(log_lines(&s), ["limited E-1"], "限流恢复前不调用插件");
+    assert_eq!(
+        s.kernel.effect("E-2").unwrap().status,
+        EffectStatus::Approved
+    );
+}
+
+#[test]
+fn reset_time_is_used_when_no_retry_after() {
+    // 没有 Retry-After、有额度恢复时间（Unix 秒）：按恢复时间算等待，超过上限同样不等。
+    let mut s = setup();
+    s.host = s.host.with_retry(zero_wait(2));
+    let reset = SystemClock.now() / 1000 + 7200;
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params =
+        json!({ "rate_limit_times": 1, "rate_limit_retry_after": null, "rate_limit_reset": reset });
+    assert!(
+        s.host
+            .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+            .is_err()
+    );
+    let f = failed_payload(&s, "E-1");
+    assert!(f["detail"]["wait_ms"].as_u64().unwrap() > 7_000_000);
+    assert_eq!(f["detail"]["stopped"], "需要的等待超过单次上限");
+}
+
+#[test]
+fn backoff_wait_can_be_cancelled() {
+    // 审计 005 E5：等待可被 Ctrl-C 取消：取消后不再发请求，落失败写明取消。
+    let mut s = setup();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    s.host = s
+        .host
+        .with_retry(RetryPolicy {
+            attempts: 2,
+            wait: Duration::from_secs(30),
+            max_wait: Duration::from_secs(60),
+            max_total: Duration::from_secs(60),
+        })
+        .with_cancel(cancel);
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 5, "rate_limit_retry_after": 30 });
+    let t = std::time::Instant::now();
+    assert!(
+        s.host
+            .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+            .is_err()
+    );
+    assert!(t.elapsed() < Duration::from_secs(5), "没有傻等");
+    assert_eq!(log_lines(&s), ["limited E-1"]);
+    let f = failed_payload(&s, "E-1");
+    assert_eq!(f["detail"]["stopped"], "等待被取消");
+    assert_eq!(s.kernel.effect_attempts_failed("E-1").unwrap(), 1);
+}
+
+#[test]
+fn total_wait_cap_stops_retries() {
+    // 累计等待会超过总上限就停（单次 1 秒、总上限 1 秒：等一次后第二次不再等）。
+    let mut s = setup();
+    s.host = s.host.with_retry(RetryPolicy {
+        attempts: 5,
+        wait: Duration::from_secs(1),
+        max_wait: Duration::from_secs(1),
+        max_total: Duration::from_secs(1),
+    });
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 5, "rate_limit_retry_after": 1 });
+    assert!(
+        s.host
+            .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+            .is_err()
+    );
+    assert_eq!(log_lines(&s), ["limited E-1", "limited E-1"]);
+    assert_eq!(
+        failed_payload(&s, "E-1")["detail"]["stopped"],
+        "累计等待会超过总上限"
+    );
+}
+
+#[test]
+fn retry_count_survives_restart_via_ledger() {
+    // 审计 005 E5：重试次数按账本里的逐次失败记录计，换一个宿主（重启）不清零。
+    let mut s = setup();
+    s.host = s.host.with_retry(zero_wait(2));
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 9 });
+    let st = s
+        .kernel
+        .request_effect(&kernel_actor(), &s.goal, r)
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::Approved);
+    for _ in 0..2 {
+        s.kernel
+            .record_effect_attempt_failed(&st.record.id, "限流（上一个进程）", json!({}))
+            .unwrap();
+    }
+    assert!(s.host.execute_approved(&s.kernel, &st.record.id).is_err());
+    assert_eq!(log_lines(&s), [format!("limited {}", st.record.id)]);
+    assert_eq!(
+        failed_payload(&s, &st.record.id)["detail"]["stopped"],
+        "自动重试次数已用完"
+    );
+}
+
+#[test]
+fn halt_on_effect_error_stops_further_writes() {
+    // 审计 005 E5：--halt-on-effect-error：不自动重试，第一条失败后本轮后面的不执行，之后的轮次也不做事。
+    let s = setup();
+    let configs = vec![config(&s.log, "fake", "fake", true)];
+    let mut w = Wiring::start(configs).unwrap().halt_on_effect_error();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let mut r = req(EffectKind::ChangeOpen, None);
+        r.params = json!({ "rate_limit_times": 9 });
+        let st = s
+            .kernel
+            .request_effect(&kernel_actor(), &s.goal, r)
+            .unwrap();
+        assert_eq!(st.status, EffectStatus::Approved);
+        ids.push(st.record.id);
+    }
+    let lines = w.round(&s.kernel);
+    assert!(w.halted().is_some(), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("--halt-on-effect-error")));
+    let limited: Vec<String> = log_lines(&s)
+        .into_iter()
+        .filter(|l| l.starts_with("limited"))
+        .collect();
+    assert_eq!(
+        limited,
+        [format!("limited {}", ids[0])],
+        "只发了一次，第二条没执行"
+    );
+    assert_eq!(
+        s.kernel.effect(&ids[1]).unwrap().status,
+        EffectStatus::Approved
+    );
+    assert!(w.round(&s.kernel).is_empty(), "停下后不再做事");
+    assert_eq!(
+        s.kernel.effect(&ids[1]).unwrap().status,
+        EffectStatus::Approved
     );
 }

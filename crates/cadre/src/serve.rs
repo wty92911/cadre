@@ -21,10 +21,17 @@ pub struct ServeIn {
     pub work_root: Option<PathBuf>,
     pub once: bool,
     pub plugins: Option<PathBuf>,
+    /// 任一副作用执行失败就停止后续写入并退出（审计 005 E5）。
+    pub halt_on_effect_error: bool,
 }
 
 /// 按插件配置启动插件（协议 §8）。默认读账本旁的 `plugins.toml`；文件不存在就不启插件。
-fn start_plugins(ctx: &Ctx, path: Option<PathBuf>) -> CliResult<Option<(Wiring, Kernel)>> {
+fn start_plugins(
+    ctx: &Ctx,
+    path: Option<PathBuf>,
+    halt: bool,
+    stop: Arc<AtomicBool>,
+) -> CliResult<Option<(Wiring, Kernel)>> {
     let explicit = path.is_some();
     let path = path.unwrap_or_else(|| {
         ctx.db
@@ -46,7 +53,10 @@ fn start_plugins(ctx: &Ctx, path: Option<PathBuf>) -> CliResult<Option<(Wiring, 
         return Ok(None);
     }
     let configs = file.resolve(|k| std::env::var(k).ok())?;
-    let wiring = Wiring::start(configs)?;
+    let mut wiring = Wiring::start(configs)?.with_cancel(stop);
+    if halt {
+        wiring = wiring.halt_on_effect_error();
+    }
     Ok(Some((wiring, ctx.kernel()?)))
 }
 
@@ -76,7 +86,14 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         cadre_bin,
     };
     let poll = config.poll_interval;
-    let mut plugins = start_plugins(ctx, i.plugins)?;
+    // Ctrl-C 同时取消插件宿主正在进行的退避等待（审计 005 E5）。
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let stop = stop.clone();
+        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
+            .map_err(|e| CliError::new("INTERNAL", format!("无法注册 Ctrl-C 处理：{e}"), "重试"))?;
+    }
+    let mut plugins = start_plugins(ctx, i.plugins, i.halt_on_effect_error, stop.clone())?;
     let mut state = DispatchState::new(config).map_err(|e| {
         CliError::new(
             "RUNNER_UNAVAILABLE",
@@ -87,6 +104,10 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
 
     if i.once {
         let mut lines = plugin_round(&mut plugins);
+        if let Some(why) = halted(&plugins) {
+            emit(json, &lines);
+            return Err(halt_error(why));
+        }
         let dispatched = run_once(&mut state).map_err(|e| {
             CliError::new(
                 "DISPATCH",
@@ -103,12 +124,6 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         return Ok(Reply::new(json!({"lines": lines}), human));
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    {
-        let stop = stop.clone();
-        ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
-            .map_err(|e| CliError::new("INTERNAL", format!("无法注册 Ctrl-C 处理：{e}"), "重试"))?;
-    }
     emit(
         json,
         &[format!(
@@ -121,9 +136,21 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
     if let Some((w, _)) = &plugins {
         emit(json, &[format!("插件已启动：{}", w.ids().join("、"))]);
     }
+    if i.halt_on_effect_error {
+        emit(
+            json,
+            &[
+                "已开启 --halt-on-effect-error：不自动重试，任一副作用失败就停止后续写入并退出"
+                    .into(),
+            ],
+        );
+    }
     while !stop.load(Ordering::SeqCst) {
         // 先接插件：评审要求修改会让承诺重开，同一轮就能派工。
         emit(json, &plugin_round(&mut plugins));
+        if let Some(why) = halted(&plugins) {
+            return Err(halt_error(why));
+        }
         match run_once(&mut state) {
             Ok(lines) => emit(json, &lines),
             Err(e) => emit(json, &[format!("调度出错（下一轮重试）：{e:#}")]),
@@ -138,6 +165,20 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         json!({"stopped": true}),
         "调度器已退出；还在跑的会话由租约过期收回",
     ))
+}
+
+fn halted(plugins: &Option<(Wiring, Kernel)>) -> Option<String> {
+    plugins
+        .as_ref()
+        .and_then(|(w, _)| w.halted().map(str::to_string))
+}
+
+fn halt_error(why: String) -> CliError {
+    CliError::new(
+        "EFFECT_HALTED",
+        format!("副作用执行失败，已停止（--halt-on-effect-error）：{why}"),
+        "先在平台上核对实际状态，用 cadre show <E-n> 看落账的失败细节；处置完再重启 serve",
+    )
 }
 
 fn plugin_round(plugins: &mut Option<(Wiring, Kernel)>) -> Vec<String> {

@@ -331,6 +331,9 @@ pub struct ServeArgs {
     /// 插件配置文件；默认账本旁的 plugins.toml，不存在就不启插件
     #[arg(long, value_name = "文件")]
     pub plugins: Option<PathBuf>,
+    /// 任一副作用执行失败就停止后续写入并退出（关闭自动重试），供有人值守的试运行使用
+    #[arg(long)]
+    pub halt_on_effect_error: bool,
 }
 
 #[derive(Args, Debug)]

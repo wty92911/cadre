@@ -650,15 +650,32 @@ pub(crate) fn after_effect_failed(
             );
             return Ok(drift_reopen(cx, &c, &drift, &reason, failed)?.reopened);
         }
-        FAILURE_RATE_LIMITED | FAILURE_NOT_APPLIED => format!(
-            "{}：合并 {id} 没有执行成功（{}）。承诺仍是已验收；下一轮 serve 会按当前验收提交和基线重新申请合并，复核后批准新的那条",
-            c.id,
-            if kind == Some(FAILURE_RATE_LIMITED) {
-                "平台限流，退避重试后仍限流"
+        FAILURE_RATE_LIMITED | FAILURE_NOT_APPLIED => {
+            let why = if kind == Some(FAILURE_RATE_LIMITED) {
+                "平台限流，宿主按插件声明重试过或不能重试"
             } else {
                 "结果不明，随后读取平台确认没有合并"
+            };
+            // 审计 005 E5：提示和实际行为一致。本轮验收的合并申请次数用完就不会再自动申请。
+            let verified_at = last_pos(cx.conn, &c.id, kinds::COMMITMENT_VERIFIED)?;
+            let used = effects_on(cx.conn, &c.id, &st.record.request.plugin)?
+                .iter()
+                .filter(|(pos, e)| {
+                    e.record.request.kind == EffectKind::GitMerge && *pos > verified_at
+                })
+                .count();
+            if used >= MERGE_ATTEMPTS {
+                format!(
+                    "{}：合并 {id} 没有执行成功（{why}）。本轮验收已申请 {used} 次合并，达到上限，内核不再自动重新申请；请负责人先查平台，再决定重新过闸门或放弃",
+                    c.id
+                )
+            } else {
+                format!(
+                    "{}：合并 {id} 没有执行成功（{why}）。承诺仍是已验收；serve 之后的轮次（最早就是本轮剩下的步骤）会按当前验收提交和基线重新申请合并（本轮验收第 {used}/{MERGE_ATTEMPTS} 次），复核后批准新的那条",
+                    c.id
+                )
             }
-        ),
+        }
         FAILURE_UNKNOWN => format!(
             "{}：合并 {id} 结果不明（超时、连接断或插件没有给出原因）。先在平台上看变更请求是否已合并，再决定：已合并就关闭承诺，没合并就重新过闸门",
             c.id
@@ -730,6 +747,17 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
             return Ok(None);
         };
         return Ok((current_head(conn, &c, plugin)?.as_deref() == Some(sha)).then_some(c));
+    }
+    // 插件标明无法区分归属（多个候选变更，或既没有变更关联也没有来源分支，审计 005 E2）：
+    // 不按提交猜，不路由、不返工。
+    if ev.data.get("attribution").and_then(Value::as_str) == Some("ambiguous")
+        || ev
+            .data
+            .get("change_candidates")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    {
+        return Ok(None);
     }
     // 只有提交级结果（审计 004 B1）：按活动（未关闭未合并）变更、head 和来源分支缩小候选；
     // 仍不唯一或来源分支不符就不路由（留在插件流上告警），不重开、不作废。
@@ -1798,6 +1826,26 @@ mod tests {
     }
 
     #[test]
+    fn check_marked_ambiguous_by_plugin_is_not_routed_by_sha() {
+        // 审计 005 E2：插件标明无法区分归属（没有 PR 关联也没有分支，或多个候选）：唯一 SHA 也不命中。
+        for data in [
+            json!({ "conclusion": "failure", "attribution": "ambiguous" }),
+            json!({ "conclusion": "failure", "change_candidates": ["repo#1", "repo#2"] }),
+        ] {
+            let (k, c) = verified_with_change("sha1");
+            let mut ev = bare_failing_check("k1", "sha1", None);
+            ev.data = data;
+            let p = poll(&k, vec![ev]);
+            assert_eq!(p.unrouted, 1);
+            assert!(p.wakes.is_empty());
+            assert_eq!(
+                k.commitment(&c.id).unwrap().status,
+                CommitmentStatus::Verified
+            );
+        }
+    }
+
+    #[test]
     fn bare_check_shared_by_two_changes_does_not_reopen_either() {
         // 两个变更请求共用同一个 SHA，检查又不带分支：仍有两个候选，只告警。
         let (k, g) = kernel_and_goal();
@@ -2078,7 +2126,7 @@ mod tests {
 
     #[test]
     fn rate_limited_re_requests_are_bounded() {
-        let (k, _c) = verified_with_change("sha1");
+        let (k, c) = verified_with_change("sha1");
         let mut merge = approved_merge(&k, "sha1");
         for _ in 1..MERGE_ATTEMPTS {
             k.record_effect_failed_as(&merge, "限流", Some(FAILURE_RATE_LIMITED))
@@ -2091,6 +2139,22 @@ mod tests {
         k.record_effect_failed_as(&merge, "限流", Some(FAILURE_RATE_LIMITED))
             .unwrap();
         assert!(followups(&k).is_empty(), "每轮验收最多 {MERGE_ATTEMPTS} 条");
+        // 审计 005 E5：提示和实际行为一致。前几次说会重新申请，最后一次说不再自动申请。
+        let notes: Vec<String> = k
+            .events(Some(&c.goal), None, 10_000)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+            .map(|e| e.payload["body"].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert_eq!(notes.len(), MERGE_ATTEMPTS);
+        let (last, earlier) = notes.split_last().unwrap();
+        assert!(last.contains("不再自动重新申请"), "{last}");
+        assert!(!last.contains("会按当前验收提交"), "{last}");
+        for n in earlier {
+            assert!(n.contains("重新申请合并"), "{n}");
+            assert!(!n.contains("不再自动"), "{n}");
+        }
     }
 
     #[test]
