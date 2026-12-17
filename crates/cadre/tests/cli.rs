@@ -1273,3 +1273,142 @@ fn brief_copy_line_pasted_into_shell_satisfies_gate() {
     let claim = env.s(&token, &["claim", "--commitment", &c, "--receipt", "R-1"]);
     assert_eq!(claim.code, 0, "{}{}", claim.stdout, claim.stderr);
 }
+
+// ------------------------------------------------------------------ 证据与判定（VER-7、VER-8）
+
+#[test]
+fn evidence_json_verdict_and_fails_on_base_end_to_end() {
+    let env = Env::new();
+    let (_g, cid) = env.goal_and_commitment(&[
+        "[json $.n >= 3] cat n.json",
+        "[fails_on_base] test -f feature.txt",
+    ]);
+    let token = env.join(&cid);
+    let base = env.head();
+
+    // 写法不对的检查直接被拒
+    let bad = env.p(&[
+        "commit",
+        "new",
+        "--goal",
+        "G-1",
+        "--title",
+        "x",
+        "--check",
+        "[json $.n] c",
+    ]);
+    assert_error(&bad, "INVALID_INPUT");
+
+    // 交接包里写清数值判定与反证
+    let b = env.s(&token, &["brief"]);
+    let md = b.json()["data"]["markdown"].as_str().unwrap().to_string();
+    assert!(md.contains("[json $.n >= 3] cat n.json"), "{md}");
+    assert!(md.contains("复制执行：`cadre run -- 'cat n.json'`"), "{md}");
+    assert!(md.contains("反证"), "{md}");
+
+    // 基线上：新测试失败
+    let red = env.s(&token, &["run", "--", "test -f feature.txt"]);
+    assert_eq!(red.code, 1, "{}", red.stderr);
+    let r_red = red.json()["data"]["receipt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 实现并提交
+    std::fs::write(env.repo.join("feature.txt"), "x\n").unwrap();
+    std::fs::write(env.repo.join("n.json"), "{\"n\": 5}\n").unwrap();
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-q", "-m", "feat"]);
+
+    let green = env.s(&token, &["run", "--", "test -f feature.txt"]);
+    assert_eq!(green.code, 0);
+    let r_green = green.json()["data"]["receipt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let n = env.s(&token, &["run", "--", "cat n.json"]);
+    assert_eq!(n.code, 0);
+    let nj = n.json();
+    assert_eq!(nj["data"]["receipt"]["stdout_json"]["n"], json!(5));
+    let r_n = nj["data"]["receipt"]["id"].as_str().unwrap().to_string();
+
+    // 外部证据凭证
+    let ev = env.s(
+        &token,
+        &[
+            "evidence",
+            "--source",
+            "local-file",
+            "--window",
+            "2026-12-01..2026-12-17",
+            "--",
+            "cat n.json",
+        ],
+    );
+    assert_eq!(ev.code, 0, "{}", ev.stderr);
+    let e = ev.json()["data"]["receipt"].clone();
+    assert_eq!(e["evidence"]["source"], json!("local-file"));
+    assert_eq!(e["evidence"]["window"], json!("2026-12-01..2026-12-17"));
+    assert_eq!(e["evidence"]["reported"], json!(false));
+    assert_eq!(e["cmd"], json!("cat n.json"));
+    assert!(e["output_hash"].as_str().unwrap().len() >= 32);
+    assert!(e["output_tail"].as_str().unwrap().contains("\"n\""));
+
+    // 没给基线：闸门拒绝（规则 6）
+    let no_base = env.s(
+        &token,
+        &[
+            "claim",
+            "--commitment",
+            &cid,
+            "--receipt",
+            &r_green,
+            "--receipt",
+            &r_n,
+        ],
+    );
+    assert_eq!(no_base.code, 2, "{}", no_base.stdout);
+    assert!(no_base.stdout.contains("规则6"), "{}", no_base.stdout);
+
+    // 先红后绿 + 数值判定成立：通过
+    let ok = env.s(
+        &token,
+        &[
+            "claim",
+            "--commitment",
+            &cid,
+            "--base",
+            &base,
+            "--receipt",
+            &r_green,
+            "--receipt",
+            &r_n,
+            "--receipt",
+            &r_red,
+        ],
+    );
+    assert_eq!(ok.code, 0, "{}{}", ok.stdout, ok.stderr);
+    assert_eq!(ok.json()["data"]["base"], json!(base));
+}
+
+#[test]
+fn mcp_evidence_tool_records_reported_evidence() {
+    let env = Env::new();
+    let (_g, cid) = env.goal_and_commitment(&["true"]);
+    let token = env.join(&cid);
+    let mut c = McpClient::start(&env, Some(&token));
+    let (err, d) = c.call(
+        "evidence",
+        json!({"source": "issue-tracker", "query": "open bugs label:p0", "result": "{\"count\": 0}"}),
+    );
+    assert!(!err, "{d}");
+    let r = &d["data"]["receipt"];
+    assert_eq!(r["evidence"]["reported"], json!(true));
+    assert_eq!(r["evidence"]["source"], json!("issue-tracker"));
+    assert_eq!(r["stdout_json"]["count"], json!(0));
+    let (err, _) = c.call(
+        "evidence",
+        json!({"source": "", "query": "q", "result": ""}),
+    );
+    assert!(err);
+}

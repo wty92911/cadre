@@ -64,6 +64,8 @@ pub enum Cmd {
         )]
         cmd: Vec<String>,
     },
+    /// 外部证据凭证：执行只读查询并记录数据源、时间窗、结果哈希和片段
+    Evidence(EvidenceArgs),
     /// 提交完成声明并过闸门（不通过时退出码 2）
     Claim(ClaimArgs),
     /// 记录授权内的决定
@@ -210,6 +212,25 @@ pub struct CheckpointFlags {
 }
 
 #[derive(Args, Debug)]
+pub struct EvidenceArgs {
+    /// 数据源标识，例如 prod-metrics、issue-tracker
+    #[arg(long)]
+    pub source: String,
+    /// 查询覆盖的时间窗，例如 2026-12-01..2026-12-17；不给表示执行时刻的快照
+    #[arg(long)]
+    pub window: Option<String>,
+    /// 只读查询命令。只有一个参数时按 shell 命令原样执行
+    #[arg(
+        required = true,
+        num_args = 1..,
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "命令"
+    )]
+    pub cmd: Vec<String>,
+}
+
+#[derive(Args, Debug)]
 pub struct ClaimArgs {
     #[arg(long, value_name = "C-n")]
     pub commitment: String,
@@ -219,6 +240,9 @@ pub struct ClaimArgs {
     /// 引用的凭证 ID（可重复，或逗号分隔）
     #[arg(long, value_name = "R-n", value_delimiter = ',')]
     pub receipt: Vec<String>,
+    /// 反证检查的基线 sha：验收里有 [fails_on_base] 的检查时必填
+    #[arg(long)]
+    pub base: Option<String>,
     #[arg(long)]
     pub notes: Option<String>,
 }

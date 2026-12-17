@@ -106,10 +106,12 @@ fn commitment(id: &str, goal: &str) -> Commitment {
                 Check {
                     run: "cargo test".into(),
                     expect: Expect::Exit0,
+                    fails_on_base: false,
                 },
                 Check {
                     run: "cargo clippy -- -D warnings".into(),
                     expect: Expect::Exit0,
+                    fails_on_base: false,
                 },
             ],
             criteria: vec!["错误信息可读".into()],

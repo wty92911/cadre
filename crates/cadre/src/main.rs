@@ -62,7 +62,20 @@ fn real_main() -> i32 {
 
     match cli.cmd {
         Cmd::Run { cmd } => {
-            let (code, result) = run::run(&ctx, cmd, json);
+            let (code, result) = run::run(&ctx, cmd, None, json);
+            match result {
+                Ok(reply) => run::print_run_reply(json, &reply),
+                Err(e) => print_error(json, &e),
+            }
+            code
+        }
+        Cmd::Evidence(a) => {
+            let ev = cadre_types::Evidence {
+                source: a.source,
+                window: a.window.filter(|w| !w.trim().is_empty()),
+                reported: false,
+            };
+            let (code, result) = run::run(&ctx, a.cmd, Some(ev), json);
             match result {
                 Ok(reply) => run::print_run_reply(json, &reply),
                 Err(e) => print_error(json, &e),
@@ -210,6 +223,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
             ClaimIn {
                 commitment: a.commitment,
                 sha: a.sha,
+                base: a.base,
                 receipts: a.receipt,
                 notes: a.notes.unwrap_or_default(),
             },
@@ -245,6 +259,8 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
         ),
         Cmd::Tick => tick(ctx),
         Cmd::Verify => verify(ctx),
-        Cmd::Run { .. } | Cmd::Serve(_) | Cmd::Mcp => unreachable!("在 real_main 里单独处理"),
+        Cmd::Run { .. } | Cmd::Evidence(_) | Cmd::Serve(_) | Cmd::Mcp => {
+            unreachable!("在 real_main 里单独处理")
+        }
     }
 }

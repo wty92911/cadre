@@ -82,6 +82,7 @@ fn work(goal: &str, checks: &[&str]) -> NewCommitment {
                 .map(|cmd| Check {
                     run: (*cmd).into(),
                     expect: Expect::Exit0,
+                    fails_on_base: false,
                 })
                 .collect(),
             criteria: vec!["恢复结果与原文一致".into()],
@@ -123,6 +124,8 @@ fn receipt(cmd: &str, sha: &str, at: Timestamp) -> NewReceipt {
         output_tail: "ok".into(),
         started_at: at,
         ended_at: at,
+        stdout_json: None,
+        evidence: None,
     }
 }
 
@@ -132,6 +135,7 @@ fn claim(scope: &str, sha: &str, receipts: Vec<Id>) -> NewClaim {
         sha: sha.into(),
         receipts,
         notes: "已经完成".into(),
+        base: None,
     }
 }
 

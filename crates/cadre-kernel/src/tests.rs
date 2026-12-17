@@ -68,6 +68,7 @@ fn new_commit(goal: &str, checks: &[&str]) -> NewCommitment {
                 .map(|c| Check {
                     run: (*c).into(),
                     expect: Expect::Exit0,
+                    fails_on_base: false,
                 })
                 .collect(),
             criteria: vec![],
@@ -118,6 +119,8 @@ fn receipt(cmd: &str, sha: Option<&str>, exit_code: i32, dirty: bool) -> NewRece
         output_tail: String::new(),
         started_at: 0,
         ended_at: 1,
+        stdout_json: None,
+        evidence: None,
     }
 }
 
@@ -139,6 +142,7 @@ fn claim_with(k: &Kernel, t: &SessionToken, c: &str, sha: &str, receipts: &[&Id]
             sha: sha.into(),
             receipts: receipts.iter().map(|r| (*r).clone()).collect(),
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     )
@@ -303,7 +307,8 @@ fn ended_session_writes_rejected_without_events() {
                 commitment: c.id.clone(),
                 sha: SHA.into(),
                 receipts: vec![],
-                notes: String::new()
+                notes: String::new(),
+                base: None,
             },
             WriteOpts::default()
         )),
@@ -820,6 +825,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r.clone()],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -834,6 +840,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r.clone()],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -850,6 +857,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -1124,6 +1132,7 @@ fn idempotency_key_returns_first_result() {
         sha: SHA.into(),
         receipts: vec![r1.id.clone()],
         notes: String::new(),
+        base: None,
     };
     let l1 = k.claim(&t, input.clone(), key("l-1")).unwrap();
     let n = all_events(&k).len();
@@ -1396,4 +1405,157 @@ fn gate_rule4_hint_quotes_compound_check_verbatim() {
     let exact = rec(&k, &t, check, 0);
     let claim = claim_with(&k, &t, &c.id, SHA, &[&exact]);
     assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+}
+
+// ------------------------------------------------------------------ VER-7 / VER-8 / 数值判定
+
+const BASE: &str = "base000";
+
+fn commit_specs(k: &Kernel, goal: &str, specs: &[&str]) -> Commitment {
+    let mut nc = new_commit(goal, &[]);
+    nc.acceptance.checks = specs.iter().map(|s| Check::parse(s).unwrap()).collect();
+    k.open_commitment_by(&Actor::Principal, nc, WriteOpts::default())
+        .unwrap()
+}
+
+fn rec_with(k: &Kernel, t: &SessionToken, r: NewReceipt) -> Id {
+    k.record_receipt(t, r, WriteOpts::default()).unwrap().id
+}
+
+fn claim_base(k: &Kernel, t: &SessionToken, c: &str, base: Option<&str>, rs: &[&Id]) -> Claim {
+    k.claim(
+        t,
+        NewClaim {
+            commitment: c.into(),
+            sha: SHA.into(),
+            base: base.map(Into::into),
+            receipts: rs.iter().map(|r| (*r).clone()).collect(),
+            notes: String::new(),
+        },
+        WriteOpts::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn json_verdict_passes_only_when_comparison_holds() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["[json $.coverage >= 80] ./cov.sh"]);
+    let (_, t) = join(&k, &c.id);
+
+    let mut low = receipt("./cov.sh", Some(SHA), 0, false);
+    low.stdout_json = Some(serde_json::json!({"coverage": 72.5}));
+    let r_low = rec_with(&k, &t, low);
+    let cl = claim_base(&k, &t, &c.id, None, &[&r_low]);
+    assert!(!cl.gate.passed);
+    assert!(
+        cl.gate.failures[0].contains("72.5"),
+        "{:?}",
+        cl.gate.failures
+    );
+
+    let r_text = rec(&k, &t, "./cov.sh", 0); // 退出码 0 但没有 JSON
+    let cl = claim_base(&k, &t, &c.id, None, &[&r_text]);
+    assert!(!cl.gate.passed);
+    assert!(cl.gate.failures[0].contains("不是 JSON"));
+
+    let mut hi = receipt("./cov.sh", Some(SHA), 0, false);
+    hi.stdout_json = Some(serde_json::json!({"coverage": 85}));
+    let r_hi = rec_with(&k, &t, hi);
+    let cl = claim_base(&k, &t, &c.id, None, &[&r_low, &r_hi]);
+    assert!(cl.gate.passed, "{:?}", cl.gate.failures);
+}
+
+#[test]
+fn fails_on_base_requires_red_on_base_and_green_on_head() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["[fails_on_base] cargo test -p x"]);
+    let (_, t) = join(&k, &c.id);
+    let green = rec(&k, &t, "cargo test -p x", 0);
+
+    // 没给基线
+    let cl = claim_base(&k, &t, &c.id, None, &[&green]);
+    assert!(!cl.gate.passed);
+    assert!(cl.gate.failures.iter().any(|f| f.contains("规则6")));
+
+    // 基线上也通过：测试恒真
+    let mut base_green = receipt("cargo test -p x", Some(BASE), 0, true);
+    base_green.dirty = true; // 基线上叠加了新测试，允许 dirty
+    let bg = rec_with(&k, &t, base_green);
+    let cl = claim_base(&k, &t, &c.id, Some(BASE), &[&green, &bg]);
+    assert!(!cl.gate.passed);
+    assert!(
+        cl.gate.failures.iter().any(|f| f.contains("恒真")),
+        "{:?}",
+        cl.gate.failures
+    );
+
+    // 基线与声明相同
+    let cl = claim_base(&k, &t, &c.id, Some(SHA), &[&green]);
+    assert!(!cl.gate.passed);
+
+    // 先红后绿
+    let br = rec_with(&k, &t, receipt("cargo test -p x", Some(BASE), 101, true));
+    let cl = claim_base(&k, &t, &c.id, Some(BASE), &[&green, &br]);
+    assert!(cl.gate.passed, "{:?}", cl.gate.failures);
+    assert_eq!(cl.base.as_deref(), Some(BASE));
+    assert_eq!(
+        k.claims_of(&c.id).unwrap().last().unwrap().base.as_deref(),
+        Some(BASE)
+    );
+}
+
+#[test]
+fn reported_evidence_is_kept_but_cannot_satisfy_checks() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["./query.sh"]);
+    let (_, t) = join(&k, &c.id);
+    let mut ev = receipt("./query.sh", Some(SHA), 0, false);
+    ev.evidence = Some(Evidence {
+        source: "metrics".into(),
+        window: Some("2026-12-01..2026-12-17".into()),
+        reported: true,
+    });
+    let e = rec_with(&k, &t, ev.clone());
+    let got = k.receipts_of(&c.id).unwrap();
+    assert_eq!(got[0].evidence.as_ref().unwrap().source, "metrics");
+    let cl = claim_base(&k, &t, &c.id, None, &[&e]);
+    assert!(!cl.gate.passed);
+
+    // cadre 亲自执行的证据凭证可以满足检查
+    ev.evidence.as_mut().unwrap().reported = false;
+    let e2 = rec_with(&k, &t, ev.clone());
+    assert!(claim_base(&k, &t, &c.id, None, &[&e2]).gate.passed);
+
+    // 缺数据源被拒
+    ev.evidence.as_mut().unwrap().source = " ".into();
+    assert_eq!(
+        code(k.record_receipt(&t, ev, WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+}
+
+#[test]
+fn old_ledger_payloads_without_new_fields_still_parse() {
+    let r: Receipt = serde_json::from_value(serde_json::json!({
+        "id": "R-1", "session": "S-1", "scope": "C-1", "cmd": "t", "cwd": "/",
+        "sha": "a", "dirty": false, "exit_code": 0, "output_hash": "h",
+        "output_tail": "", "started_at": 0, "ended_at": 1
+    }))
+    .unwrap();
+    assert!(r.evidence.is_none() && r.stdout_json.is_none());
+    let ck: Check =
+        serde_json::from_value(serde_json::json!({"run": "t", "expect": "exit0"})).unwrap();
+    assert!(!ck.fails_on_base);
+    let cl: NewClaim = serde_json::from_value(serde_json::json!({
+        "commitment": "C-1", "sha": "a", "receipts": [], "notes": ""
+    }))
+    .unwrap();
+    assert!(cl.base.is_none());
+    // 新字段为空时不写出，旧读者看到的 JSON 不变
+    let v = serde_json::to_value(&ck).unwrap();
+    assert!(v.get("fails_on_base").is_none());
 }

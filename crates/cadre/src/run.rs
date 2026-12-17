@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cadre_types::{Clock, NewReceipt, SystemClock};
+use cadre_types::{Clock, Evidence, NewReceipt, SystemClock};
 use serde_json::json;
 
 use crate::ctx::Ctx;
@@ -17,6 +17,40 @@ use crate::output::{CliError, CliResult, Reply};
 const TAIL_CHARS: usize = 4000;
 /// 内存里保留的末尾字节数上限（超过两倍就裁到这个数）。
 const TAIL_BYTES: usize = 64 * 1024;
+/// 标准输出不超过这么多字节、且整体是 JSON 时，存进凭证供数值判定使用。
+const JSON_MAX_BYTES: usize = 256 * 1024;
+
+/// 标准输出的完整副本（超过上限就放弃）。
+#[derive(Default)]
+struct StdoutCopy {
+    buf: Vec<u8>,
+    overflow: bool,
+}
+
+impl StdoutCopy {
+    fn push(&mut self, chunk: &[u8]) {
+        if self.overflow {
+            return;
+        }
+        if self.buf.len() + chunk.len() > JSON_MAX_BYTES {
+            self.overflow = true;
+            self.buf = Vec::new();
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn json(&self) -> Option<serde_json::Value> {
+        if self.overflow {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.buf).ok()?.trim();
+        if !(s.starts_with('{') || s.starts_with('[')) {
+            return None;
+        }
+        serde_json::from_str(s).ok()
+    }
+}
 
 /// 只有一个参数时，它本身就是一条 shell 命令，原样使用；多个参数则逐个转义后拼接。
 pub fn join_command(args: &[String]) -> String {
@@ -51,6 +85,7 @@ fn pump<R: Read + Send + 'static>(
     mut src: R,
     mut sink: Box<dyn Write + Send>,
     col: Arc<Mutex<Collector>>,
+    copy: Option<Arc<Mutex<StdoutCopy>>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -61,6 +96,11 @@ fn pump<R: Read + Send + 'static>(
                     let _ = sink.write_all(&buf[..n]);
                     let _ = sink.flush();
                     if let Ok(mut c) = col.lock() {
+                        c.push(&buf[..n]);
+                    }
+                    if let Some(cp) = &copy
+                        && let Ok(mut c) = cp.lock()
+                    {
                         c.push(&buf[..n]);
                     }
                 }
@@ -94,14 +134,25 @@ fn exit_code_of(status: std::process::ExitStatus) -> i32 {
 }
 
 /// 返回 `(进程退出码, 要打印的结果)`。命令本身的退出码优先；记录凭证失败时返回错误。
-pub fn run(ctx: &Ctx, args: Vec<String>, json: bool) -> (i32, CliResult<Reply>) {
-    match run_inner(ctx, args, json) {
+/// `evidence` 不为空时记录的是外部证据凭证（`cadre evidence`）。
+pub fn run(
+    ctx: &Ctx,
+    args: Vec<String>,
+    evidence: Option<Evidence>,
+    json: bool,
+) -> (i32, CliResult<Reply>) {
+    match run_inner(ctx, args, evidence, json) {
         Ok((code, reply)) => (code, Ok(reply)),
         Err(e) => (e.exit, Err(e)),
     }
 }
 
-fn run_inner(ctx: &Ctx, args: Vec<String>, json: bool) -> CliResult<(i32, Reply)> {
+fn run_inner(
+    ctx: &Ctx,
+    args: Vec<String>,
+    evidence: Option<Evidence>,
+    json: bool,
+) -> CliResult<(i32, Reply)> {
     // 先确认令牌有效，免得跑完一个十分钟的测试才发现会话已经结束。
     ctx.need_token()?;
     let kernel = ctx.kernel()?;
@@ -146,12 +197,13 @@ fn run_inner(ctx: &Ctx, args: Vec<String>, json: bool) -> CliResult<(i32, Reply)
     } else {
         Box::new(std::io::stdout())
     };
+    let copy = Arc::new(Mutex::new(StdoutCopy::default()));
     let mut pumps = Vec::new();
     if let Some(o) = child.stdout.take() {
-        pumps.push(pump(o, out_sink, col.clone()));
+        pumps.push(pump(o, out_sink, col.clone(), Some(copy.clone())));
     }
     if let Some(e) = child.stderr.take() {
-        pumps.push(pump(e, Box::new(std::io::stderr()), col.clone()));
+        pumps.push(pump(e, Box::new(std::io::stderr()), col.clone(), None));
     }
     let status = child.wait().map_err(|e| {
         CliError::io(
@@ -188,6 +240,8 @@ fn run_inner(ctx: &Ctx, args: Vec<String>, json: bool) -> CliResult<(i32, Reply)
                 output_tail,
                 started_at,
                 ended_at,
+                stdout_json: copy.lock().ok().and_then(|c| c.json()),
+                evidence: evidence.clone(),
             },
             ctx.opts(),
         )
@@ -205,7 +259,12 @@ fn run_inner(ctx: &Ctx, args: Vec<String>, json: bool) -> CliResult<(i32, Reply)
         .map(|s| s[..s.len().min(10)].to_string())
         .unwrap_or_else(|| "无".into());
     let human = format!(
-        "凭证 {}：退出码 {}，sha {}{}",
+        "{} {}：退出码 {}，sha {}{}",
+        if evidence.is_some() {
+            "证据凭证"
+        } else {
+            "凭证"
+        },
         receipt.id,
         exit_code,
         sha_short,
@@ -247,6 +306,62 @@ fn run_inner(ctx: &Ctx, args: Vec<String>, json: bool) -> CliResult<(i32, Reply)
         quiet_next: true,
     };
     Ok((exit_code, reply))
+}
+
+/// MCP 的 `evidence` 工具：查询由调用方执行，结果原文交给 cadre 记录（`reported = true`）。
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct EvidenceIn {
+    pub source: String,
+    pub window: Option<String>,
+    /// 只读查询的命令或查询文本。
+    pub query: String,
+    /// 查询结果原文。整体保存哈希，保留末尾片段；是 JSON 时一并保存供判定。
+    pub result: String,
+}
+
+pub fn record_reported(ctx: &Ctx, i: EvidenceIn) -> CliResult<Reply> {
+    let kernel = ctx.kernel()?;
+    let (token, _session) = ctx.session(&kernel)?;
+    if i.query.trim().is_empty() || i.source.trim().is_empty() {
+        return Err(CliError::invalid(
+            "证据缺查询文本或数据源标识",
+            "传 source（数据源）、query（只读查询的命令或文本）、result（结果原文）",
+        ));
+    }
+    let now = SystemClock.now();
+    let sha = git::head_sha();
+    let dirty = sha.is_some() && git::is_dirty();
+    let mut copy = StdoutCopy::default();
+    copy.push(i.result.as_bytes());
+    let receipt = kernel.record_receipt(
+        &token,
+        NewReceipt {
+            cmd: i.query,
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            sha,
+            dirty,
+            exit_code: 0,
+            output_hash: blake3::hash(i.result.as_bytes()).to_hex().to_string(),
+            output_tail: tail_chars(i.result.as_bytes()),
+            started_at: now,
+            ended_at: now,
+            stdout_json: copy.json(),
+            evidence: Some(Evidence {
+                source: i.source,
+                window: i.window.filter(|w| !w.trim().is_empty()),
+                reported: true,
+            }),
+        },
+        ctx.opts(),
+    )?;
+    let human = format!(
+        "证据凭证 {}（调用方提交的结果，只能作为证据引用，不能满足验收检查）",
+        receipt.id
+    );
+    Ok(Reply::new(json!({"receipt": receipt}), human))
 }
 
 /// `run` 的打印方式：stdout 属于命令输出，所以人看的提示全部走 stderr。

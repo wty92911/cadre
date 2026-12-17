@@ -98,7 +98,7 @@ agent: effect(kind = "git.merge", params = { pr: 12 })
 - 关键凭据只在内核手里，沙箱里拿不到。越权不是"被提示词劝住"，而是"做不到"。
 - 受信模式（worktree）下 agent 在你的用户下运行，能绕过代理。这种模式只建议用于个人低风险项目。
 
-## 4. 凭证、声明与闸门（VER-1、VER-2、VER-5）
+## 4. 凭证、声明与闸门（VER-1、VER-2、VER-5、VER-7、VER-8）
 
 ```
 cadre run -- cargo test        → 凭证 R-1（sha abc，退出码 0，输出哈希……）
@@ -108,6 +108,8 @@ claim(C-3, sha = abc, receipts = [R-1, R-2])
      b. 内核在干净沙箱里检出 abc，复跑验收里的机器检查
      c. 不变量：受保护路径没改（或有对应决定）、测试数没减少、验收自上次批准以来没被削弱
      d. 按风险和抽检规则派审计（VER-3、VER-4）
+     b'. 数值判定：检查带 [json …] 时，凭证的 JSON 输出满足比较（§4.1）
+     b''. 反证：检查带 [fails_on_base] 时，基线 sha 上同一命令失败的凭证（§4.3）
      e. 全部通过 → commitment.verified；否则 gate.evaluated(fail)，next 里写明哪项没过、怎么复现
 ```
 
@@ -116,6 +118,50 @@ claim(C-3, sha = abc, receipts = [R-1, R-2])
   - 每个项目配置受保护路径（测试目录、CI 配置、验收脚本等），改动必须附理由并触发审计；
   - 删掉检查或放宽阈值，算"削弱验收"，属于单向门；
   - 审计专门检查有没有为通过检查而写的特判。
+
+### 4.1 检查的写法与数值判定
+
+一条检查是一条命令，可以在前面加标记（可叠加）：
+
+| 写法 | 闸门要什么 |
+|---|---|
+| `cargo test` | 声明 sha 上、干净工作区、命令逐字一致的凭证，退出码 0 |
+| `[json $.coverage >= 80] ./cov.sh` | 同上，且标准输出整体是 JSON，按路径取到的值满足比较 |
+| `[fails_on_base] cargo test -p x` | 同上，另要一张**基线 sha** 上同一命令**失败**的凭证（见 4.3） |
+
+- 路径是简化的 JSONPath：`$`、`.key`、`[n]`、`["key"]`；运算符 `== != >= <= > <`。值能解析成数字就按数字比，否则按 JSON 字面量比（只支持 `==`、`!=`）。
+- `cadre run` 在标准输出不超过 256 KiB 且整体是 JSON 时，把它存进凭证的 `stdout_json`；闸门就在这份副本上判定，不重跑。
+- 不认识的 `[` 开头（例如 `[ -f x ]`）按命令原样处理。写法不对的标记在 `commit new` 时就被拒。
+
+### 4.2 外部证据凭证（VER-7）
+
+关于外部系统状态的结论（线上指标、Issue 数、配置值），要附可复核的证据：
+
+```
+cadre evidence --source prod-metrics --window 2026-12-01..2026-12-17 -- <只读查询命令>
+```
+
+凭证记下：查询命令或文本（`cmd`）、数据源标识（`evidence.source`）、时间窗（`evidence.window`，不给表示执行时刻的快照）、执行时间（`started_at`）、结果摘要哈希（`output_hash`，blake3）、保留的结果片段（`output_tail`，末尾 4000 字符），结果是 JSON 时还有 `stdout_json`。
+
+- MCP 里没有 shell，用 `evidence` 工具提交**自己已执行**的查询和结果原文，凭证标 `evidence.reported = true`。这种凭证可以在声明、检查点里引用，但**不能满足验收检查**——cadre 没亲眼看到它被执行。
+- 只读是调用方的声明，cadre 不拦截写操作；写外部系统一律走 effect（协议 §8）。
+- 证据凭证不受规则 3（sha 一致）约束，因为它说的是外部世界而不是这次提交；但它要满足某条检查时，仍须在声明 sha、干净工作区上由 cadre 执行。
+
+### 4.3 反证检查（VER-8）
+
+新测试如果在改动之前也通过，它什么也没证明。标了 `[fails_on_base]` 的检查要求"先红后绿"：
+
+1. 检出基线（通常是 `git merge-base HEAD main`），只叠加新测试，`cadre run -- <命令>`，得到失败的凭证；
+2. 回到声明 sha，`cadre run -- <命令>`，得到通过的凭证；
+3. `cadre claim --commitment C-n --base <基线 sha> --receipt <绿> --receipt <红> …`。
+
+闸门（规则 6）核对：声明给了基线，基线不等于声明 sha，引用的凭证里有一张 sha 等于基线、命令一致、退出码非 0 的。基线凭证允许工作区有改动（叠加的新测试本来就是未提交的），它不参与规则 3。
+
+已知局限：内核不跑 git，不核对基线是不是声明 sha 的祖先，也不核对叠加的只有测试；这两项留给审计（§5）按风险抽查。
+
+### 4.4 兼容
+
+新字段都带 serde 默认值：`Check.fails_on_base`（默认 false，为 false 时不写出）、`Expect::Json`、`Receipt.stdout_json` / `Receipt.evidence`、`Claim.base` / `NewClaim.base`。旧账本照常读取，旧检查的语义不变。
 
 ## 5. 审计（VER-3、VER-4）
 
