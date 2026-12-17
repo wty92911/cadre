@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::ctx::{Ctx, DB_ENV, SHIFT_DEADLINE_ENV, TOKEN_ENV};
 use crate::git;
 use crate::output::{CliError, CliResult, Reply};
-use crate::style::{Mark, Style, truncate};
+use crate::style::{Mark, Style, max_width, pad, truncate, width as text_width};
 use crate::tools;
 
 /// 命令清单：describe 输出用。
@@ -31,7 +31,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭",
     ),
     (
-        "cadre goal list | cadre status",
+        "cadre goal list [--all] | cadre status [--all]",
         "目标、承诺、租约、运行中的会话",
     ),
     (
@@ -670,8 +670,17 @@ fn lease_right(lease: &Value, t: Timestamp) -> Option<String> {
     )
 }
 
+/// 一组承诺里最宽的 ID（同一列表按它补齐）。
+fn commitment_id_width<'a>(cs: impl IntoIterator<Item = &'a Value>) -> usize {
+    max_width(
+        cs.into_iter()
+            .map(|c| c["commitment"]["id"].as_str().unwrap_or("")),
+    )
+}
+
 /// 一条承诺：记号、ID、标题，右栏写谁、何时；进行中的再跟一行下一步。
-fn commitment_rows(st: &Style, h: &mut String, c: &Value, t: Timestamp) {
+/// `idw` 是同一列表里最宽的 ID，用来对齐标题列。
+fn commitment_rows(st: &Style, h: &mut String, c: &Value, t: Timestamp, idw: usize) {
     let cm = &c["commitment"];
     let status = cm["status"].as_str().unwrap_or("");
     let mark = commitment_mark(status);
@@ -685,7 +694,7 @@ fn commitment_rows(st: &Style, h: &mut String, c: &Value, t: Timestamp) {
             ago(cp["at"].as_i64().unwrap_or(0), t)
         ),
     });
-    let lead = format!("{} {id}", mark.symbol());
+    let lead = format!("{} {}", mark.symbol(), pad(id, idw));
     let row = st.row(2, &lead, cm["title"].as_str().unwrap_or(""), &right);
     // 记号上色：row 里是纯文本，这里换成带语义色的版本。
     let row = row.replacen(mark.symbol(), &st.mark(mark), 1);
@@ -695,8 +704,10 @@ fn commitment_rows(st: &Style, h: &mut String, c: &Value, t: Timestamp) {
     {
         let next = cp["next_action"].as_str().unwrap_or("");
         if !next.is_empty() {
-            let line = truncate(&format!("下一步：{next}"), st.width.saturating_sub(7));
-            let _ = writeln!(h, "       {}", st.dim(&line));
+            // 和标题列对齐：缩进 2 + 记号 2 + ID + 间隔 2。
+            let indent = 6 + idw.max(text_width(id));
+            let line = truncate(&format!("下一步：{next}"), st.width.saturating_sub(indent));
+            let _ = writeln!(h, "{}{}", " ".repeat(indent), st.dim(&line));
         }
     }
 }
@@ -714,8 +725,7 @@ fn status_word(status: &str) -> &str {
 }
 
 /// status / goal list 的人类视图。`all` 为假时隐藏已关闭的目标（JSON 不受影响）。
-fn overview_human(data: &Value, with_sessions: bool, all: bool) -> String {
-    let st = Style::stdout();
+fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> String {
     let t = now();
     let mut h = String::new();
     let goals = data["goals"].as_array().cloned().unwrap_or_default();
@@ -757,6 +767,13 @@ fn overview_human(data: &Value, with_sessions: bool, all: bool) -> String {
         let _ = writeln!(h);
         let _ = writeln!(h, "还没有目标。");
     }
+    // 同一列表里的 ID 按最宽的补齐：目标一列，承诺一列。
+    let goal_w = max_width(shown.iter().map(|g| g["goal"]["id"].as_str().unwrap_or("")));
+    let commit_w = commitment_id_width(
+        shown
+            .iter()
+            .flat_map(|g| g["commitments"].as_array().into_iter().flatten()),
+    );
     let mut focus: Option<String> = None;
     let mut first_open: Option<String> = None;
     for g in &shown {
@@ -769,13 +786,13 @@ fn overview_human(data: &Value, with_sessions: bool, all: bool) -> String {
             "{}",
             st.row(
                 0,
-                goal["id"].as_str().unwrap_or(""),
+                &pad(goal["id"].as_str().unwrap_or(""), goal_w),
                 goal["title"].as_str().unwrap_or(""),
                 &right
             )
         );
         for c in g["commitments"].as_array().cloned().unwrap_or_default() {
-            commitment_rows(&st, &mut h, &c, t);
+            commitment_rows(st, &mut h, &c, t, commit_w);
             let id = c["commitment"]["id"].as_str().unwrap_or("").to_string();
             match c["commitment"]["status"].as_str().unwrap_or("") {
                 "active" | "claimed" if focus.is_none() => focus = Some(id),
@@ -809,17 +826,22 @@ fn overview_human(data: &Value, with_sessions: bool, all: bool) -> String {
     h
 }
 
-pub fn goal_list(ctx: &Ctx) -> CliResult<Reply> {
+/// `goal list`：默认隐藏已关闭的目标，`--all` 全部显示。JSON 始终是全部目标。
+pub fn goal_list(ctx: &Ctx, all: bool) -> CliResult<Reply> {
     let k = ctx.kernel()?;
     let mut data = overview_data(&k)?;
     data.as_object_mut().map(|o| o.remove("sessions"));
-    Ok(Reply::new(&data, overview_human(&data, false, true)))
+    let human = overview_human(&Style::stdout(), &data, false, all);
+    Ok(Reply::new(&data, human))
 }
 
 pub fn status(ctx: &Ctx, all: bool) -> CliResult<Reply> {
     let k = ctx.kernel()?;
     let data = overview_data(&k)?;
-    Ok(Reply::new(&data, overview_human(&data, true, all)))
+    Ok(Reply::new(
+        &data,
+        overview_human(&Style::stdout(), &data, true, all),
+    ))
 }
 
 pub fn commit_new(ctx: &Ctx, i: CommitIn) -> CliResult<Reply> {
@@ -1180,15 +1202,14 @@ pub fn show(ctx: &Ctx, i: ShowIn) -> CliResult<Reply> {
     if i.events {
         data["events"] = events_json(&k, &id)?;
     }
-    Ok(Reply::new(&data, show_human(&data, &id)))
+    let human = show_human(&Style::stdout(), &data, &id, now());
+    Ok(Reply::new(&data, human))
 }
 
-/// `show` 的人类视图：先一行“它是什么、现在怎样”，再列依据。
-fn show_human(data: &Value, id: &str) -> String {
-    let st = Style::stdout();
-    let t = now();
+/// `show` 的人类视图：先一行“它是什么、现在怎样”，再列依据，最后是可复制的下一步。
+fn show_human(st: &Style, data: &Value, id: &str, t: Timestamp) -> String {
     let mut h = String::new();
-    let str_of = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut next: Vec<String> = Vec::new();
     if let Some(goal) = data.get("goal").filter(|g| g.is_object()) {
         let right = lease_right(&data["lease"], t).unwrap_or_else(|| str_of(&goal["status"]));
         let row = st.row(0, id, &str_of(&goal["title"]), &right);
@@ -1205,115 +1226,12 @@ fn show_human(data: &Value, id: &str) -> String {
         if !cs.is_empty() {
             let _ = writeln!(h);
         }
+        let idw = commitment_id_width(&cs);
         for c in &cs {
-            commitment_rows(&st, &mut h, c, t);
+            commitment_rows(st, &mut h, c, t, idw);
         }
     } else if let Some(c) = data.get("commitment").filter(|c| c.is_object()) {
-        let status = str_of(&c["status"]);
-        let mark = commitment_mark(&status);
-        let right =
-            lease_right(&data["lease"], t).unwrap_or_else(|| status_word(&status).to_string());
-        let row = st.row(
-            0,
-            &format!("{} {id}", mark.symbol()),
-            &str_of(&c["title"]),
-            &right,
-        );
-        let row = row
-            .replacen(mark.symbol(), &st.mark(mark), 1)
-            .replacen(id, &st.focus(id), 1);
-        let _ = writeln!(h, "{row}");
-        let _ = writeln!(
-            h,
-            "  {}",
-            st.meta(&[
-                str_of(&c["goal"]),
-                str_of(&c["branch"]),
-                format!("风险 {}", str_of(&c["risk"]))
-            ])
-        );
-        let checks = c["acceptance"]["checks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let criteria = c["acceptance"]["criteria"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        if !checks.is_empty() || !criteria.is_empty() {
-            let _ = writeln!(h, "\n验收");
-            if let Ok(parsed) = serde_json::from_value::<Vec<Check>>(json!(checks)) {
-                for ch in parsed {
-                    let _ = writeln!(h, "  {} {}", st.mark(Mark::Sep), ch.spec());
-                }
-            }
-            for cr in &criteria {
-                let _ = writeln!(h, "  {} {}", st.mark(Mark::Sep), cr.as_str().unwrap_or(""));
-            }
-        }
-        if let Some(cps) = data["checkpoints"].as_array().filter(|v| !v.is_empty()) {
-            let _ = writeln!(h, "\n检查点");
-            for cp in cps {
-                let lead = str_of(&cp["id"]);
-                let right = format!(
-                    "{} · {}",
-                    str_of(&cp["session"]),
-                    ago(cp["at"].as_i64().unwrap_or(0), t)
-                );
-                let _ = writeln!(
-                    h,
-                    "{}",
-                    st.row(
-                        2,
-                        &lead,
-                        &format!("下一步：{}", str_of(&cp["next_action"])),
-                        &right
-                    )
-                );
-            }
-        }
-        if let Some(rs) = data["receipts"].as_array().filter(|v| !v.is_empty()) {
-            let _ = writeln!(h, "\n凭证");
-            for r in rs {
-                let code = r["exit_code"].as_i64().unwrap_or(-1);
-                let mark = if code == 0 {
-                    Mark::Verified
-                } else {
-                    Mark::Failed
-                };
-                let lead = format!("{} {}", mark.symbol(), str_of(&r["id"]));
-                let right = format!(
-                    "退出码 {code} · {}",
-                    ago(r["ended_at"].as_i64().unwrap_or(0), t)
-                );
-                let row = st.row(2, &lead, &str_of(&r["cmd"]), &right);
-                let _ = writeln!(h, "{}", row.replacen(mark.symbol(), &st.mark(mark), 1));
-            }
-        }
-        if let Some(ls) = data["claims"].as_array().filter(|v| !v.is_empty()) {
-            let _ = writeln!(h, "\n声明");
-            for l in ls {
-                let passed = l["gate"]["passed"].as_bool().unwrap_or(false);
-                let mark = if passed { Mark::Verified } else { Mark::Failed };
-                let sha = str_of(&l["sha"]);
-                let title = if passed {
-                    "闸门通过".to_string()
-                } else {
-                    format!(
-                        "闸门未过（{} 项）",
-                        l["gate"]["failures"].as_array().map(Vec::len).unwrap_or(0)
-                    )
-                };
-                let lead = format!("{} {}", mark.symbol(), str_of(&l["id"]));
-                let right = format!(
-                    "sha {} · {}",
-                    &sha[..sha.len().min(10)],
-                    ago(l["at"].as_i64().unwrap_or(0), t)
-                );
-                let row = st.row(2, &lead, &title, &right);
-                let _ = writeln!(h, "{}", row.replacen(mark.symbol(), &st.mark(mark), 1));
-            }
-        }
+        commitment_detail(st, &mut h, data, c, id, t);
     } else if let Some(sess) = data.get("session").filter(|s| s.is_object()) {
         let status = str_of(&sess["status"]);
         let mark = match status.as_str() {
@@ -1325,12 +1243,7 @@ fn show_human(data: &Value, id: &str) -> String {
         let title = format!("{} @ {}", str_of(&sess["seat"]), str_of(&sess["scope"]));
         let right = lease_right(&data["lease"], t).unwrap_or(status);
         let row = st.row(0, &lead, &title, &right);
-        let _ = writeln!(
-            h,
-            "{}",
-            row.replacen(mark.symbol(), &st.mark(mark), 1)
-                .replacen(id, &st.focus(id), 1)
-        );
+        let _ = writeln!(h, "{}", paint_lead(st, &row, Some(mark), id));
         let _ = writeln!(
             h,
             "  {}",
@@ -1340,26 +1253,23 @@ fn show_human(data: &Value, id: &str) -> String {
                 format!("epoch {}", sess["epoch"])
             ])
         );
+    } else if let Some(cp) = data.get("checkpoint").filter(|v| v.is_object()) {
+        next = checkpoint_detail(st, &mut h, cp, id, t);
+    } else if let Some(r) = data.get("receipt").filter(|v| v.is_object()) {
+        next = receipt_detail(st, &mut h, r, id, t);
+    } else if let Some(l) = data.get("claim").filter(|v| v.is_object()) {
+        next = claim_detail(st, &mut h, l, id, t);
+    } else if let Some(d) = data.get("decision").filter(|v| v.is_object()) {
+        next = decision_detail(st, &mut h, d, id, t);
+    } else if let Some(m) = data.get("message").filter(|v| v.is_object()) {
+        next = message_detail(st, &mut h, m, id, t);
     } else {
-        // 检查点、凭证、声明、消息、决定：字段逐行列出。
+        // 只在事件里找到的对象：列出这些事件。
         let _ = writeln!(h, "{}", st.focus(id));
-        for (k, v) in data.as_object().into_iter().flatten() {
-            if k == "events" || k == "all_checkpoints" {
-                continue;
-            }
-            for (field, val) in v.as_object().into_iter().flatten() {
-                let text = match val {
-                    Value::String(x) => x.clone(),
-                    Value::Null => continue,
-                    other => other.to_string(),
-                };
-                let text = truncate(&text.replace('\n', " "), st.width.saturating_sub(18));
-                let _ = writeln!(h, "  {}  {text}", st.dim(&format!("{field:<14}")));
-            }
-        }
     }
     if let Some(cps) = data["all_checkpoints"].as_array() {
         let _ = writeln!(h, "\n全部检查点（{} 个）", cps.len());
+        let idw = max_width(cps.iter().map(|cp| cp["id"].as_str().unwrap_or("")));
         for cp in cps {
             let right = format!(
                 "{} · {}",
@@ -1369,43 +1279,447 @@ fn show_human(data: &Value, id: &str) -> String {
             let _ = writeln!(
                 h,
                 "{}",
-                st.row(2, &str_of(&cp["id"]), &str_of(&cp["situation"]), &right)
+                st.row(
+                    2,
+                    &pad(&str_of(&cp["id"]), idw),
+                    &str_of(&cp["situation"]),
+                    &right
+                )
             );
             let _ = writeln!(
                 h,
-                "    {}",
+                "{}{}",
+                " ".repeat(4 + idw),
                 st.dim(&truncate(
                     &format!("下一步：{}", str_of(&cp["next_action"])),
-                    st.width.saturating_sub(4)
+                    st.width.saturating_sub(4 + idw)
                 ))
             );
         }
     }
     if let Some(evs) = data["events"].as_array() {
         let _ = writeln!(h, "\n事件（{} 条）", evs.len());
-        for e in evs {
-            let actor = match &e["actor"] {
-                Value::String(x) => x.clone(),
-                Value::Object(o) => o
-                    .values()
-                    .next()
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                other => other.to_string(),
-            };
-            let lead = format!("#{:<3}", e["seq"]);
-            let right = format!("{actor} · {}", ago(e["at"].as_i64().unwrap_or(0), t));
-            let _ = writeln!(h, "{}", st.row(2, &lead, &str_of(&e["kind"]), &right));
+        let leads: Vec<String> = evs.iter().map(|e| format!("#{}", e["seq"])).collect();
+        let idw = max_width(leads.iter().map(String::as_str));
+        for (e, lead) in evs.iter().zip(&leads) {
+            let right = format!(
+                "{} · {}",
+                actor_label(&e["actor"]),
+                ago(e["at"].as_i64().unwrap_or(0), t)
+            );
+            let _ = writeln!(
+                h,
+                "{}",
+                st.row(2, &pad(lead, idw), &str_of(&e["kind"]), &right)
+            );
         }
     }
     let _ = writeln!(h);
+    next.push(format!("完整字段：cadre show {id} --json"));
+    for n in &next {
+        let _ = writeln!(h, "{}", st.next(n));
+    }
+    h
+}
+
+fn str_of(v: &Value) -> String {
+    v.as_str().unwrap_or("").to_string()
+}
+
+/// 行首的记号换成语义色、对象 ID 换成焦点色（`row` 产出的是纯文本）。
+fn paint_lead(st: &Style, row: &str, mark: Option<Mark>, id: &str) -> String {
+    let row = match mark {
+        Some(m) => row.replacen(m.symbol(), &st.mark(m), 1),
+        None => row.to_string(),
+    };
+    row.replacen(id, &st.focus(id), 1)
+}
+
+/// 写事件的是谁：会话写会话 ID，其余写角色。
+fn actor_label(actor: &Value) -> String {
+    match actor["type"].as_str() {
+        Some("session") => str_of(&actor["id"]),
+        Some("principal") => "Principal".to_string(),
+        Some("kernel") => format!("kernel/{}", str_of(&actor["component"])),
+        Some("watcher") => format!("watcher/{}", str_of(&actor["plugin"])),
+        _ => match actor {
+            Value::String(x) => x.clone(),
+            other => other.to_string(),
+        },
+    }
+}
+
+/// 一段可能很长、可能多行的正文：`  <标签>：<正文>`，续行缩进 4 格，不截断。
+fn labeled(h: &mut String, label: &str, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let body = text.replace('\n', "\n    ");
+    let _ = writeln!(h, "  {label}：{body}");
+}
+
+/// 一个列表小节：`\n<标题>` 下每项一行 `  · <项>`；空列表不出现。
+fn list_section(st: &Style, h: &mut String, title: &str, items: &Value) {
+    let items: Vec<String> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|v| match v {
+            Value::String(x) => x.clone(),
+            other => other.to_string(),
+        })
+        .filter(|x| !x.trim().is_empty())
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(h, "\n{title}");
+    for it in items {
+        let _ = writeln!(
+            h,
+            "  {} {}",
+            st.mark(Mark::Sep),
+            it.trim().replace('\n', "\n    ")
+        );
+    }
+}
+
+/// 标题被截断时，在下面补一行全文，免得详情视图丢信息。
+fn full_if_truncated(h: &mut String, row: &str, label: &str, title: &str) {
+    if !row.contains(title) {
+        labeled(h, label, title);
+    }
+}
+
+fn sha_short(sha: &str) -> &str {
+    &sha[..sha.len().min(10)]
+}
+
+fn commitment_detail(st: &Style, h: &mut String, data: &Value, c: &Value, id: &str, t: Timestamp) {
+    let status = str_of(&c["status"]);
+    let mark = commitment_mark(&status);
+    let right = lease_right(&data["lease"], t).unwrap_or_else(|| status_word(&status).to_string());
+    let row = st.row(
+        0,
+        &format!("{} {id}", mark.symbol()),
+        &str_of(&c["title"]),
+        &right,
+    );
+    let _ = writeln!(h, "{}", paint_lead(st, &row, Some(mark), id));
     let _ = writeln!(
         h,
-        "{}",
-        st.next(&format!("完整字段：cadre show {id} --json"))
+        "  {}",
+        st.meta(&[
+            str_of(&c["goal"]),
+            str_of(&c["branch"]),
+            format!("风险 {}", str_of(&c["risk"]))
+        ])
     );
-    h
+    let checks = c["acceptance"]["checks"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let criteria = c["acceptance"]["criteria"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !checks.is_empty() || !criteria.is_empty() {
+        let _ = writeln!(h, "\n验收");
+        if let Ok(parsed) = serde_json::from_value::<Vec<Check>>(json!(checks)) {
+            for ch in parsed {
+                let _ = writeln!(h, "  {} {}", st.mark(Mark::Sep), ch.spec());
+            }
+        }
+        for cr in &criteria {
+            let _ = writeln!(h, "  {} {}", st.mark(Mark::Sep), cr.as_str().unwrap_or(""));
+        }
+    }
+    if let Some(cps) = data["checkpoints"].as_array().filter(|v| !v.is_empty()) {
+        let _ = writeln!(h, "\n检查点");
+        let idw = max_width(cps.iter().map(|cp| cp["id"].as_str().unwrap_or("")));
+        for cp in cps {
+            let right = format!(
+                "{} · {}",
+                str_of(&cp["session"]),
+                ago(cp["at"].as_i64().unwrap_or(0), t)
+            );
+            let _ = writeln!(
+                h,
+                "{}",
+                st.row(
+                    2,
+                    &pad(&str_of(&cp["id"]), idw),
+                    &format!("下一步：{}", str_of(&cp["next_action"])),
+                    &right
+                )
+            );
+        }
+    }
+    if let Some(rs) = data["receipts"].as_array().filter(|v| !v.is_empty()) {
+        let _ = writeln!(h, "\n凭证");
+        let idw = max_width(rs.iter().map(|r| r["id"].as_str().unwrap_or("")));
+        for r in rs {
+            let mark = receipt_mark(r);
+            let lead = format!("{} {}", mark.symbol(), pad(&str_of(&r["id"]), idw));
+            let right = format!(
+                "退出码 {} · {}",
+                r["exit_code"].as_i64().unwrap_or(-1),
+                ago(r["ended_at"].as_i64().unwrap_or(0), t)
+            );
+            let row = st.row(2, &lead, &str_of(&r["cmd"]), &right);
+            let _ = writeln!(h, "{}", row.replacen(mark.symbol(), &st.mark(mark), 1));
+        }
+    }
+    if let Some(ls) = data["claims"].as_array().filter(|v| !v.is_empty()) {
+        let _ = writeln!(h, "\n声明");
+        let idw = max_width(ls.iter().map(|l| l["id"].as_str().unwrap_or("")));
+        for l in ls {
+            let (mark, title) = claim_verdict(l);
+            let lead = format!("{} {}", mark.symbol(), pad(&str_of(&l["id"]), idw));
+            let right = format!(
+                "sha {} · {}",
+                sha_short(&str_of(&l["sha"])),
+                ago(l["at"].as_i64().unwrap_or(0), t)
+            );
+            let row = st.row(2, &lead, &title, &right);
+            let _ = writeln!(h, "{}", row.replacen(mark.symbol(), &st.mark(mark), 1));
+        }
+    }
+}
+
+/// 凭证的记号：退出码非零 ✕；退出码为零但工作区不干净 `!`（不能当完成凭证）；否则 ✓。
+fn receipt_mark(r: &Value) -> Mark {
+    match (
+        r["exit_code"].as_i64().unwrap_or(-1),
+        r["dirty"].as_bool().unwrap_or(false),
+    ) {
+        (0, false) => Mark::Verified,
+        (0, true) => Mark::Attention,
+        _ => Mark::Failed,
+    }
+}
+
+/// 声明的结论：记号和一句话。
+fn claim_verdict(l: &Value) -> (Mark, String) {
+    if l["gate"]["passed"].as_bool().unwrap_or(false) {
+        (Mark::Verified, "闸门通过".to_string())
+    } else {
+        let n = l["gate"]["failures"].as_array().map(Vec::len).unwrap_or(0);
+        (Mark::Failed, format!("闸门未过（{n} 项）"))
+    }
+}
+
+/// 检查点：现状 · 范围 · 会话 · 时间；下一步；SBAR 各段。
+fn checkpoint_detail(
+    st: &Style,
+    h: &mut String,
+    cp: &Value,
+    id: &str,
+    t: Timestamp,
+) -> Vec<String> {
+    let scope = str_of(&cp["scope"]);
+    let situation = str_of(&cp["situation"]);
+    let right = format!(
+        "{scope} · {} · {}",
+        str_of(&cp["session"]),
+        ago(cp["at"].as_i64().unwrap_or(0), t)
+    );
+    let row = st.row(0, id, &situation, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, None, id));
+    full_if_truncated(h, &row, "现状", &situation);
+    labeled(h, "下一步", &str_of(&cp["next_action"]));
+    let _ = writeln!(
+        h,
+        "  {}",
+        st.meta(&[format!("信心 {}", str_of(&cp["confidence"]))])
+    );
+    list_section(st, h, "背景", &cp["background"]);
+    list_section(st, h, "已知", &cp["known"]);
+    list_section(st, h, "已排除", &cp["ruled_out"]);
+    list_section(st, h, "风险", &cp["risks"]);
+    list_section(st, h, "待解问题", &cp["open_questions"]);
+    list_section(st, h, "产物", &cp["artifacts"]);
+    list_section(st, h, "引用", &cp["cites"]);
+    vec![format!(
+        "同一范围的全部检查点：cadre show {scope} --checkpoints"
+    )]
+}
+
+/// 凭证：命令 · 退出码 · sha · 时间；用时、目录、工作区；输出末尾。
+fn receipt_detail(st: &Style, h: &mut String, r: &Value, id: &str, t: Timestamp) -> Vec<String> {
+    let mark = receipt_mark(r);
+    let code = r["exit_code"].as_i64().unwrap_or(-1);
+    let dirty = r["dirty"].as_bool().unwrap_or(false);
+    let cmd = str_of(&r["cmd"]);
+    let scope = str_of(&r["scope"]);
+    let sha = match r["sha"].as_str() {
+        Some(s) if !s.is_empty() => format!("sha {}", sha_short(s)),
+        _ => "无 sha".to_string(),
+    };
+    let ended = r["ended_at"].as_i64().unwrap_or(0);
+    let right = format!("退出码 {code} · {sha} · {}", ago(ended, t));
+    let row = st.row(0, &format!("{} {id}", mark.symbol()), &cmd, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, Some(mark), id));
+    full_if_truncated(h, &row, "命令", &cmd);
+    let secs = ((ended - r["started_at"].as_i64().unwrap_or(ended)) / 1000).max(0);
+    let _ = writeln!(
+        h,
+        "  {}",
+        st.meta(&[
+            scope.clone(),
+            str_of(&r["session"]),
+            format!("{secs} 秒"),
+            if dirty {
+                "工作区有未提交改动"
+            } else {
+                "工作区干净"
+            }
+            .to_string(),
+        ])
+    );
+    let _ = writeln!(h, "  {}", st.dim(&format!("目录 {}", str_of(&r["cwd"]))));
+    let reported = r["evidence"]["reported"].as_bool().unwrap_or(false);
+    if let Some(ev) = r["evidence"].as_object() {
+        let mut parts = vec![format!("证据来源 {}", ev["source"].as_str().unwrap_or(""))];
+        if let Some(w) = ev.get("window").and_then(Value::as_str) {
+            parts.push(format!("时间窗 {w}"));
+        }
+        if reported {
+            parts.push("调用方提交，只能作证据引用，不能满足验收检查".into());
+        }
+        let _ = writeln!(h, "  {}", st.meta(&parts));
+    }
+    if dirty && code == 0 {
+        let _ = writeln!(
+            h,
+            "  {}",
+            st.attention("不能作为完成凭证：先提交并推送，再重新 cadre run")
+        );
+    }
+    let tail = str_of(&r["output_tail"]);
+    let lines: Vec<&str> = tail.trim_end().lines().collect();
+    if !lines.is_empty() {
+        const TAIL: usize = 10;
+        let start = lines.len().saturating_sub(TAIL);
+        let _ = writeln!(h, "\n输出末尾（{} 行）", lines.len() - start);
+        for l in &lines[start..] {
+            let _ = writeln!(h, "  {}", truncate(l, st.width.saturating_sub(2)));
+        }
+    }
+    let mut next = Vec::new();
+    if code == 0 && !dirty && !reported && scope.starts_with("C-") {
+        next.push(format!(
+            "检查都通过后：cadre claim --commitment {scope} --receipt {id}"
+        ));
+    } else if !reported {
+        next.push(format!("重跑：cadre run -- {}", shell_quote(&cmd)));
+    }
+    if !scope.is_empty() {
+        next.push(format!("所属范围：cadre show {scope}"));
+    }
+    next
+}
+
+/// 声明：闸门结论 · 承诺 · sha · 时间；凭证、基线、备注；没过的项。
+fn claim_detail(st: &Style, h: &mut String, l: &Value, id: &str, t: Timestamp) -> Vec<String> {
+    let (mark, verdict) = claim_verdict(l);
+    let commitment = str_of(&l["commitment"]);
+    let right = format!(
+        "sha {} · {}",
+        sha_short(&str_of(&l["sha"])),
+        ago(l["at"].as_i64().unwrap_or(0), t)
+    );
+    let title = format!("{commitment} {verdict}");
+    let row = st.row(0, &format!("{} {id}", mark.symbol()), &title, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, Some(mark), id));
+    let receipts: Vec<String> = l["receipts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(str_of)
+        .collect();
+    let mut meta = vec![
+        str_of(&l["session"]),
+        format!("凭证 {}", receipts.join(" ")),
+    ];
+    if let Some(base) = l["base"].as_str() {
+        meta.push(format!("基线 {}", sha_short(base)));
+    }
+    let _ = writeln!(h, "  {}", st.meta(&meta));
+    labeled(h, "备注", &str_of(&l["notes"]));
+    let failures = l["gate"]["failures"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if !failures.is_empty() {
+        let _ = writeln!(h, "\n没过的项");
+        for f in &failures {
+            let _ = writeln!(h, "  {} {}", st.mark(Mark::Failed), str_of(f));
+        }
+    }
+    let mut next = vec![format!("所属承诺：cadre show {commitment}")];
+    if let Some(r) = receipts.first() {
+        next.push(format!("引用的凭证：cadre show {r}"));
+    }
+    next
+}
+
+/// 决定：选择 · 范围 · 门 · 谁 · 时间；问题、理由、选错的代价。
+fn decision_detail(st: &Style, h: &mut String, d: &Value, id: &str, t: Timestamp) -> Vec<String> {
+    let scope = str_of(&d["scope"]);
+    let choice = str_of(&d["choice"]);
+    let door = match d["door"].as_str() {
+        Some("one_way") => "单向门",
+        _ => "双向门",
+    };
+    let right = format!(
+        "{scope} · {door} · {} · {}",
+        actor_label(&d["by"]),
+        ago(d["at"].as_i64().unwrap_or(0), t)
+    );
+    let row = st.row(0, id, &choice, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, None, id));
+    full_if_truncated(h, &row, "选择", &choice);
+    labeled(h, "问题", &str_of(&d["question"]));
+    labeled(h, "理由", &str_of(&d["rationale"]));
+    labeled(h, "选错的代价", &str_of(&d["cost_if_wrong"]));
+    vec![format!("所属范围：cadre show {scope}")]
+}
+
+/// 消息：正文首行 · 收件范围 · 时间；来自谁、类型、是否已消费、来源可信度；正文全文。
+fn message_detail(st: &Style, h: &mut String, m: &Value, id: &str, t: Timestamp) -> Vec<String> {
+    let to = str_of(&m["to"]);
+    let body = str_of(&m["body"]);
+    let first = body.lines().next().unwrap_or("").to_string();
+    let right = format!("给 {to} · {}", ago(m["at"].as_i64().unwrap_or(0), t));
+    let row = st.row(0, id, &first, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, None, id));
+    let kind = match m["kind"].as_str() {
+        Some("actionable") => "待办",
+        _ => "知会",
+    };
+    let state = if m["consumed"].as_bool().unwrap_or(false) {
+        "已消费"
+    } else {
+        "待处理"
+    };
+    let mut meta = vec![
+        format!("来自 {}", actor_label(&m["from"])),
+        kind.to_string(),
+        state.to_string(),
+    ];
+    if m["taint"]["type"].as_str() == Some("untrusted") {
+        meta.push(format!("不可信，来源 {}", str_of(&m["taint"]["source"])));
+    }
+    let _ = writeln!(h, "  {}", st.meta(&meta));
+    if body.trim() != first.trim() || !row.contains(&first) {
+        let _ = writeln!(h, "\n正文");
+        for l in body.trim_end().lines() {
+            let _ = writeln!(h, "  {l}");
+        }
+    }
+    vec![format!("收件范围：cadre show {to}")]
 }
 
 /// `show <id> --checkpoints` 里取检查点所在的范围：对象自己，或会话的范围。
@@ -1473,6 +1787,12 @@ fn find_other(k: &Kernel, id: &str) -> CliResult<Value> {
             format!("找不到对象 {id}"),
             "用 `cadre status` 看现有对象，或检查 ID 有没有写错",
         ));
+    }
+    // 已消费的消息：从发送事件还原，消费事件决定 consumed。
+    if let Some(sent) = hits.iter().find(|e| e.kind == kinds::MESSAGE_SENT) {
+        let mut m = sent.payload.clone();
+        m["consumed"] = json!(hits.iter().any(|e| e.kind == kinds::MESSAGE_CONSUMED));
+        return Ok(json!({"message": m}));
     }
     Ok(json!({"events": hits}))
 }
@@ -1549,6 +1869,97 @@ mod tests {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(iso_utc(951_782_400_000), "2000-02-29T00:00:00Z");
         assert_eq!(iso_utc(1_781_666_096_000), "2026-06-17T03:14:56Z");
+    }
+
+    /// 目标里一条承诺的 JSON，形状和 overview_data 一致。
+    fn commitment(id: &str, status: &str, title: &str) -> Value {
+        json!({
+            "commitment": {"id": id, "status": status, "title": title},
+            "lease": null,
+            "latest_checkpoint": null,
+        })
+    }
+
+    /// 某个子串在每一行里的显示列（按显示宽度算）。
+    fn column_of(line: &str, needle: &str) -> usize {
+        let at = line
+            .find(needle)
+            .unwrap_or_else(|| panic!("{line} 里没有 {needle}"));
+        crate::style::width(&line[..at])
+    }
+
+    #[test]
+    fn ids_of_different_width_keep_titles_aligned() {
+        let data = json!({
+            "goals": [
+                {"goal": {"id": "G-9", "title": "九号目标", "status": "open"}, "lease": null,
+                 "commitments": [commitment("C-9", "open", "短"), commitment("C-10", "open", "长一点")]},
+                {"goal": {"id": "G-10", "title": "十号目标", "status": "open"}, "lease": null,
+                 "commitments": [commitment("C-100", "verified", "中英 mixed 标题")]},
+                {"goal": {"id": "G-11", "title": "已关闭", "status": "closed"}, "lease": null,
+                 "commitments": []},
+            ],
+            "sessions": [],
+        });
+        let st = Style::plain(80);
+        let h = overview_human(&st, &data, false, false);
+        let lines: Vec<&str> = h.lines().collect();
+        let line = |id: &str| *lines.iter().find(|l| l.contains(id)).unwrap();
+        // 目标一列、承诺一列，各按最宽的 ID 补齐。
+        assert_eq!(
+            column_of(line("G-9"), "九号"),
+            column_of(line("G-10"), "十号"),
+            "{h}"
+        );
+        let c = column_of(line("C-9 "), "短");
+        assert_eq!(c, column_of(line("C-10"), "长一点"), "{h}");
+        assert_eq!(c, column_of(line("C-100"), "中英"), "{h}");
+        // 默认隐藏已关闭，并给出看全部的命令。
+        assert!(!h.contains("G-11"), "{h}");
+        assert!(h.contains("cadre goal list --all"), "{h}");
+        let all = overview_human(&st, &data, false, true);
+        assert!(all.contains("G-11"), "{all}");
+    }
+
+    #[test]
+    fn show_receipts_and_claims_align_their_ids() {
+        let data = json!({
+            "commitment": {"id": "C-1", "status": "active", "title": "t", "goal": "G-1",
+                           "branch": "b", "risk": "low", "acceptance": {"checks": [], "criteria": []}},
+            "lease": null,
+            "checkpoints": [],
+            "receipts": [
+                {"id": "R-9", "cmd": "true", "exit_code": 0, "dirty": false, "ended_at": 0},
+                {"id": "R-10", "cmd": "false", "exit_code": 1, "dirty": false, "ended_at": 0},
+            ],
+            "claims": [],
+        });
+        let h = show_human(&Style::plain(80), &data, "C-1", 0);
+        let lines: Vec<&str> = h.lines().collect();
+        let line = |id: &str| *lines.iter().find(|l| l.contains(id)).unwrap();
+        assert_eq!(
+            column_of(line("R-9"), "true"),
+            column_of(line("R-10"), "false"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn show_receipt_leads_with_conclusion_and_next_step() {
+        let data = json!({"receipt": {
+            "id": "R-3", "session": "S-1", "scope": "C-2", "cmd": "cargo test --workspace",
+            "cwd": "/w", "sha": "0123456789abcdef", "dirty": false, "exit_code": 0,
+            "output_hash": "h", "output_tail": "ok\n", "started_at": 0, "ended_at": 41_000,
+        }});
+        let h = show_human(&Style::plain(80), &data, "R-3", 41_000);
+        let first = h.lines().next().unwrap();
+        assert!(first.starts_with("✓ R-3  cargo test --workspace"), "{h}");
+        assert!(first.ends_with("退出码 0 · sha 0123456789 · 刚刚"), "{h}");
+        assert!(h.contains("41 秒"), "{h}");
+        assert!(
+            h.contains("→ cadre claim --commitment C-2 --receipt R-3"),
+            "{h}"
+        );
     }
 
     #[test]

@@ -49,7 +49,7 @@ $ cadre status
 
 G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
   ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
-       [2m下一步：补端到端测试[0m
+         [2m下一步：补端到端测试[0m
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
 
 [2m另有 1 个已关闭的目标未显示 · cadre status --all[0m
@@ -63,20 +63,32 @@ G-1  旧目标                                                               [2
 
 G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
   ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
-       [2m下一步：补端到端测试[0m
+         [2m下一步：补端到端测试[0m
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
 
 [2m→[0m cadre show C-1  [2m# 看进展[0m
 [exit 0]
 
 $ cadre goal list
+[1;38;5;61mcadre[0m  1 个目标 · 1 进行中 · 1 待开始
+
+G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
+  ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+         [2m下一步：补端到端测试[0m
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
+
+[2m另有 1 个已关闭的目标未显示 · cadre goal list --all[0m
+[2m→[0m cadre show C-1  [2m# 看进展[0m
+[exit 0]
+
+$ cadre goal list --all
 [1;38;5;61mcadre[0m  2 个目标 · 1 进行中 · 1 待开始
 
 G-1  旧目标                                                               [2mclosed[0m
 
 G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
   ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
-       [2m下一步：补端到端测试[0m
+         [2m下一步：补端到端测试[0m
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
 
 [2m→[0m cadre show C-1  [2m# 看进展[0m
@@ -94,6 +106,15 @@ $ cadre claim --commitment C-1 --receipt R-2
 [2m→[0m cadre release --situation <现状> --next <下一步>  [2m# 结束班次[0m
 [exit 0]
 
+$ cadre decide --question 快照用 NO_COLOR 还是 TERM=dumb 关色 --choice 用 NO_COLOR --rationale 社区约定，CLI 都认 --cost 换一个环境变量，重生成快照
+已记录决定 D-1：快照用 NO_COLOR 还是 TERM=dumb 关色 → 用 NO_COLOR
+[exit 0]
+
+$ cadre message C-1 验收前先跑一遍 --json 输出
+第二行补充说明
+已发消息 M-1 给 C-1
+[exit 0]
+
 $ cadre show C-1
 [32m✓[0m [38;5;61mC-1[0m  交接包与闸门给出可直接复制的验收命令         [2mS-1 · epoch 1 · 还剩 20 分钟[0m
   [2mG-2 · cadre/G-2/C-1 · 风险 medium[0m
@@ -105,7 +126,7 @@ $ cadre show C-1
   K-1  下一步：补端到端测试                                           [2mS-1 · 刚刚[0m
 
 凭证
-  [32m✓[0m R-1  test -f ok.txt                                          [2m退出码 0 · 刚刚[0m
+  [33m![0m R-1  test -f ok.txt                                          [2m退出码 0 · 刚刚[0m
   [32m✓[0m R-2  test -f ok.txt                                          [2m退出码 0 · 刚刚[0m
 
 声明
@@ -123,6 +144,80 @@ $ cadre show G-2
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
 
 [2m→[0m cadre show G-2 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show K-1
+[38;5;61mK-1[0m  写好了一半                                                 [2mC-1 · S-1 · 刚刚[0m
+  下一步：补端到端测试
+  [2m信心 medium[0m
+
+[2m→[0m cadre show C-1 --checkpoints  [2m# 同一范围的全部检查点[0m
+[2m→[0m cadre show K-1 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show R-1
+[33m![0m [38;5;61mR-1[0m  test -f ok.txt                           [2m退出码 0 · sha <sha> · 刚刚[0m
+  [2mC-1 · S-1 · 0 秒 · 工作区有未提交改动[0m
+  [2m目录 <tmp>/repo[0m
+  [33m![0m 不能作为完成凭证：先提交并推送，再重新 cadre run
+
+[2m→[0m cadre run -- 'test -f ok.txt'  [2m# 重跑[0m
+[2m→[0m cadre show C-1  [2m# 所属范围[0m
+[2m→[0m cadre show R-1 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show R-2
+[32m✓[0m [38;5;61mR-2[0m  test -f ok.txt                           [2m退出码 0 · sha <sha> · 刚刚[0m
+  [2mC-1 · S-1 · 0 秒 · 工作区干净[0m
+  [2m目录 <tmp>/repo[0m
+
+[2m→[0m cadre claim --commitment C-1 --receipt R-2  [2m# 检查都通过后[0m
+[2m→[0m cadre show C-1  [2m# 所属范围[0m
+[2m→[0m cadre show R-2 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show L-1
+[31m✕[0m [38;5;61mL-1[0m  C-1 闸门未过（2 项）                                [2msha <sha> · 刚刚[0m
+  [2mS-1 · 凭证 R-1[0m
+
+没过的项
+  [31m✕[0m 规则3（干净）：凭证 R-1 是在有未提交改动时跑的。复现：提交并推送改动后 `cadre run -- 'test -f ok.txt'`
+  [31m✕[0m 规则4（检查）：检查 `test -f ok.txt` 没有满足的凭证，没有命令一致的凭证。复现：`cadre run -- 'test -f ok.txt'`
+
+[2m→[0m cadre show C-1  [2m# 所属承诺[0m
+[2m→[0m cadre show R-1  [2m# 引用的凭证[0m
+[2m→[0m cadre show L-1 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show L-2
+[32m✓[0m [38;5;61mL-2[0m  C-1 闸门通过                                        [2msha <sha> · 刚刚[0m
+  [2mS-1 · 凭证 R-2[0m
+
+[2m→[0m cadre show C-1  [2m# 所属承诺[0m
+[2m→[0m cadre show R-2  [2m# 引用的凭证[0m
+[2m→[0m cadre show L-2 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show D-1
+[38;5;61mD-1[0m  用 NO_COLOR                                       [2mC-1 · 双向门 · S-1 · 刚刚[0m
+  问题：快照用 NO_COLOR 还是 TERM=dumb 关色
+  理由：社区约定，CLI 都认
+  选错的代价：换一个环境变量，重生成快照
+
+[2m→[0m cadre show C-1  [2m# 所属范围[0m
+[2m→[0m cadre show D-1 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show M-1
+[38;5;61mM-1[0m  验收前先跑一遍 --json 输出                                    [2m给 C-1 · 刚刚[0m
+  [2m来自 Principal · 待办 · 待处理[0m
+
+正文
+  验收前先跑一遍 --json 输出
+  第二行补充说明
+
+[2m→[0m cadre show C-1  [2m# 收件范围[0m
+[2m→[0m cadre show M-1 --json  [2m# 完整字段[0m
 [exit 0]
 
 $ cadre show D-9
@@ -146,7 +241,7 @@ $ cadre describe
       [2m新建目标（Principal）[0m
   cadre goal close <G-n> [--reason R] [--force]
       [2m关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭[0m
-  cadre goal list | cadre status
+  cadre goal list [--all] | cadre status [--all]
       [2m目标、承诺、租约、运行中的会话[0m
   cadre commit new --goal G --title T [--check "<cmd>"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]
       [2m新建承诺；有令牌时以会话身份，否则以 Principal[0m

@@ -49,7 +49,7 @@ cadre  1 个目标 · 1 进行中 · 1 待开始 · 1 个会话运行中
 
 G-2  修掉第一次自用暴露的摩擦                                               open
   ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
-       下一步：补端到端测试
+         下一步：补端到端测试
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
 
 另有 1 个已关闭的目标未显示 · cadre status --all
@@ -63,20 +63,32 @@ G-1  旧目标                                                               clo
 
 G-2  修掉第一次自用暴露的摩擦                                               open
   ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
-       下一步：补端到端测试
+         下一步：补端到端测试
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
 
 → cadre show C-1  # 看进展
 [exit 0]
 
 $ cadre goal list
+cadre  1 个目标 · 1 进行中 · 1 待开始
+
+G-2  修掉第一次自用暴露的摩擦                                               open
+  ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
+         下一步：补端到端测试
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
+
+另有 1 个已关闭的目标未显示 · cadre goal list --all
+→ cadre show C-1  # 看进展
+[exit 0]
+
+$ cadre goal list --all
 cadre  2 个目标 · 1 进行中 · 1 待开始
 
 G-1  旧目标                                                               closed
 
 G-2  修掉第一次自用暴露的摩擦                                               open
   ● C-1  交接包与闸门给出可直接复制的验收命令       S-1 · epoch 1 · 还剩 20 分钟
-       下一步：补端到端测试
+         下一步：补端到端测试
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
 
 → cadre show C-1  # 看进展
@@ -94,6 +106,15 @@ $ cadre claim --commitment C-1 --receipt R-2
 → cadre release --situation <现状> --next <下一步>  # 结束班次
 [exit 0]
 
+$ cadre decide --question 快照用 NO_COLOR 还是 TERM=dumb 关色 --choice 用 NO_COLOR --rationale 社区约定，CLI 都认 --cost 换一个环境变量，重生成快照
+已记录决定 D-1：快照用 NO_COLOR 还是 TERM=dumb 关色 → 用 NO_COLOR
+[exit 0]
+
+$ cadre message C-1 验收前先跑一遍 --json 输出
+第二行补充说明
+已发消息 M-1 给 C-1
+[exit 0]
+
 $ cadre show C-1
 ✓ C-1  交接包与闸门给出可直接复制的验收命令         S-1 · epoch 1 · 还剩 20 分钟
   G-2 · cadre/G-2/C-1 · 风险 medium
@@ -105,7 +126,7 @@ $ cadre show C-1
   K-1  下一步：补端到端测试                                           S-1 · 刚刚
 
 凭证
-  ✓ R-1  test -f ok.txt                                          退出码 0 · 刚刚
+  ! R-1  test -f ok.txt                                          退出码 0 · 刚刚
   ✓ R-2  test -f ok.txt                                          退出码 0 · 刚刚
 
 声明
@@ -123,6 +144,80 @@ G-2  修掉第一次自用暴露的摩擦                                       
   ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  待开始
 
 → cadre show G-2 --json  # 完整字段
+[exit 0]
+
+$ cadre show K-1
+K-1  写好了一半                                                 C-1 · S-1 · 刚刚
+  下一步：补端到端测试
+  信心 medium
+
+→ cadre show C-1 --checkpoints  # 同一范围的全部检查点
+→ cadre show K-1 --json  # 完整字段
+[exit 0]
+
+$ cadre show R-1
+! R-1  test -f ok.txt                           退出码 0 · sha <sha> · 刚刚
+  C-1 · S-1 · 0 秒 · 工作区有未提交改动
+  目录 <tmp>/repo
+  ! 不能作为完成凭证：先提交并推送，再重新 cadre run
+
+→ cadre run -- 'test -f ok.txt'  # 重跑
+→ cadre show C-1  # 所属范围
+→ cadre show R-1 --json  # 完整字段
+[exit 0]
+
+$ cadre show R-2
+✓ R-2  test -f ok.txt                           退出码 0 · sha <sha> · 刚刚
+  C-1 · S-1 · 0 秒 · 工作区干净
+  目录 <tmp>/repo
+
+→ cadre claim --commitment C-1 --receipt R-2  # 检查都通过后
+→ cadre show C-1  # 所属范围
+→ cadre show R-2 --json  # 完整字段
+[exit 0]
+
+$ cadre show L-1
+✕ L-1  C-1 闸门未过（2 项）                                sha <sha> · 刚刚
+  S-1 · 凭证 R-1
+
+没过的项
+  ✕ 规则3（干净）：凭证 R-1 是在有未提交改动时跑的。复现：提交并推送改动后 `cadre run -- 'test -f ok.txt'`
+  ✕ 规则4（检查）：检查 `test -f ok.txt` 没有满足的凭证，没有命令一致的凭证。复现：`cadre run -- 'test -f ok.txt'`
+
+→ cadre show C-1  # 所属承诺
+→ cadre show R-1  # 引用的凭证
+→ cadre show L-1 --json  # 完整字段
+[exit 0]
+
+$ cadre show L-2
+✓ L-2  C-1 闸门通过                                        sha <sha> · 刚刚
+  S-1 · 凭证 R-2
+
+→ cadre show C-1  # 所属承诺
+→ cadre show R-2  # 引用的凭证
+→ cadre show L-2 --json  # 完整字段
+[exit 0]
+
+$ cadre show D-1
+D-1  用 NO_COLOR                                       C-1 · 双向门 · S-1 · 刚刚
+  问题：快照用 NO_COLOR 还是 TERM=dumb 关色
+  理由：社区约定，CLI 都认
+  选错的代价：换一个环境变量，重生成快照
+
+→ cadre show C-1  # 所属范围
+→ cadre show D-1 --json  # 完整字段
+[exit 0]
+
+$ cadre show M-1
+M-1  验收前先跑一遍 --json 输出                                    给 C-1 · 刚刚
+  来自 Principal · 待办 · 待处理
+
+正文
+  验收前先跑一遍 --json 输出
+  第二行补充说明
+
+→ cadre show C-1  # 收件范围
+→ cadre show M-1 --json  # 完整字段
 [exit 0]
 
 $ cadre show D-9
@@ -146,7 +241,7 @@ cadre  组织协议 v1 · realm personal · <tmp>/ledger.db
       新建目标（Principal）
   cadre goal close <G-n> [--reason R] [--force]
       关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭
-  cadre goal list | cadre status
+  cadre goal list [--all] | cadre status [--all]
       目标、承诺、租约、运行中的会话
   cadre commit new --goal G --title T [--check "<cmd>"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]
       新建承诺；有令牌时以会话身份，否则以 Principal
