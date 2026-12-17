@@ -112,6 +112,7 @@ dependencies = [
  "blake3",
  "cadre-kernel",
  "cadre-packet",
+ "cadre-plugin",
  "cadre-runner",
  "cadre-types",
  "clap",

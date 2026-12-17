@@ -82,6 +82,10 @@ pub enum Cmd {
     Verify,
     /// 调度循环：给可派工的承诺开班次
     Serve(ServeArgs),
+    /// 负责人批准一个待拍板的副作用（例如 git.merge），批准后由 serve 执行
+    Approve(ResolveArgs),
+    /// 负责人拒绝一个待拍板的副作用，不执行
+    Reject(RejectArgs),
     /// stdio MCP 服务（令牌来自环境变量 CADRE_SESSION_TOKEN）
     Mcp,
 }
@@ -312,6 +316,27 @@ pub struct ServeArgs {
     /// 只跑一轮就退出
     #[arg(long)]
     pub once: bool,
+    /// 插件配置文件；默认账本旁的 plugins.toml，不存在就不启插件
+    #[arg(long, value_name = "文件")]
+    pub plugins: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct ResolveArgs {
+    #[arg(value_name = "E-n")]
+    pub effect: String,
+    /// 备注
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct RejectArgs {
+    #[arg(value_name = "E-n")]
+    pub effect: String,
+    /// 拒绝理由
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]

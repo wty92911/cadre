@@ -72,7 +72,14 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "查看任意对象或它的事件",
     ),
     ("cadre tick | cadre verify", "手动 tick；校验哈希链"),
-    ("cadre serve [--runner claude-code] [--once]", "调度循环"),
+    (
+        "cadre serve [--runner claude-code] [--plugins <文件>] [--once]",
+        "调度循环：派工，并按插件配置轮询、开变更请求、执行已批准的副作用",
+    ),
+    (
+        "cadre approve <E-n> [--note N] | cadre reject <E-n> [--reason R]",
+        "负责人批准或拒绝待拍板的副作用",
+    ),
     ("cadre mcp", "stdio MCP 服务"),
 ];
 
@@ -644,7 +651,8 @@ fn overview_data(k: &Kernel) -> CliResult<Value> {
         goals.push(json!({"goal": g, "lease": lease_json(&lease), "commitments": cs}));
     }
     let sessions = k.running_sessions()?;
-    Ok(json!({"goals": goals, "sessions": sessions}))
+    let awaiting = k.awaiting_effects()?;
+    Ok(json!({"goals": goals, "sessions": sessions, "awaiting": awaiting}))
 }
 
 /// 承诺状态对应的记号。
@@ -816,6 +824,17 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     };
     if let Some(n) = next {
         tail.push(st.next(&n));
+    }
+    // 需要你的事放最后，一件一行。
+    for e in data["awaiting"].as_array().into_iter().flatten() {
+        let id = str_of(&e["record"]["id"]);
+        tail.push(st.attention(&format!(
+            "{} 等你拍板：{} 申请 {}（{}）· cadre show {id}",
+            id,
+            str_of(&e["record"]["scope"]),
+            str_of(&e["record"]["request"]["kind"]),
+            e["record"]["request"]["target"].as_str().unwrap_or("无目标"),
+        )));
     }
     if !tail.is_empty() {
         let _ = writeln!(h);
@@ -1175,6 +1194,7 @@ pub fn show(ctx: &Ctx, i: ShowIn) -> CliResult<Reply> {
         }
         "C" => json!({
             "commitment": k.commitment(&id)?,
+            "change_ref": k.change_ref(&id)?,
             "lease": lease_json(&k.lease(&id)?),
             "checkpoints": k.checkpoints(&id, 3)?,
             "receipts": k.receipts_of(&id)?,
@@ -1188,6 +1208,7 @@ pub fn show(ctx: &Ctx, i: ShowIn) -> CliResult<Reply> {
             json!({"session": s, "lease": lease_json(&lease)})
         }
         "K" | "R" | "L" | "M" | "D" => find_other(&k, &id)?,
+        "E" => json!({ "effect": k.effect(&id)? }),
         _ => {
             return Err(CliError::invalid(
                 format!("不认识的 ID：{id}"),
@@ -1263,6 +1284,8 @@ fn show_human(st: &Style, data: &Value, id: &str, t: Timestamp) -> String {
         next = decision_detail(st, &mut h, d, id, t);
     } else if let Some(m) = data.get("message").filter(|v| v.is_object()) {
         next = message_detail(st, &mut h, m, id, t);
+    } else if let Some(e) = data.get("effect").filter(|v| v.is_object()) {
+        next = effect_detail(st, &mut h, e, id);
     } else {
         // 只在事件里找到的对象：列出这些事件。
         let _ = writeln!(h, "{}", st.focus(id));
@@ -1685,6 +1708,94 @@ fn decision_detail(st: &Style, h: &mut String, d: &Value, id: &str, t: Timestamp
     labeled(h, "理由", &str_of(&d["rationale"]));
     labeled(h, "选错的代价", &str_of(&d["cost_if_wrong"]));
     vec![format!("所属范围：cadre show {scope}")]
+}
+
+/// 副作用：种类 · 范围 · 状态；门级和来源、目标、参数；待拍板时给出选项和推荐。
+fn effect_detail(st: &Style, h: &mut String, e: &Value, id: &str) -> Vec<String> {
+    let r = &e["record"];
+    let scope = str_of(&r["scope"]);
+    let kind = str_of(&r["request"]["kind"]);
+    let status = str_of(&e["status"]);
+    let mark = match status.as_str() {
+        "awaiting_principal" => Mark::Attention,
+        "denied" | "rejected" | "failed" => Mark::Failed,
+        "executed" | "observed" => Mark::Verified,
+        _ => Mark::Active,
+    };
+    let lead = format!("{} {id}", mark.symbol());
+    let right = format!("{scope} · {} · {status}", str_of(&r["request"]["plugin"]));
+    let row = st.row(0, &lead, &kind, &right);
+    let _ = writeln!(h, "{}", paint_lead(st, &row, Some(mark), id));
+    labeled(
+        h,
+        "门级",
+        &format!("{}（{}）", str_of(&r["gate"]), str_of(&r["gate_source"])),
+    );
+    labeled(h, "目标", r["request"]["target"].as_str().unwrap_or("无"));
+    labeled(h, "参数", &r["request"]["params"].to_string());
+    if let Some(ext) = e["outcome"]["external_ref"].as_str() {
+        labeled(h, "结果", ext);
+    }
+    if status == "awaiting_principal" {
+        let _ = writeln!(h);
+        let _ = writeln!(h, "{}", st.attention("等你拍板，二选一："));
+        let _ = writeln!(
+            h,
+            "  批准：cadre approve {id}  · 下一轮 serve 由插件执行并记账"
+        );
+        let _ = writeln!(h, "  拒绝：cadre reject {id} --reason <理由>  · 不执行");
+        let rec = if kind == "git.merge" {
+            format!(
+                "推荐批准：{scope} 已过闸门；批准前先看变更请求上的评审和检查（cadre show {scope} --events）"
+            )
+        } else {
+            format!("推荐先看 {scope} 的证据再决定：cadre show {scope}")
+        };
+        let _ = writeln!(h, "  {}", st.dim(&rec));
+        return vec![
+            format!("cadre approve {id}"),
+            format!("所属范围：cadre show {scope}"),
+        ];
+    }
+    vec![format!("所属范围：cadre show {scope}")]
+}
+
+/// 负责人批准或拒绝待拍板的副作用。会话（带令牌）不能拍板：这是负责人的权力。
+pub fn effect_resolve(
+    ctx: &Ctx,
+    id: &str,
+    approve: bool,
+    note: Option<String>,
+) -> CliResult<Reply> {
+    if ctx.token.is_some() {
+        return Err(CliError::new(
+            "FORBIDDEN",
+            "会话不能批准或拒绝副作用",
+            "这是负责人的事；在没有 CADRE_SESSION_TOKEN 的终端里运行，或用 cadre escalate/message 请负责人拍板",
+        ));
+    }
+    let k = ctx.kernel()?;
+    let id = id.trim();
+    let st = if approve {
+        k.approve_effect(id, note.as_deref())?
+    } else {
+        k.reject_effect(id, note.as_deref())?
+    };
+    let human = if approve {
+        format!(
+            "{} {id} 已批准：{}，下一轮 cadre serve 由插件 {} 执行，结果落账",
+            Style::stdout().mark(Mark::Verified),
+            st.record.request.kind.as_str(),
+            st.record.request.plugin
+        )
+    } else {
+        format!(
+            "{} {id} 已拒绝：{} 不会执行",
+            Style::stdout().mark(Mark::Failed),
+            st.record.request.kind.as_str()
+        )
+    };
+    Ok(Reply::new(json!({ "effect": st }), human))
 }
 
 /// 消息：正文首行 · 收件范围 · 时间；来自谁、类型、是否已消费、来源可信度；正文全文。
