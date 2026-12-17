@@ -118,7 +118,7 @@ attests_principal = true
 | `change.open` | `params.branch`（源分支，填进 PR 的 `head`）、`title`，可选 `base`、`body`、`draft` | 基线没给时先取 `--base`，再取 `GET /repos/{repo}` 的 `default_branch`；然后 `POST /repos/{repo}/pulls` | PR 链接 | PR 存在 |
 | `change.comment` | `target` PR，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 `…#issuecomment-<ID>` | 评论存在 |
 | `change.label` | `target` PR，`params.labels`、`params.reviewers`（至少一个）| `POST …/issues/{n}/labels`、`POST …/pulls/{n}/requested_reviewers` | `…/pull/<n>#labels=a,b` | 标签都在 |
-| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.base`（目标基线）、`params.method`（`merge` / `squash` / `rebase`）| 先 `GET /repos/{repo}/pulls/{n}`：head 不是 `sha` 报 `head_mismatch`、基线不是 `base` 报 `base_mismatch`，都不发合并请求；一致再 `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`，响应要写明 `merged: true` 才算成功。409 报 `head_mismatch`；5xx / 传输失败先再读 PR：编号、head、基线都和申请一致且 `merged: true` 才按成功返回，一致且 `merged: false` 报 `not_applied`，读不到、缺字段或不一致报 `unknown`（`data.observed` 带读到的字段）| `…/pull/<n>#merged` | 已合并 |
+| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.base`（目标基线）、`params.method`（`merge` / `squash` / `rebase`）| 先 `GET /repos/{repo}/pulls/{n}`：head 不是 `sha` 报 `head_mismatch`、基线不是 `base` 报 `base_mismatch`，都不发合并请求；一致再 `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`，响应要写明 `merged: true` 才算成功。409 报 `head_mismatch`；5xx / 传输失败先再读 PR：编号、head、基线都和申请一致且 `merged: true` 才按成功返回，一致且 `merged: false` 报 `not_applied`，读不到、缺字段或不一致报 `unknown`（`data.observed` 带读到的字段）| `…/pull/<n>#merged` | 已合并；`detail` 带读到的 `change`（基线仓库#编号）、`head_sha`、`base`，内核逐项对照申请绑定值，对不上不算确认（审计 006 H3）|
 | `issue.comment` | `target` Issue，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 | 评论存在 |
 
 **`base` 分两层。** 插件接口按协议 §8 的中性参数实现，`base` 在两种副作用里都是可选的；经内核走的路径更严：

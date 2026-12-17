@@ -124,6 +124,17 @@ fn round_one(
         .filter(|e| e.record.request.plugin == id)
         .collect();
     for st in mine.iter().filter(|e| e.status == EffectStatus::Approved) {
+        // 冻结待核对的合并不执行，也不当成执行失败（审计 006 G2）：冻结和路由同一事务落账，
+        // 本轮执行阶段之前就生效。
+        if let Some(why) = kernel.effect_frozen(&st.record.id)? {
+            logs.push(format!(
+                "! {} {} 冻结待核对，没有执行：{why}。核对后 cadre approve {} 解除",
+                st.record.id,
+                st.record.request.kind.as_str(),
+                st.record.scope
+            ));
+            continue;
+        }
         let was_verified = kernel
             .commitment(&st.record.scope)
             .is_ok_and(|c| c.status == CommitmentStatus::Verified);
@@ -199,16 +210,22 @@ fn round_one(
         .filter(|e| e.record.request.plugin == id && e.status == EffectStatus::Executed)
         .filter(|e| e.outcome.as_ref().is_some_and(|o| o.external_ref.is_some()))
     {
+        let seen = observe_unrouted(kernel, &st.record.id)?;
         match host.observe(kernel, &st.record.id) {
             Ok(o) if o.status == EffectStatus::Observed => {
                 logs.push(format!("{} 已确认生效", st.record.id));
             }
-            Ok(_) => {}
+            // 合并的观察对不上绑定值（审计 006 H3）：不算确认，新记的未路由本轮打印。
+            Ok(_) => {
+                for u in observe_unrouted(kernel, &st.record.id)?.split_off(seen.len()) {
+                    logs.push(unrouted_line(&u));
+                }
+            }
             // 观察出错落账可查（审计 005 E3）；同一副作用同一原因只记一次、只打印一次。
             Err(e) => {
                 if kernel.record_observe_error(&id, &st.record.id, &e.message)? {
                     logs.push(format!(
-                        "! {} 查询是否生效出错（下一轮重试）：{}",
+                        "! 未路由：{} 查询是否生效出错（下一轮重试）：{}",
                         st.record.id, e.message
                     ));
                 }
@@ -216,6 +233,16 @@ fn round_one(
         }
     }
     Ok(None)
+}
+
+/// 副作用 `effect` 观察阶段落的未路由记录，按落账顺序。
+fn observe_unrouted(kernel: &Kernel, effect: &str) -> Result<Vec<UnroutedRecord>> {
+    Ok(kernel
+        .unrouted(None)?
+        .into_iter()
+        .map(|(_, u)| u)
+        .filter(|u| u.stage == UNROUTED_STAGE_OBSERVE && u.event_id == effect)
+        .collect())
 }
 
 /// 一条未路由记录给值守人看的一行（审计 005 E3）。
@@ -231,8 +258,9 @@ pub fn unrouted_line(u: &UnroutedRecord) -> String {
     } else {
         format!("；候选 {}", u.candidates.join("、"))
     };
+    // 和 status 的汇总行一样以"! 未路由"开头（审计 006 H4），值守人按前缀过滤。
     format!(
-        "! 插件 {} 的 {} {}{} 没有处理：{}{}",
+        "! 未路由：插件 {} 的 {} {}{} 没有处理：{}{}",
         u.source, u.kind, u.event_id, what, u.reason, candidates
     )
 }
