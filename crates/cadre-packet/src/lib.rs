@@ -64,6 +64,9 @@ struct Item {
     id: Option<Id>,
     /// 围栏的反引号个数；块被截半时要补上收尾围栏。
     fence: Option<usize>,
+    /// 开围栏行（含行尾换行）结束处的字符偏移。截断点没越过它，就说明开围栏还没完整
+    /// 出现，此时不能补收尾围栏（会变成孤立的开围栏），整块丢掉。
+    body_start: usize,
 }
 
 impl Item {
@@ -72,6 +75,7 @@ impl Item {
             text: text.into(),
             id: None,
             fence: None,
+            body_start: 0,
         }
     }
 }
@@ -134,8 +138,11 @@ fn fit(name: &str, items: Vec<Item>, limit: Option<usize>, expand: &str) -> Buil
     let keep = limit_chars.saturating_sub(fixed);
 
     let ids = all_ids(&|_, end| end <= keep);
-    // 被截在中间的那一块，如果带围栏就补上收尾围栏。
+    // 被截在中间的那一块，如果带围栏：开围栏已完整出现就补上收尾围栏；
+    // 截在开围栏行之前或之中，就整块丢掉，既不留半截开围栏，也不补孤立的收尾围栏。
     let mut closer = String::new();
+    let mut keep = keep;
+    let mut dropped = false;
     let mut pos = 0;
     for item in &items {
         let end = pos + item.text.chars().count();
@@ -143,11 +150,20 @@ fn fit(name: &str, items: Vec<Item>, limit: Option<usize>, expand: &str) -> Buil
             && keep < end
             && let Some(f) = item.fence
         {
-            closer = format!("\n{}", "`".repeat(f));
+            if keep >= pos + item.body_start {
+                closer = format!("\n{}", "`".repeat(f));
+            } else {
+                keep = pos;
+                dropped = true;
+            }
+            break;
         }
         pos = end + SEP.chars().count();
     }
-    let cut: String = body.chars().take(keep).collect();
+    let mut cut: String = body.chars().take(keep).collect();
+    if dropped {
+        cut.truncate(cut.trim_end().len());
+    }
     let mut content = head;
     content.push_str(SEP);
     if !cut.is_empty() {
@@ -459,6 +475,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
             ),
             id: Some(m.id.clone()),
             fence: None,
+            body_start: 0,
         });
     }
     if !fyi.is_empty() {
@@ -475,6 +492,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
             ),
             id: Some(m.id.clone()),
             fence: None,
+            body_start: 0,
         });
     }
     if pending_items.is_empty() {
@@ -566,14 +584,17 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
         };
         let f = fence_for(&m.body);
         let fence = "`".repeat(f);
+        // 开围栏行是 info string：CommonMark 不允许其中出现反引号，否则这行不再是围栏，
+        // 正文会变成普通 Markdown。来源是外部写的，所以把反引号换掉。
+        let source = one_line(source).replace('`', "'");
+        let head = format!(
+            "{}（{}）\n{fence}untrusted source={source}\n",
+            m.id,
+            fmt_ts(m.at)
+        );
         untrusted_items.push(Item {
-            text: format!(
-                "{}（{}）\n{fence}untrusted source={}\n{}\n{fence}",
-                m.id,
-                fmt_ts(m.at),
-                one_line(source),
-                m.body
-            ),
+            body_start: head.chars().count(),
+            text: format!("{head}{}\n{fence}", m.body),
             id: Some(m.id.clone()),
             fence: Some(f),
         });

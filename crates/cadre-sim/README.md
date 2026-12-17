@@ -24,6 +24,4 @@ cargo test -p cadre-sim -- --ignored
 | 测试 | 期望 | 当前结果 |
 |---|---|---|
 | `replay_must_not_report_another_commitment_as_passed` | 两个承诺的声明不能互相冒用成功结果 | C-2 无凭证复用 C-1 的键时得到 C-1 的成功声明。C-2 仍是 active。这符合 M0 全局键重放规则，但只看 passed 的调用方会误判 |
-| `injector_backtick_in_source` | 来源字段不能破坏 Markdown 围栏 | 来源含反引号时，开围栏的说明字符串无效，正文可成为普通标题 |
-| `truncation_before_opener_must_not_add_a_closer` | 消息开围栏还没有输出时不应补围栏 | 在消息头部截断会产生孤立围栏，把后面的展开提示包进代码块 |
 | `hash_chain_rejects_schema_overflow` | 非法 schema 应使校验失败 | 数据库中 schema 加 65536 后转为 u16 丢失高位，verify_chain 仍通过。常规 payload 篡改能检出并定位 |
