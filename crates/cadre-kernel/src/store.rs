@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_idem ON events(idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind);
+CREATE INDEX IF NOT EXISTS events_external ON events(
+    json_extract(payload, '$.source'), json_extract(payload, '$.id')
+) WHERE kind = 'external.observed';
 
 CREATE TABLE IF NOT EXISTS goals (
     id TEXT PRIMARY KEY, num INTEGER NOT NULL, parent TEXT, status TEXT NOT NULL, data TEXT NOT NULL
@@ -180,6 +183,9 @@ fn new_ulid(now: Timestamp) -> Result<String> {
 
 // ------------------------------------------------------------------ 事件
 
+/// 内核保留的幂等键前缀：旧账本里外部事件用过 `external:<插件>:<事件 ID>`，调用方不能再用。
+pub(crate) const RESERVED_KEY_PREFIX: &str = "external:";
+
 /// payload 里记录请求指纹的字段名。
 pub(crate) const REQUEST_HASH: &str = "request_hash";
 
@@ -202,6 +208,12 @@ impl Keyed {
         let Some(key) = opts.idempotency_key.clone() else {
             return Ok(Self::none());
         };
+        if key.starts_with(RESERVED_KEY_PREFIX) {
+            return Err(crate::invalid(
+                format!("幂等键 {key} 用了内核保留的前缀 {RESERVED_KEY_PREFIX}"),
+                "换一个不以 external: 开头的幂等键（外部事件的去重键由内核管理）",
+            ));
+        }
         let body = to_json(&(kind, scope, input))?;
         Ok(Self {
             key: Some(key),

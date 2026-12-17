@@ -471,6 +471,25 @@ pub(crate) fn idempotent_event(
     row.map(|(k, p)| Ok((k, parse(&p)?))).transpose()
 }
 
+/// 某插件某事件 ID 已经落账的 `external.observed` 的事件类型。结构化去重键，和幂等键无关。
+pub(crate) fn observed_external_kind(
+    conn: &Connection,
+    plugin: &str,
+    event_id: &str,
+) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT json_extract(payload, '$.type') FROM events
+         WHERE kind = 'external.observed'
+           AND json_extract(payload, '$.source') = ?1
+           AND json_extract(payload, '$.id') = ?2
+         ORDER BY pos LIMIT 1",
+        [plugin, event_id],
+        |r| r.get(0),
+    )
+    .optional()
+    .st()
+}
+
 /// 当前最大事件位置（tick 游标用）。
 pub(crate) fn max_event_pos(conn: &Connection) -> Result<i64> {
     conn.query_row("SELECT COALESCE(MAX(pos), 0) FROM events", [], |r| r.get(0))

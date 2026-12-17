@@ -249,6 +249,20 @@ pub struct EffectObservation {
     pub detail: serde_json::Value,
 }
 
+/// realm 给一个插件登记的身份与信任。由内核配置固定，不来自插件自报（协议 §8）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PluginTrust {
+    /// 插件 ID。`plugin.describe` 返回的 ID 必须和它一致。
+    pub plugin: String,
+    /// 负责人在这个平台上的账号。
+    #[serde(default)]
+    pub principals: Vec<String>,
+    /// 这个插件报的账号来自平台认证、能证明是谁做的（可证明账号）。
+    /// 只有为 true 时，负责人账号的事件才可信；默认 false：账号名只是插件自报。
+    #[serde(default)]
+    pub attests_principal: bool,
+}
+
 /// `plugin.describe` 的结果。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginDescription {

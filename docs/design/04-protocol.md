@@ -242,13 +242,22 @@ spec 包括：
 
 插件拿到的凭据由内核按 realm 发放，会话里拿不到。插件不能直接写账本：它返回的事件由内核加上 `taint`、来源和时间后再落账。
 
+身份与环境：
+
+- 插件进程启动时清空继承的环境变量，只拿到内核按 realm 发放的那几个（凭据、配置路径等）。宿主的其他变量一概不传。
+- 插件 ID 由内核配置固定（realm 里登记的那个），不信插件自报。`plugin.describe` 返回的 `id` 和配置不一致就拒绝启动；落账、游标、副作用归属一律用配置的 ID。
+
 线上格式：一行一条 JSON-RPC 2.0 消息。没有 `id` 的消息是通知；宿主在等响应时收下 `watch.event` 通知，下次轮询时一并落账，不认识的通知忽略。实现在 `crates/cadre-plugin`，类型在 `cadre-types` 的 `plugin` 模块。
 
 落账约定（M1）：
 
 - 外部事件落成 `external.observed`，写入者是 `watcher(插件 ID)`，payload 是插件事件加上 `source`、`by_principal`、`observed_at`（内核时间）。
-- 是不是 Principal 由内核按配置的平台账号判定，不信插件自报；账号不在其中的事件一律 `untrusted(plugin:<ID>)`。插件报来的 `principal.acted` 若账号不是 Principal，整批拒收。
-- 去重靠幂等键 `external:<插件>:<事件 ID>`：游标丢了重拉也不会重复落账。游标和事件在同一事务里更新。
+- 是不是 Principal 由内核判定，不信插件自报。账号名是插件给的，插件也可能被注入或写错，所以默认**任何插件事件都不可信**：`by_principal = false`，`untrusted(plugin:<ID>)`，即使账号名和负责人一样。只有 realm 把这个插件配置为**可证明账号**（`attests_principal`：插件的账号来自平台认证，例如平台 API 返回的作者，而不是正文里抄的名字），且账号在负责人账号列表里，事件才记为 `by_principal = true`、`trusted`。可信的 `principal.acted` 只能这样产生；普通插件报来的 `principal.acted` 照样落账，但不可信，下游（ALN-5 关闭待拍板项等）不得据此动作。插件报来的 `principal.acted` 若账号根本不是负责人，整批拒收。
+- 去重键是结构化的 `(source, 事件 ID)`，查的是 `external.observed` 事件本身，和会话写入用的幂等键不在一个空间：会话不能占用外部事件的键。幂等键前缀 `external:` 保留给内核，调用方传这种键直接拒绝。同一 `(source, 事件 ID)` 再来一次：类型相同就跳过；类型不同算冲突，整批回滚并报错，游标不动。
+- 插件主动推的 `watch.event` 先留在宿主手里，和下一次轮询的结果一起落账；**落账事务提交成功后才确认**（从宿主缓冲里移除）。落账失败（比如范围写错）就留着，下次重试还在。
+- 游标只能前进：宿主把发起轮询时读到的游标一起交给内核，内核在同一事务里比较，当前游标已经被别的轮询改过就整批回滚并报错（比较后再写）。游标和事件在同一事务里更新。
+- 副作用目标要核对归属。带目标（`target`）的副作用，只有目标是下面两种之一才按默认门级走：同一插件在本范围或其上级目标里执行过的副作用返回的 `external_ref`（cadre 自己创建的），或同一插件在本范围或其上级目标里落过账的外部事件的 `external_ref`（范围内登记过的）。归属未知一律升为 `ask`，`gate_source` 记 `ownership-unknown`；`deny` 不变。
+- `effect.observe` 只能由执行该副作用的插件、在 `executed` 之后调用；别的插件的宿主拿不到外部引用，内核也拒绝记它的观察。`effect.executed`、`effect.failed`、`effect.observed` 的 payload 里有插件返回的 `detail` 和错误文本，事件标 `untrusted(plugin:<ID>)`；状态迁移本身由内核按事件种类推出。
 - 副作用编号用 `E-` 前缀。守门先查下表的静态默认门级（Cedar 落地后替换）：`act` / `act_and_log` 才调用 `effect.execute`；`ask` 只落 `effect.requested` 和 `decision.escalated`（待拍板），不执行；`deny` 只落请求。内核拒绝给没过门或已经执行过的副作用记 `effect.executed`。
 
 ### 中性事件

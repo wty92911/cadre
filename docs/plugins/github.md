@@ -24,7 +24,7 @@ GITHUB_TOKEN=… cadre-plugin-github --repo owner/name --principal <负责人账
 
 环境变量 `CADRE_GITHUB_REPLAY=<文件>` 让插件不走网络，按顺序回放录制的响应，仅供测试。
 
-realm 配置示例。内核侧的插件配置格式还没落地，下面是示意：宿主需要知道命令、参数、要发的凭据和负责人账号，对应 `PluginHost::start` 的参数。
+realm 配置示例。内核侧的插件配置格式还没落地，下面是示意：宿主需要知道命令、参数、要发的凭据、负责人账号和是否可证明账号，对应 `PluginConfig`。插件进程只拿到这里发的环境变量；`id` 由配置固定，插件自报的不算。GitHub 事件的作者来自 API 认证，可以配置为可证明账号，负责人账号的事件因此可信；不配就一律不可信（协议 §8）。
 
 ```toml
 [[plugins]]
@@ -33,6 +33,7 @@ command = "cadre-plugin-github"
 args = ["--repo", "owner/name", "--principal", "my-login"]
 credentials = ["GITHUB_TOKEN"]
 principals = ["my-login"]
+attests_principal = true
 ```
 
 ## 令牌权限

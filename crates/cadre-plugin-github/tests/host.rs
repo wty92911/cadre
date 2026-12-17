@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cadre_kernel::Kernel;
-use cadre_plugin::PluginHost;
+use cadre_plugin::{PluginConfig, PluginHost};
 use cadre_types::*;
 use serde_json::json;
 
@@ -14,12 +14,17 @@ fn host(fixture: &str) -> PluginHost {
         ("CADRE_GITHUB_REPLAY".to_string(), path),
     ];
     let args = ["--repo", "acme/widgets", "--principal", "owner"].map(String::from);
-    PluginHost::start(
-        env!("CARGO_BIN_EXE_cadre-plugin-github"),
-        &args,
-        &env,
-        vec!["owner".into()],
-    )
+    // GitHub 的作者账号来自平台 API 认证，配置为可证明账号的插件（协议 §8）。
+    PluginHost::start(PluginConfig {
+        program: env!("CARGO_BIN_EXE_cadre-plugin-github").into(),
+        args: args.to_vec(),
+        env,
+        trust: PluginTrust {
+            plugin: "github".into(),
+            principals: vec!["owner".into()],
+            attests_principal: true,
+        },
+    })
     .unwrap()
 }
 
