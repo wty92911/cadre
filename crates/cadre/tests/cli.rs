@@ -1568,6 +1568,9 @@ fn transcript(color: bool) -> String {
     step(None, &["show", "D-9"]);
     // C-25：调度器在进程退出后把运行器报告的用量写进账本；另开一班不报用量，简报要单独说出来。
     record_usage(&env, "S-1", Some(1.234));
+    // 审计 003 L2：两笔 $0.004 先累加再取整，合计 $1.242 显示 $1.24（逐条取整会是 $1.23）。
+    record_usage(&env, "S-1", Some(0.004));
+    record_usage(&env, "S-1", Some(0.004));
     env.join("C-2");
     step(
         None,

@@ -34,6 +34,8 @@ pub struct Report {
     /// 顶部三行：进展如何、花了多少、要我做什么。
     pub headline: Headline,
     pub pending: Vec<Pending>,
+    /// 负责人批准了、还没执行完的副作用：不再请示，单独列出（审计 003 M3）。
+    pub approved: Vec<Approved>,
     pub verified: Vec<Verified>,
     pub rejected: Vec<Rejected>,
     pub loops: Vec<LoopItem>,
@@ -56,7 +58,7 @@ pub struct Headline {
     pub asks: String,
 }
 
-/// 等负责人拍板的事（门级为 ask、到窗口终点还没执行或失败的副作用）。
+/// 等负责人拍板的事（门级为 ask、到窗口终点还没答复、也没执行或失败的副作用）。
 #[derive(Debug, Clone, Serialize)]
 pub struct Pending {
     pub effect: String,
@@ -68,6 +70,17 @@ pub struct Pending {
     pub recommendation: String,
     pub cost_if_wrong: String,
     pub asked_at: Timestamp,
+}
+
+/// 负责人已批准、到窗口终点还没执行或失败的副作用：等下一轮执行，不需要再拍板。
+#[derive(Debug, Clone, Serialize)]
+pub struct Approved {
+    pub effect: String,
+    pub scope: String,
+    pub kind: String,
+    pub target: Option<String>,
+    pub asked_at: Timestamp,
+    pub approved_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -132,7 +145,9 @@ pub struct SessionSpend {
     pub model: String,
     /// 没有用量记录时为 null：拿不到，不估算。
     pub usage: Option<Usage>,
-    /// 美元成本：只有 runner 报了才有，单位美分。
+    /// 美元成本：只有 runner 报了才有，单位百万分之一美元，按条累加不取整。
+    pub cost_micros: Option<u64>,
+    /// 显示用：`cost_micros` 四舍五入到美分。
     pub cost_cents: Option<u64>,
 }
 
@@ -145,7 +160,9 @@ pub struct Spend {
     pub with_cost: usize,
     /// 有用量记录的会话的合计；一个都没有时为 null。
     pub usage: Option<Usage>,
-    /// 有美元成本的会话的合计（美分）；一个都没有时为 null。
+    /// 有美元成本的会话的合计（百万分之一美元）；一个都没有时为 null。
+    pub cost_micros: Option<u64>,
+    /// 显示用：`cost_micros` 合计后再四舍五入到美分（审计 003 L2）。
     pub cost_cents: Option<u64>,
     pub per_session: Vec<SessionSpend>,
 }
@@ -205,6 +222,8 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     let mut effects: Vec<&Event> = Vec::new();
     let mut settled: BTreeSet<String> = BTreeSet::new();
     let mut questions: HashMap<String, &Value> = HashMap::new();
+    // 负责人的答复：副作用 → (批准？, 时间)。拒绝的移除，批准未执行的另列。
+    let mut answered: HashMap<String, (bool, Timestamp)> = HashMap::new();
 
     let mut verified = Vec::new();
     let mut rejected = Vec::new();
@@ -293,10 +312,13 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
                     cache_read_tokens: u(p, "cache_read_tokens"),
                     cache_write_tokens: u(p, "cache_write_tokens"),
                 };
-                let cents = p["cost_usd"].as_f64().map(|d| (d * 100.0).round() as u64);
+                // 先换成百万分之一美元再累加，显示时才取整到分：两笔 $0.004 合计 $0.01。
+                let micros = p["cost_usd"]
+                    .as_f64()
+                    .map(|d| (d * 1_000_000.0).round().max(0.0) as u64);
                 let entry = usage.entry(s(p, "session")).or_default();
                 entry.0.add(&one);
-                entry.1 = match (entry.1, cents) {
+                entry.1 = match (entry.1, micros) {
                     (Some(a), Some(b)) => Some(a + b),
                     (a, b) => a.or(b),
                 };
@@ -304,6 +326,12 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
             kinds::EFFECT_REQUESTED if p["gate"] == "ask" => effects.push(e),
             kinds::DECISION_ESCALATED => {
                 questions.insert(s(p, "effect"), p);
+            }
+            kinds::EFFECT_APPROVED => {
+                answered.insert(s(p, "id"), (true, e.at));
+            }
+            kinds::EFFECT_REJECTED => {
+                answered.insert(s(p, "id"), (false, e.at));
             }
             kinds::EFFECT_EXECUTED | kinds::EFFECT_FAILED | kinds::EFFECT_OBSERVED => {
                 settled.insert(s(p, "id"));
@@ -313,7 +341,9 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     }
 
     // 待拍板：不受起点限制，到窗口终点还挂着的都算。
+    // 和内核状态一致：拒绝的移除，批准未执行的单独列出，只有没答复的才请示。
     let mut pending = Vec::new();
+    let mut approved = Vec::new();
     for e in effects {
         let p = &e.payload;
         let id = s(p, "id");
@@ -323,6 +353,21 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         let scope = s(p, "scope");
         let kind = s(&p["request"], "kind");
         let target = p["request"]["target"].as_str().map(str::to_string);
+        match answered.get(&id) {
+            Some((false, _)) => continue,
+            Some((true, at)) => {
+                approved.push(Approved {
+                    effect: id,
+                    scope,
+                    kind,
+                    target,
+                    asked_at: e.at,
+                    approved_at: *at,
+                });
+                continue;
+            }
+            None => {}
+        }
         let esc = questions.get(&id).copied().unwrap_or(&Value::Null);
         let (rec, cost) = advice(
             &kind,
@@ -374,7 +419,8 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
                 scope,
                 model,
                 usage: used.map(|x| x.0.clone()),
-                cost_cents: used.and_then(|x| x.1),
+                cost_micros: used.and_then(|x| x.1),
+                cost_cents: used.and_then(|x| x.1).map(cents),
             }
         })
         .collect();
@@ -390,13 +436,15 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         }
         t
     });
-    let cost_total = (with_cost > 0).then(|| per_session.iter().filter_map(|x| x.cost_cents).sum());
+    let cost_total: Option<u64> =
+        (with_cost > 0).then(|| per_session.iter().filter_map(|x| x.cost_micros).sum());
     let spend = Spend {
         sessions: per_session.len(),
         with_usage,
         with_cost,
         usage: total,
-        cost_cents: cost_total,
+        cost_micros: cost_total,
+        cost_cents: cost_total.map(cents),
         per_session,
     };
 
@@ -420,6 +468,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         events_in_window: in_window,
         headline,
         pending,
+        approved,
         verified,
         rejected,
         loops,
@@ -458,6 +507,11 @@ fn tokens(n: u64) -> String {
     }
     let tenths = (n + 500) / 1000; // 以千为单位四舍五入
     format!("{}.{} 万", tenths / 10, tenths % 10)
+}
+
+/// 百万分之一美元四舍五入到美分。只在显示前调用一次，累加一律用百万分之一美元。
+fn cents(micros: u64) -> u64 {
+    (micros + 5_000) / 10_000
 }
 
 fn dollars(cents: u64) -> String {
@@ -543,7 +597,7 @@ fn more(h: &mut String, st: &Style, total: usize, cmd: &str) {
 pub fn render(r: &Report, st: &Style) -> String {
     let mut h = String::new();
     let window = format!("{} 至 {}", r.window.since_iso, r.window.until_iso);
-    if r.events_in_window == 0 && r.pending.is_empty() {
+    if r.events_in_window == 0 && r.pending.is_empty() && r.approved.is_empty() {
         let _ = writeln!(h, "{window} 之间账本里没有事件，也没有等你拍板的事。");
         return h;
     }
@@ -581,6 +635,21 @@ pub fn render(r: &Report, st: &Style) -> String {
             }
         }
         more(&mut h, st, r.pending.len(), &json_cmd);
+    }
+
+    if !r.approved.is_empty() {
+        let _ = writeln!(h, "\n## 已批准待执行\n");
+        let idw = crate::style::max_width(r.approved.iter().map(|a| a.effect.as_str()));
+        for a in r.approved.iter().take(LIST_CAP) {
+            let what = format!("{}（{}）", a.kind, a.target.as_deref().unwrap_or("无目标"));
+            let right = format!("{} · 批准于 {}前", a.scope, before(a.approved_at, until));
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(st, Mark::Active, &a.effect, idw, &what, &right)
+            );
+        }
+        more(&mut h, st, r.approved.len(), &json_cmd);
     }
 
     if !r.verified.is_empty() {
@@ -1005,6 +1074,134 @@ mod tests {
         let out = render(&r, &Style::plain(80));
         assert!(out.contains("用量拿不到"), "{out}");
         assert!(out.contains("美元成本拿不到"), "{out}");
+    }
+
+    /// 审计 003 M3：批准、拒绝各一条后，待拍板只剩没答复的；批准未执行的单独列出，执行完的不出现。
+    #[test]
+    fn answered_effects_leave_pending_and_approved_is_listed_separately() {
+        let mut l = ledger();
+        let mut push = |kind: &str, at, p| {
+            let n = l.len();
+            l.push(ev(n, "C-1", kind, at, p));
+        };
+        for (id, at) in [("E-3", 3_000), ("E-4", 3_100), ("E-5", 3_200)] {
+            push(
+                kinds::EFFECT_REQUESTED,
+                at,
+                json!({"id":id,"scope":"C-1","request":{"kind":"git.merge","plugin":"p","target":format!("change/{id}")},"gate":"ask","gate_source":"default-table"}),
+            );
+        }
+        push(
+            kinds::EFFECT_APPROVED,
+            3_500,
+            json!({"id":"E-3","note":null}),
+        );
+        push(
+            kinds::EFFECT_REJECTED,
+            3_600,
+            json!({"id":"E-4","note":"不合"}),
+        );
+        push(
+            kinds::EFFECT_APPROVED,
+            3_700,
+            json!({"id":"E-5","note":null}),
+        );
+        push(kinds::EFFECT_EXECUTED, 3_800, json!({"id":"E-5"}));
+        let w = Window {
+            since: 0,
+            until: 10_000,
+        };
+        let r = build(&l, w, iso);
+        let pending: Vec<&str> = r.pending.iter().map(|p| p.effect.as_str()).collect();
+        assert_eq!(pending, vec!["E-1"], "拒绝的移除，批准的不再请示");
+        let approved: Vec<&str> = r.approved.iter().map(|a| a.effect.as_str()).collect();
+        assert_eq!(approved, vec!["E-3"], "执行完的 E-5 不再出现");
+        assert_eq!(r.approved[0].approved_at, 3_500);
+        assert_eq!(r.headline.asks, "要你做：1 件事等你拍板");
+        let out = render(&r, &Style::plain(80));
+        assert!(out.contains("## 已批准待执行"), "{out}");
+        assert!(out.contains("● E-3"), "{out}");
+        assert!(!out.contains("E-4"), "{out}");
+        assert!(out.find("## 待拍板") < out.find("## 已批准待执行"), "{out}");
+
+        // 终点在批准之前：E-3、E-4 都还在待拍板。
+        let r = build(
+            &l,
+            Window {
+                since: 0,
+                until: 3_550,
+            },
+            iso,
+        );
+        let pending: Vec<&str> = r.pending.iter().map(|p| p.effect.as_str()).collect();
+        assert_eq!(pending, vec!["E-1", "E-4", "E-5"]);
+        assert_eq!(r.approved.len(), 1);
+
+        // 窗口里没有事件、只剩已批准待执行：不能只说一句"没有事件"。
+        let mut only = l.clone();
+        only.retain(|e| e.payload["id"] != "E-1");
+        let r = build(
+            &only,
+            Window {
+                since: 9_000,
+                until: 10_000,
+            },
+            iso,
+        );
+        assert!(r.pending.is_empty());
+        assert_eq!(r.headline.asks, "要你做：没有");
+        let out = render(&r, &Style::plain(80));
+        assert!(out.contains("● E-3"), "{out}");
+    }
+
+    /// 审计 003 L2：金额先按百万分之一美元累加，显示时才取整到分。
+    #[test]
+    fn cost_sums_before_rounding() {
+        let mut l: Vec<Event> = Vec::new();
+        for (n, at) in [(0, 1_000), (1, 1_100)] {
+            l.push(ev(
+                n,
+                "S-1",
+                SESSION_USAGE,
+                at,
+                json!({"session":"S-1","input_tokens":1,"output_tokens":1,"cost_usd":0.004}),
+            ));
+        }
+        let r = build(
+            &l,
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
+        assert_eq!(r.spend.cost_micros, Some(8_000));
+        assert_eq!(r.spend.cost_cents, Some(1));
+        assert_eq!(r.spend.per_session[0].cost_cents, Some(1));
+        assert!(
+            r.headline.spend.starts_with("花费：1 个会话；$0.01；"),
+            "{}",
+            r.headline.spend
+        );
+
+        // 跨会话同样先累加再取整：两个会话各 $0.004，每个显示 $0.00，合计 $0.01。
+        l[1].payload["session"] = json!("S-2");
+        let r = build(
+            &l,
+            Window {
+                since: 0,
+                until: 10_000,
+            },
+            iso,
+        );
+        assert_eq!(r.spend.cost_cents, Some(1));
+        assert!(
+            r.headline.spend.starts_with("花费：2 个会话；$0.01；"),
+            "{}",
+            r.headline.spend
+        );
+        assert_eq!(cents(4_999), 0);
+        assert_eq!(cents(5_000), 1);
     }
 
     #[test]
