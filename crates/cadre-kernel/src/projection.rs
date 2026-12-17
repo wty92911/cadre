@@ -30,6 +30,8 @@ pub(crate) struct ClaimSubmitted {
     pub commitment: Id,
     pub session: Id,
     pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub receipts: Vec<Id>,
     pub notes: String,
     pub at: Timestamp,
@@ -157,6 +159,7 @@ pub(crate) fn apply(conn: &Connection, e: &Event) -> Result<()> {
                 commitment: c.commitment,
                 session: c.session,
                 sha: c.sha,
+                base: c.base,
                 receipts: c.receipts,
                 notes: c.notes,
                 gate: GateResult {

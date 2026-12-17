@@ -116,7 +116,12 @@ pub fn specs() -> Vec<ToolSpec> {
                 vec![
                     ("goal", str_("所属目标 ID，例如 G-1")),
                     ("title", str_("承诺标题")),
-                    ("checks", list_("验收检查：要在提交上跑并退出码为 0 的命令")),
+                    (
+                        "checks",
+                        list_(
+                            "验收检查：要在提交上跑并退出码为 0 的命令；可加前缀 `[json <路径> <运算符> <值>]` 对 JSON 输出做数值判定，`[fails_on_base]` 要求在基线 sha 上失败",
+                        ),
+                    ),
                     ("criteria", list_("需要判断的验收标准")),
                     (
                         "risk",
@@ -135,10 +140,27 @@ pub fn specs() -> Vec<ToolSpec> {
                 vec![
                     ("commitment", str_("承诺 ID")),
                     ("sha", str_("声明对应的提交；缺省为服务进程所在目录的 HEAD")),
+                    (
+                        "base",
+                        str_("反证检查的基线 sha；验收里有 [fails_on_base] 的检查时必填"),
+                    ),
                     ("receipts", list_("引用的凭证 ID，例如 R-1")),
                     ("notes", str_("备注")),
                 ],
                 &["commitment", "receipts"],
+            ),
+        },
+        ToolSpec {
+            name: "evidence",
+            description: "记录外部证据凭证（VER-7）：你已执行的只读查询及其结果。cadre 亲自执行的证据用 CLI `cadre evidence --source <数据源> -- <命令>`",
+            schema: object(
+                vec![
+                    ("source", str_("数据源标识，例如 prod-metrics")),
+                    ("window", str_("查询覆盖的时间窗；不给表示执行时刻的快照")),
+                    ("query", str_("只读查询的命令或查询文本")),
+                    ("result", str_("查询结果原文")),
+                ],
+                &["source", "query", "result"],
             ),
         },
         ToolSpec {
@@ -230,13 +252,16 @@ pub fn call(ctx: &Ctx, name: &str, args: Value) -> CliResult<Reply> {
         "checkpoint" => ops::checkpoint(&ctx, parse::<CheckpointIn>(name, args)?),
         "commit" => ops::commit_new(&ctx, parse::<CommitIn>(name, args)?),
         "claim" => ops::claim(&ctx, parse::<ClaimIn>(name, args)?),
+        "evidence" => {
+            crate::run::record_reported(&ctx, parse::<crate::run::EvidenceIn>(name, args)?)
+        }
         "decide" => ops::decide(&ctx, parse::<DecideIn>(name, args)?),
         "message" => ops::message(&ctx, parse::<MessageIn>(name, args)?),
         "release" => ops::release(&ctx, parse::<CheckpointIn>(name, args)?),
         other => Err(CliError::new(
             "NOT_FOUND",
             format!("没有这个工具：{other}"),
-            "可用工具：describe、brief、show、checkpoint、commit、claim、decide、message、release",
+            "可用工具：describe、brief、show、checkpoint、commit、claim、evidence、decide、message、release",
         )),
     }
 }

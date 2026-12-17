@@ -68,6 +68,7 @@ fn new_commit(goal: &str, checks: &[&str]) -> NewCommitment {
                 .map(|c| Check {
                     run: (*c).into(),
                     expect: Expect::Exit0,
+                    fails_on_base: false,
                 })
                 .collect(),
             criteria: vec![],
@@ -118,6 +119,8 @@ fn receipt(cmd: &str, sha: Option<&str>, exit_code: i32, dirty: bool) -> NewRece
         output_tail: String::new(),
         started_at: 0,
         ended_at: 1,
+        stdout_json: None,
+        evidence: None,
     }
 }
 
@@ -139,6 +142,7 @@ fn claim_with(k: &Kernel, t: &SessionToken, c: &str, sha: &str, receipts: &[&Id]
             sha: sha.into(),
             receipts: receipts.iter().map(|r| (*r).clone()).collect(),
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     )
@@ -303,7 +307,8 @@ fn ended_session_writes_rejected_without_events() {
                 commitment: c.id.clone(),
                 sha: SHA.into(),
                 receipts: vec![],
-                notes: String::new()
+                notes: String::new(),
+                base: None,
             },
             WriteOpts::default()
         )),
@@ -820,6 +825,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r.clone()],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -834,6 +840,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r.clone()],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -850,6 +857,7 @@ fn claim_scope_rules() {
             sha: SHA.into(),
             receipts: vec![r],
             notes: String::new(),
+            base: None,
         },
         WriteOpts::default(),
     );
@@ -1124,6 +1132,7 @@ fn idempotency_key_returns_first_result() {
         sha: SHA.into(),
         receipts: vec![r1.id.clone()],
         notes: String::new(),
+        base: None,
     };
     let l1 = k.claim(&t, input.clone(), key("l-1")).unwrap();
     let n = all_events(&k).len();

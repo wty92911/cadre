@@ -828,6 +828,14 @@ impl Kernel {
                     "用 `cadre run -- <命令>` 产生凭证",
                 ));
             }
+            if let Some(ev) = &input.evidence
+                && blank(&ev.source)
+            {
+                return Err(invalid(
+                    "外部证据凭证缺数据源标识",
+                    "用 `cadre evidence --source <数据源> -- <只读查询命令>` 记录证据",
+                ));
+            }
             let r = Receipt {
                 id: cx.next_id("R")?,
                 session: s.id.clone(),
@@ -841,6 +849,8 @@ impl Kernel {
                 output_tail: input.output_tail,
                 started_at: input.started_at,
                 ended_at: input.ended_at,
+                stdout_json: input.stdout_json,
+                evidence: input.evidence,
             };
             cx.emit(
                 Draft::new(
@@ -904,6 +914,12 @@ impl Kernel {
                         commitment: c.id.clone(),
                         session: s.id.clone(),
                         sha: input.sha.trim().to_string(),
+                        base: input
+                            .base
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .map(str::to_string),
                         receipts: input.receipts,
                         notes: input.notes,
                         at: cx.now,

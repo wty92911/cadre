@@ -390,8 +390,19 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
                 s.push_str("- 无\n");
             }
             for (i, ck) in c.acceptance.checks.iter().enumerate() {
-                s.push_str(&format!("{}. `{}`\n", i + 1, ck.run));
+                s.push_str(&format!("{}. `{}`\n", i + 1, ck.spec()));
                 s.push_str(&format!("   复制执行：`{}`\n", run_command_line(&ck.run)));
+                if let Expect::Json(j) = &ck.expect {
+                    s.push_str(&format!(
+                        "   数值判定：标准输出须是 JSON，且 `{}` 成立\n",
+                        j.describe()
+                    ));
+                }
+                if ck.fails_on_base {
+                    s.push_str(
+                        "   反证：还要在基线 sha 上失败。检出基线、只叠加新测试后跑同一命令，claim 时加 `--base <基线sha>` 并引用那张凭证\n",
+                    );
+                }
             }
             s.push_str("\n### 判断标准\n");
             if c.acceptance.criteria.is_empty() {

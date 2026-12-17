@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod verdict;
+pub use verdict::{CmpOp, JsonExpect, select as json_select};
+
 /// 毫秒级 Unix 时间戳。内核通过 [`Clock`] 取时间，仿真里可以替换成假时钟。
 pub type Timestamp = i64;
 
@@ -174,13 +177,38 @@ pub enum Risk {
 pub enum Expect {
     /// 退出码为 0。
     Exit0,
+    /// 退出码为 0，且标准输出是 JSON、按路径取到的值满足比较（数值判定）。
+    Json(JsonExpect),
 }
 
 /// 一条机器检查：在提交的 sha 上跑 `run`，结果满足 `expect`。
+/// 文本写法见 [`Check::parse`]。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub run: String,
     pub expect: Expect,
+    /// 反证检查（VER-8）：命令还要在基线 sha 上失败，声明须给出基线并附上基线上的失败凭证。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fails_on_base: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// 外部证据（VER-7）：关于外部系统状态的只读查询。查询文本记在凭证的 `cmd`，
+/// 执行时间是 `started_at`，结果摘要哈希是 `output_hash`，保留的片段是 `output_tail`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Evidence {
+    /// 数据源标识，例如 `prod-metrics`、`issue-tracker`。
+    pub source: String,
+    /// 查询覆盖的时间窗，例如 `2026-12-01..2026-12-17`；`None` 表示执行时刻的快照。
+    #[serde(default)]
+    pub window: Option<String>,
+    /// 结果由调用方提交（例如经 MCP 跑的查询），不是 cadre 亲自执行的。
+    /// 这种凭证只能作为证据引用，不能满足验收检查。
+    #[serde(default)]
+    pub reported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -301,6 +329,12 @@ pub struct Receipt {
     pub output_tail: String,
     pub started_at: Timestamp,
     pub ended_at: Timestamp,
+    /// 标准输出整体是 JSON（且不超过上限）时保存下来，供数值判定使用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_json: Option<serde_json::Value>,
+    /// 外部证据凭证（VER-7）才有。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +350,9 @@ pub struct Claim {
     pub commitment: Id,
     pub session: Id,
     pub sha: String,
+    /// 反证检查的基线 sha（VER-8）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub receipts: Vec<Id>,
     pub notes: String,
     pub gate: GateResult,
@@ -416,12 +453,19 @@ pub struct NewReceipt {
     pub output_tail: String,
     pub started_at: Timestamp,
     pub ended_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_json: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewClaim {
     pub commitment: Id,
     pub sha: String,
+    /// 反证检查的基线 sha；验收里有 `fails_on_base` 的检查时必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     pub receipts: Vec<Id>,
     pub notes: String,
 }

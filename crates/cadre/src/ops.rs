@@ -160,6 +160,7 @@ pub struct CommitIn {
 pub struct ClaimIn {
     pub commitment: String,
     pub sha: Option<String>,
+    pub base: Option<String>,
     #[serde(alias = "receipt")]
     pub receipts: Vec<String>,
     pub notes: String,
@@ -338,7 +339,7 @@ fn scope_info(k: &Kernel, scope: &str) -> Value {
         return json!({
             "kind": "commitment", "id": c.id, "title": c.title, "status": c.status,
             "goal": c.goal, "branch": c.branch,
-            "checks": c.acceptance.checks.iter().map(|x| &x.run).collect::<Vec<_>>(),
+            "checks": c.acceptance.checks.iter().map(|x| x.spec()).collect::<Vec<_>>(),
             "criteria": c.acceptance.criteria,
         });
     }
@@ -709,19 +710,24 @@ pub fn status(ctx: &Ctx) -> CliResult<Reply> {
 
 pub fn commit_new(ctx: &Ctx, i: CommitIn) -> CliResult<Reply> {
     let k = ctx.kernel()?;
+    let checks = i
+        .checks
+        .iter()
+        .map(|spec| Check::parse(spec))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| {
+            CliError::invalid(
+                format!("检查写法不对：{e}"),
+                "检查是一条命令，可加前缀 `[json <路径> <运算符> <值>]`、`[fails_on_base]`，例如 \
+                 `[json $.coverage >= 80] ./cov.sh`",
+            )
+        })?;
     let input = NewCommitment {
         goal: i.goal,
         title: i.title,
         traces_to: i.traces_to,
         acceptance: Acceptance {
-            checks: i
-                .checks
-                .into_iter()
-                .map(|run| Check {
-                    run,
-                    expect: Expect::Exit0,
-                })
-                .collect(),
+            checks,
             criteria: i.criteria,
         },
         risk: i.risk.unwrap_or(Risk::Medium),
@@ -889,6 +895,7 @@ pub fn claim(ctx: &Ctx, i: ClaimIn) -> CliResult<Reply> {
             sha,
             receipts: i.receipts,
             notes: i.notes,
+            base: i.base.filter(|b| !b.trim().is_empty()),
         },
         ctx.opts(),
     )?;
