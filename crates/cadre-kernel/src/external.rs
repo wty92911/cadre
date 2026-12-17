@@ -5,7 +5,7 @@
 //!   ask 落账为待拍板（`decision.escalated`），不执行；deny 只落账请求和结论。
 
 use cadre_types::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
 
 use crate::store::{self, Draft, SqlExt, storage, to_value};
@@ -317,6 +317,57 @@ impl Kernel {
         })
     }
 
+    /// 同一申请已经退避等过的总毫秒数（`effect.attempt_failed` 的 `wait_ms` 之和），
+    /// 宿主重启后累计等待接着算（审计 006 H2）。
+    pub fn effect_waited_ms(&self, id: &str) -> Result<u64> {
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(SUM(json_extract(payload, '$.wait_ms')), 0) FROM events
+                 WHERE kind = ?1 AND json_extract(payload, '$.id') = ?2",
+                rusqlite::params![kinds::EFFECT_ATTEMPT_FAILED, id],
+                |r| r.get::<_, i64>(0),
+            )
+            .st()
+            .map(|n| n.max(0) as u64)
+        })
+    }
+
+    /// 插件 `plugin` 账本里记下的限流等待（审计 006 H2）：它执行的副作用里，最近一条执行记录
+    /// （`effect.attempt_failed`、`effect.failed`、`effect.executed`）如果是带 `retry_at` 的限流失败，
+    /// 返回那个下次允许执行的时间（Unix 毫秒）；之后又执行成功过、或没有限流记录返回 None。
+    /// 是否已到期由调用方按本机时间判断。
+    pub fn plugin_retry_at(&self, plugin: &str) -> Result<Option<i64>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT kind, json_extract(payload, '$.id'),
+                            COALESCE(json_extract(payload, '$.retry_at'),
+                                     json_extract(payload, '$.detail.retry_at'))
+                     FROM events WHERE kind IN (?1, ?2, ?3)
+                       AND json_extract(payload, '$.id') IN (
+                         SELECT json_extract(payload, '$.id') FROM events
+                         WHERE kind = ?4 AND json_extract(payload, '$.request.plugin') = ?5)
+                     ORDER BY pos DESC LIMIT 1",
+                )
+                .st()?;
+            let row: Option<(String, String, Option<i64>)> = stmt
+                .query_row(
+                    rusqlite::params![
+                        kinds::EFFECT_ATTEMPT_FAILED,
+                        kinds::EFFECT_FAILED,
+                        kinds::EFFECT_EXECUTED,
+                        kinds::EFFECT_REQUESTED,
+                        plugin
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .st()?;
+            Ok(row
+                .and_then(|(kind, _, at)| (kind != kinds::EFFECT_EXECUTED).then_some(at).flatten()))
+        })
+    }
+
     /// 观察到副作用已经生效（AUT-8）。只对已执行的副作用有效。
     /// `plugin` 是做观察的插件（宿主配置的 ID），必须是执行该副作用的那个。
     pub fn record_effect_observed(
@@ -344,6 +395,33 @@ impl Kernel {
             }
             if !observation.effective {
                 // 还没生效：不改状态，调用方过一会儿再查。
+                return Ok(st);
+            }
+            // 合并的观察也核对变更身份和绑定值（审计 006 H3）：对不上不算确认，记未路由。
+            if let Some(why) =
+                crate::wiring::merge_observation_mismatch(cx.conn, &st, &observation.detail)?
+            {
+                let d = &observation.detail;
+                let text = |k: &str| {
+                    d.get(k)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                };
+                crate::wiring::record_unrouted(
+                    cx,
+                    UnroutedRecord {
+                        source: plugin.to_string(),
+                        event_id: id.to_string(),
+                        kind: "effect.observe".into(),
+                        external_ref: st.outcome.as_ref().and_then(|o| o.external_ref.clone()),
+                        change: text("change"),
+                        head_sha: text("head_sha"),
+                        stage: UNROUTED_STAGE_OBSERVE.into(),
+                        reason: format!("观察到的合并和申请对不上，不算确认生效：{why}"),
+                        candidates: vec![st.record.scope.clone()],
+                        occurred_at: None,
+                    },
+                )?;
                 return Ok(st);
             }
             cx.emit(

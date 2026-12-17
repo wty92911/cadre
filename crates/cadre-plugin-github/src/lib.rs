@@ -799,9 +799,21 @@ impl<T: Transport> Plugin<T> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let state = s(&pr.body, "/state").unwrap_or("").to_string();
+        // 读回的身份和绑定值原样交给内核核对（审计 006 H3）：仓库取平台返回的基线仓库，
+        // 编号取返回体里的；缺了就不给 `change`，内核按对不上处理。
+        let repo = s(&pr.body, "/base/repo/full_name").unwrap_or(&self.config.repo);
+        let change = pr
+            .body
+            .get("number")
+            .and_then(Value::as_u64)
+            .map(|num| change_key(repo, num));
         Ok(EffectObservation {
             effective: if frag == "merged" { merged } else { true },
-            detail: json!({ "number": n, "state": state, "merged": merged }),
+            detail: json!({
+                "number": n, "state": state, "merged": merged,
+                "change": change, "repo": repo,
+                "head_sha": s(&pr.body, "/head/sha"), "base": s(&pr.body, "/base/ref"),
+            }),
         })
     }
 }

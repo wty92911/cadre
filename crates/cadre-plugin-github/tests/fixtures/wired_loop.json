@@ -92,5 +92,5 @@
   {"request": {"method": "PUT", "path": "/repos/acme/widgets/pulls/8/merge"},
    "response": {"status": 200, "headers": {}, "body": {"sha": "fedcba9876543210fedcba9876543210fedcba98", "merged": true, "message": "Pull Request successfully merged"}}},
   {"request": {"method": "GET", "path": "/repos/acme/widgets/pulls/8"},
-   "response": {"status": 200, "headers": {}, "body": {"number": 8, "state": "closed", "merged": true}}}
+   "response": {"status": 200, "headers": {}, "body": {"number": 8, "state": "closed", "merged": true, "head": {"sha": "@SHA3@"}, "base": {"ref": "main", "repo": {"full_name": "acme/widgets"}}}}}
 ]

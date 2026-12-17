@@ -209,7 +209,8 @@ fn gate_to_merge_loop_with_fake_plugin() {
     assert!(logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
     assert!(
         logs.iter()
-            .any(|l| l.starts_with("! 插件 fake 的 change.opened x1") && l.contains("没有处理")),
+            .any(|l| l.starts_with("! 未路由：插件 fake 的 change.opened x1")
+                && l.contains("没有处理")),
         "{logs:?}"
     );
     assert_eq!(kernel.unrouted(None).unwrap().len(), 1);

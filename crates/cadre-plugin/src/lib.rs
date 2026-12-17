@@ -243,8 +243,11 @@ pub struct PluginHost {
     retry: RetryPolicy,
     /// 置位后正在进行的退避等待立即结束、不再重试（serve 的 Ctrl-C）。
     cancel: Arc<AtomicBool>,
-    /// 本进程里因限流记下的最早下次可执行时间（Unix 毫秒）。之前不调用插件执行。
+    /// 因限流记下的最早下次可执行时间（Unix 毫秒）。之前不调用插件执行。
+    /// 第一次执行前从账本恢复（审计 006 H2），重启不会立即重试。
     not_before: Option<i64>,
+    /// 是否已经从账本恢复过 `not_before`。
+    restored: bool,
 }
 
 /// 执行副作用遇到限流时的退避重试（审计 004 B5、审计 005 E5）。
@@ -337,6 +340,7 @@ impl PluginHost {
             retry: RetryPolicy::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             not_before: None,
+            restored: false,
         })
     }
 
@@ -521,6 +525,14 @@ impl PluginHost {
             return Ok(st);
         }
         let mut st = kernel.preflight_effect(&st.record.id)?;
+        if !self.restored {
+            // 跨进程恢复限流等待（审计 006 H2）：账本里最近一次执行记录是还没到期的限流，就接着等。
+            let at = kernel
+                .plugin_retry_at(&self.trust.plugin)?
+                .filter(|t| *t > now_ms());
+            self.not_before = self.not_before.max(at);
+            self.restored = true;
+        }
         if st.status == EffectStatus::Approved
             && let Some(t) = self.not_before
             && now_ms() < t
@@ -542,7 +554,8 @@ impl PluginHost {
         let safe = self.desc.retry_safe.contains(&st.record.request.kind);
         // 已经重试过几次按账本数，进程重启不清零。
         let mut tried = kernel.effect_attempts_failed(&id)? as u32;
-        let mut waited = Duration::ZERO;
+        // 累计等待也按账本算（审计 006 H2），重启不清零。
+        let mut waited = Duration::from_millis(kernel.effect_waited_ms(&id)?);
         loop {
             if st.status != EffectStatus::Approved {
                 return Ok(st);
