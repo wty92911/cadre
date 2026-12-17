@@ -58,7 +58,7 @@ session.started     session.ended        lease.acquired       lease.renewed     
 checkpoint.written  receipt.recorded     digest.written
 claim.submitted     gate.evaluated       audit.reported       challenge.raised      challenge.answered
 decision.recorded   decision.escalated   decision.resolved
-effect.requested    effect.executed      effect.failed
+effect.requested    effect.executed      effect.failed        effect.observed
 message.sent        andon.pulled         andon.released
 budget.reserved     budget.settled       budget.breached
 external.observed

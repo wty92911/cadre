@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub type Timestamp = i64;
 
 /// 对象 ID：人类可读的"前缀-序号"，例如 `G-1`、`C-3`、`S-12`、`R-40`。
-/// 前缀：G 目标，C 承诺，S 会话，K 检查点，R 凭证，L 声明，M 消息，D 决定。
+/// 前缀：G 目标，C 承诺，S 会话，K 检查点，R 凭证，L 声明，M 消息，D 决定，E 副作用。
 pub type Id = String;
 
 pub trait Clock: Send + Sync {
@@ -125,7 +125,18 @@ pub mod kinds {
     pub const MESSAGE_SENT: &str = "message.sent";
     pub const MESSAGE_CONSUMED: &str = "message.consumed";
     pub const LOOP_DETECTED: &str = "loop.detected";
+    /// 插件观察到的外部事件（协议 §8）；中性类型在 payload 的 `type` 里。
+    pub const EXTERNAL_OBSERVED: &str = "external.observed";
+    pub const EFFECT_REQUESTED: &str = "effect.requested";
+    pub const EFFECT_EXECUTED: &str = "effect.executed";
+    pub const EFFECT_FAILED: &str = "effect.failed";
+    pub const EFFECT_OBSERVED: &str = "effect.observed";
+    /// 需要负责人拍板的事项（待拍板队列）。
+    pub const DECISION_ESCALATED: &str = "decision.escalated";
 }
+
+pub mod plugin;
+pub use plugin::*;
 
 // ------------------------------------------------------------------ 对象（投影）
 

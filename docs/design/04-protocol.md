@@ -224,6 +224,15 @@ spec 包括：
 
 插件拿到的凭据由内核按 realm 发放，会话里拿不到。插件不能直接写账本：它返回的事件由内核加上 `taint`、来源和时间后再落账。
 
+线上格式：一行一条 JSON-RPC 2.0 消息。没有 `id` 的消息是通知；宿主在等响应时收下 `watch.event` 通知，下次轮询时一并落账，不认识的通知忽略。实现在 `crates/cadre-plugin`，类型在 `cadre-types` 的 `plugin` 模块。
+
+落账约定（M1）：
+
+- 外部事件落成 `external.observed`，写入者是 `watcher(插件 ID)`，payload 是插件事件加上 `source`、`by_principal`、`observed_at`（内核时间）。
+- 是不是 Principal 由内核按配置的平台账号判定，不信插件自报；账号不在其中的事件一律 `untrusted(plugin:<ID>)`。插件报来的 `principal.acted` 若账号不是 Principal，整批拒收。
+- 去重靠幂等键 `external:<插件>:<事件 ID>`：游标丢了重拉也不会重复落账。游标和事件在同一事务里更新。
+- 副作用编号用 `E-` 前缀。守门先查下表的静态默认门级（Cedar 落地后替换）：`act` / `act_and_log` 才调用 `effect.execute`；`ask` 只落 `effect.requested` 和 `decision.escalated`（待拍板），不执行；`deny` 只落请求。内核拒绝给没过门或已经执行过的副作用记 `effect.executed`。
+
 ### 中性事件
 
 | 类型 | 含义 | GitHub 的对应 |
