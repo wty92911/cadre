@@ -140,6 +140,9 @@ pub mod kinds {
     pub const EFFECT_APPROVED: &str = "effect.approved";
     /// 负责人拒绝了待拍板的副作用。
     pub const EFFECT_REJECTED: &str = "effect.rejected";
+    /// 执行前按当前配置重新守门，自动放行的依据失效（审计 003 H1）：转待拍板或拒绝。
+    /// 原 `effect.requested` 不改写；结果没变时不落这条。
+    pub const EFFECT_RECHECKED: &str = "effect.rechecked";
     /// 需要负责人拍板的事项（待拍板队列）。
     pub const DECISION_ESCALATED: &str = "decision.escalated";
 }

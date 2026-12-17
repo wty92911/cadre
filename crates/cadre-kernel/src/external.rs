@@ -93,25 +93,7 @@ impl Kernel {
         if request.plugin.trim().is_empty() {
             return Err(invalid("副作用没有指定插件", "填上执行它的插件 ID"));
         }
-        let default = request.kind.default_gate();
-        // 带目标的副作用要核对目标（审计 001 第 6 项、审计 002 N1）：
-        // - 账本里已知目标是另一种对象（比如拿议题的地址做 change.comment）：拒绝；
-        // - 不是 cadre 自己创建、也没在范围内由负责人登记过的同类对象：act / act_and_log 转 ask。
-        let (gate, gate_source) = match (request.target.as_deref(), request.kind.target_kind()) {
-            (_, _) if default == GateLevel::Deny => (default, "default-table"),
-            (Some(target), Some(want)) => {
-                let known = TargetFacts::collect(cx, scope, &request.plugin, target)?;
-                if known.kinds.iter().any(|k| *k != want) {
-                    (GateLevel::Deny, "target-kind-mismatch")
-                } else if default.executes() && !known.owned.contains(&want) {
-                    (GateLevel::Ask, "ownership-unknown")
-                } else {
-                    (default, "default-table")
-                }
-            }
-            (Some(_), None) if default.executes() => (GateLevel::Ask, "ownership-unknown"),
-            _ => (default, "default-table"),
-        };
+        let (gate, gate_source) = gate_of(cx, scope, &request)?;
         let record = EffectRecord {
             id: cx.next_id("E")?,
             scope: scope.to_string(),
@@ -126,33 +108,68 @@ impl Kernel {
             GateLevel::Act | GateLevel::ActAndLog => EffectStatus::Approved,
             GateLevel::Deny => EffectStatus::Denied,
             GateLevel::Ask => {
-                let kernel = Actor::Kernel {
-                    component: "gate".into(),
-                };
-                cx.emit(
-                    Draft::new(
-                        scope,
-                        kinds::DECISION_ESCALATED,
-                        &kernel,
-                        json!({
-                            "effect": record.id,
-                            "question": format!(
-                                "是否执行副作用 {}（{}）？",
-                                record.request.kind.as_str(),
-                                record.request.target.as_deref().unwrap_or("无目标")
-                            ),
-                            "gate": gate,
-                        }),
-                    )
-                    .caused_by(&requested),
-                )?;
+                escalate(cx, &record, gate, &requested)?;
                 EffectStatus::AwaitingPrincipal
             }
         };
+        let authority = (status == EffectStatus::Approved).then_some(EffectAuthority::Auto);
         Ok(EffectState {
             record,
             status,
             outcome: None,
+            authority,
+        })
+    }
+
+    /// 执行前核验（审计 003 H1）：插件宿主调 `effect.execute` 之前必须调这里，
+    /// 只有返回 `Approved` 的才交给插件。
+    ///
+    /// - 自动放行的：按**当前**配置（静态门级表、目标种类与归属、插件信任）重新守门。
+    ///   仍能执行就原样返回；结果变成 ask 就落 `effect.rechecked` 和 `decision.escalated`，转待拍板；
+    ///   变成 deny 就落 `effect.rechecked`，转被拒。原 `effect.requested` 不改写。
+    /// - 负责人批准的：批准只对这一个副作用有效，照常执行；只有当前结果为 deny（目标种类不符等）时转被拒。
+    /// - 其余状态原样返回，调用方不执行。
+    pub fn authorize_effect(&self, id: &str) -> Result<EffectState> {
+        self.write(|cx| {
+            let mut st = effect_state(cx.conn, id)?;
+            if st.status != EffectStatus::Approved {
+                return Ok(st);
+            }
+            let (gate, source) = gate_of(cx, &st.record.scope, &st.record.request)?;
+            let keep = match st.authority {
+                Some(EffectAuthority::Principal) => gate != GateLevel::Deny,
+                _ => gate.executes(),
+            };
+            if keep {
+                return Ok(st);
+            }
+            let rechecked = cx.emit(Draft::new(
+                &st.record.scope,
+                kinds::EFFECT_RECHECKED,
+                &Actor::Kernel {
+                    component: "gate".into(),
+                },
+                json!({
+                    "id": id,
+                    "gate": gate,
+                    "gate_source": source,
+                    "was": {
+                        "gate": st.record.gate,
+                        "gate_source": st.record.gate_source,
+                        "authority": st.authority,
+                    },
+                }),
+            ))?;
+            st.record.gate = gate;
+            st.record.gate_source = recheck_source(source);
+            st.authority = None;
+            st.status = if gate == GateLevel::Ask {
+                escalate(cx, &st.record, gate, &rechecked)?;
+                EffectStatus::AwaitingPrincipal
+            } else {
+                EffectStatus::Denied
+            };
+            Ok(st)
         })
     }
 
@@ -172,7 +189,7 @@ impl Kernel {
                 EffectStatus::Executed,
                 |st| {
                     st.outcome = Some(outcome.clone());
-                    json!({ "id": id, "outcome": outcome })
+                    json!({ "id": id, "outcome": outcome, "authority": st.authority })
                 },
             )?;
             if st.record.request.kind == EffectKind::ChangeOpen
@@ -294,6 +311,65 @@ impl Kernel {
             Ok(st)
         }
     }
+}
+
+/// 按当前配置给一次副作用请求守门：返回门级和来源。申请时和执行前核验（审计 003 H1）共用。
+fn gate_of(
+    cx: &Ctx<'_>,
+    scope: &str,
+    request: &EffectRequest,
+) -> Result<(GateLevel, &'static str)> {
+    let default = request.kind.default_gate();
+    // 带目标的副作用要核对目标（审计 001 第 6 项、审计 002 N1）：
+    // - 账本里已知目标是另一种对象（比如拿议题的地址做 change.comment）：拒绝；
+    // - 不是 cadre 自己创建、也没在范围内由负责人登记过的同类对象：act / act_and_log 转 ask。
+    Ok(
+        match (request.target.as_deref(), request.kind.target_kind()) {
+            (_, _) if default == GateLevel::Deny => (default, "default-table"),
+            (Some(target), Some(want)) => {
+                let known = TargetFacts::collect(cx, scope, &request.plugin, target)?;
+                if known.kinds.iter().any(|k| *k != want) {
+                    (GateLevel::Deny, "target-kind-mismatch")
+                } else if default.executes() && !known.owned.contains(&want) {
+                    (GateLevel::Ask, "ownership-unknown")
+                } else {
+                    (default, "default-table")
+                }
+            }
+            (Some(_), None) if default.executes() => (GateLevel::Ask, "ownership-unknown"),
+            _ => (default, "default-table"),
+        },
+    )
+}
+
+/// 重新核验后门级来源的写法：`recheck:<来源>`。
+fn recheck_source(source: &str) -> String {
+    format!("recheck:{source}")
+}
+
+/// ask 的副作用进待拍板队列（`decision.escalated`），由 `cause` 引起。
+fn escalate(cx: &Ctx<'_>, record: &EffectRecord, gate: GateLevel, cause: &Event) -> Result<()> {
+    let kernel = Actor::Kernel {
+        component: "gate".into(),
+    };
+    cx.emit(
+        Draft::new(
+            &record.scope,
+            kinds::DECISION_ESCALATED,
+            &kernel,
+            json!({
+                "effect": record.id,
+                "question": format!(
+                    "是否执行副作用 {}（{}）？",
+                    record.request.kind.as_str(),
+                    record.request.target.as_deref().unwrap_or("无目标")
+                ),
+                "gate": gate,
+            }),
+        )
+        .caused_by(cause),
+    )?;
+    Ok(())
 }
 
 /// 一批插件事件落账的公共部分：校验游标、负责人、去重，按 `route` 决定落到哪条流
@@ -514,10 +590,12 @@ pub(crate) fn effect_state(conn: &Connection, id: &str) -> Result<EffectState> {
                     GateLevel::Ask => EffectStatus::AwaitingPrincipal,
                     GateLevel::Deny => EffectStatus::Denied,
                 };
+                let authority = (status == EffectStatus::Approved).then_some(EffectAuthority::Auto);
                 state = Some(EffectState {
                     record,
                     status,
                     outcome: None,
+                    authority,
                 });
             }
             kinds::EFFECT_EXECUTED => {
@@ -534,6 +612,26 @@ pub(crate) fn effect_state(conn: &Connection, id: &str) -> Result<EffectState> {
             kinds::EFFECT_APPROVED => {
                 if let Some(s) = state.as_mut() {
                     s.status = EffectStatus::Approved;
+                    s.authority = Some(EffectAuthority::Principal);
+                }
+            }
+            kinds::EFFECT_RECHECKED => {
+                if let Some(s) = state.as_mut() {
+                    let gate: GateLevel = v
+                        .get("gate")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(storage)?
+                        .unwrap_or(GateLevel::Ask);
+                    s.record.gate = gate;
+                    s.record.gate_source =
+                        recheck_source(v.get("gate_source").and_then(|g| g.as_str()).unwrap_or(""));
+                    s.authority = None;
+                    s.status = match gate {
+                        GateLevel::Deny => EffectStatus::Denied,
+                        _ => EffectStatus::AwaitingPrincipal,
+                    };
                 }
             }
             kinds::EFFECT_REJECTED => {

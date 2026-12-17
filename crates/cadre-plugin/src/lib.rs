@@ -317,6 +317,7 @@ impl PluginHost {
             ));
         }
         self.check_request(&st.record.request)?;
+        kernel.set_plugin_trust(self.trust.clone());
         self.execute_gated(kernel, st)
     }
 
@@ -373,7 +374,13 @@ impl PluginHost {
         Ok(())
     }
 
+    /// 执行前先让内核按当前配置核验一次（审计 003 H1）：自动放行的依据失效就转待拍板或拒绝，
+    /// 不调用插件。调用前要已经用本插件的信任配置 `set_plugin_trust`。
     fn execute_gated(&mut self, kernel: &Kernel, st: EffectState) -> Result<EffectState> {
+        if st.status != EffectStatus::Approved {
+            return Ok(st);
+        }
+        let st = kernel.authorize_effect(&st.record.id)?;
         if st.status != EffectStatus::Approved {
             return Ok(st);
         }

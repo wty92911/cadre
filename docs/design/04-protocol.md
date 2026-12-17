@@ -265,7 +265,12 @@ spec 包括：
   - 插件在执行前也要按类型校验目标，不匹配返回错误、不执行（GitHub 插件的做法见[插件说明](../plugins/github.md#副作用)）。内核和插件各核一次，任何一边不认都不执行。
 - 负责人动作用时重新核验（审计 002 N2）。`by_principal` 只是落账那一刻的判定；授权和投影要用负责人动作时（目标归属、ALN-5 关闭待拍板项等），一律按**当前**配置重新核验，三条都满足才算：落账时插件就是可证明账号（payload 的 `attested = true`）；这个插件现在仍登记为可证明账号；账号现在仍在负责人账号里。当前配置由组合根和插件宿主用 `Kernel::set_plugin_trust` 登记（serve 每轮轮询、插件宿主每次申请副作用时登记）；没登记的插件，它报过的负责人动作一律不可信。实现是内核的 `principal_verified`，下游不得只看 `by_principal` 或事件的 `taint`。
 
-**迁移说明（审计 002 N2）。** 修复前的版本里，没配置可证明账号的插件报来的负责人账号事件也记成了 `by_principal = true`、`trusted`。这些事件没有 `attested` 字段，账本里也分不出哪些来自可证明账号，所以升级后**所有没有 `attested = true` 的历史事件一律按不可信处理**：它们不再让目标算作"登记过"，也不能关闭待拍板项或授权写入。账本本身不改写（哈希链和重放不受影响），只是用法变了。升级后的影响：负责人在平台上开的、此前靠历史事件登记的对象，对它的 `act` / `act_and_log` 副作用会先进待拍板；负责人批准一次，或在平台上再有一次动作（由可证明账号的插件重新落账），就恢复默认门级。不需要手工迁移数据。
+**迁移说明（审计 002 N2）。** 修复前的版本里，没配置可证明账号的插件报来的负责人账号事件也记成了 `by_principal = true`、`trusted`。这些事件没有 `attested` 字段，账本里也分不出哪些来自可证明账号，所以升级后**所有没有 `attested = true` 的历史事件一律按不可信处理**：它们不再让目标算作"登记过"，也不能关闭待拍板项或授权写入。账本本身不改写（哈希链和重放不受影响），只是用法变了。升级后的影响：负责人在平台上开的、此前靠历史事件登记的对象，对它的 `act` / `act_and_log` 副作用会先进待拍板；负责人批准一次，只放行被批准的那一个副作用，**不恢复默认门级**：同一目标之后的申请照样进待拍板。要恢复默认门级，负责人得在平台上再有一次动作，由可证明账号的插件重新落账（审计 003 L1）。升级前已经自动放行、还没执行的副作用，执行前按当前配置重新核验（见下条），依据失效的转待拍板，不会照旧执行（审计 003 H1）。不需要手工迁移数据。
+- 执行前重新核验（审计 003 H1）。守门结论是申请那一刻的判定，配置会变、旧账本里还可能留着旧版自动放行的申请，所以插件宿主调 `effect.execute` 之前，内核（`Kernel::authorize_effect`）按**当前**配置重新守门一次：
+  - 授权来源分两种，账本里分得开：**自动放行**来自 `effect.requested` 的门级（`act` / `act_and_log`）；**负责人批准**来自 `effect.approved`。`effect.executed` 的 payload 带 `authority`（`auto` / `principal`），`cadre show E-n` 显示"授权"一行，serve 的日志也写明。
+  - 自动放行的：重新守门仍能执行就照常交给插件；变成 `ask` 就落 `effect.rechecked`（payload 有新门级、来源和原来的门级、授权来源）和 `decision.escalated`，转待拍板；变成 `deny` 就落 `effect.rechecked`，转被拒。门级来源记为 `recheck:<来源>`，例如 `recheck:ownership-unknown`。
+  - 负责人批准的：批准只对这一个副作用有效，照常执行；只有当前结果为 `deny`（例如目标种类不符）时转被拒。
+  - 原 `effect.requested` 不改写，结果没变时不落事件；旧账本照常验链、重放。
 - `effect.observe` 只能由执行该副作用的插件、在 `executed` 之后调用；别的插件的宿主拿不到外部引用，内核也拒绝记它的观察。`effect.executed`、`effect.failed`、`effect.observed` 的 payload 里有插件返回的 `detail` 和错误文本，事件标 `untrusted(plugin:<ID>)`；状态迁移本身由内核按事件种类推出。
 - 副作用编号用 `E-` 前缀。守门先查下表的静态默认门级（Cedar 落地后替换）：`act` / `act_and_log` 才调用 `effect.execute`；`ask` 只落 `effect.requested` 和 `decision.escalated`（待拍板），不执行；`deny` 只落请求。内核拒绝给没过门或已经执行过的副作用记 `effect.executed`。
 
@@ -303,7 +308,7 @@ LOG_LEVEL = "info"
 1. **轮询并路由。** `watch.poll` 拿到的事件按 `external_ref` 找承诺：等于某个承诺上由该插件执行的 `change.open` 的结果，就落到那个承诺上；对不上的不落账，只推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
 3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数带 `commitment`、`goal`、`branch`、`title`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
-4. **执行。** 已过守门或已获批准、还没执行的副作用调 `effect.execute`，结果落 `effect.executed` / `effect.failed`。
+4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次，仍可执行的才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`；依据失效的转待拍板或被拒，不调用插件。
 5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`。
 
 出错只记日志，下一轮重试。
@@ -336,7 +341,7 @@ LOG_LEVEL = "info"
 | `issue.comment` | 在议题上评论 | ask |
 | `notify.send` | 发通知给负责人 | act（受注意力预算约束）|
 
-门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested →（ask 时 approved | rejected）→ executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
+门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested →（ask 时 approved | rejected；自动放行的执行前可能 rechecked → 待拍板或被拒）→ executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
 
 ### 第一方插件
 

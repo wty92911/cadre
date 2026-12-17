@@ -16,6 +16,10 @@ fn fixture() -> String {
 }
 
 fn plugins_toml(queue: &Path, log: &Path) -> String {
+    plugins_toml_with(queue, log, true)
+}
+
+fn plugins_toml_with(queue: &Path, log: &Path, attests: bool) -> String {
     format!(
         r#"
 [[plugins]]
@@ -24,7 +28,7 @@ command = "python3"
 args = [{fixture:?}]
 credentials = ["FAKE_TOKEN"]
 principals = ["owner"]
-attests_principal = true
+attests_principal = {attests}
 [plugins.env]
 FAKE_QUEUE = {queue:?}
 FAKE_PLUGIN_LOG = {log:?}
@@ -32,6 +36,7 @@ FAKE_PLUGIN_LOG = {log:?}
         fixture = fixture(),
         queue = queue.display().to_string(),
         log = log.display().to_string(),
+        attests = attests,
     )
 }
 
@@ -265,4 +270,201 @@ fn gate_to_merge_loop_with_fake_plugin() {
     assert!(kernel.awaiting_effects().unwrap().is_empty());
     // 已批准的不能再拒绝。
     assert!(kernel.reject_effect(&merge.id, None).is_err());
+}
+
+#[test]
+fn h1_legacy_auto_approved_comment_is_rechecked_before_execution() {
+    // 审计 003 H1：旧版在旧账本上自动放行了一条评论（目标靠自报负责人事件"登记"），还没执行。
+    // 新版重放后，当前插件不能证明账号：跑一轮接线，插件不能收到执行请求，副作用转待拍板。
+    let dir = tempfile::tempdir().unwrap();
+    let queue = dir.path().join("queue.jsonl");
+    let log = dir.path().join("executed.log");
+    let db = dir.path().join("ledger.db");
+    std::fs::write(&queue, "").unwrap();
+    std::fs::write(&log, "").unwrap();
+    let target = "fake://changes/7";
+
+    // 旧版写下的账本。
+    let (goal, effect) = {
+        let kernel = Kernel::open(&db, Default::default(), Arc::new(SystemClock)).unwrap();
+        let goal = kernel
+            .create_goal(
+                &Actor::Principal,
+                NewGoal {
+                    title: "旧账本".into(),
+                    intent: "复现历史自动放行".into(),
+                    charter: String::new(),
+                    mode: GoalMode::Deliver,
+                    parent: None,
+                    project: None,
+                },
+                WriteOpts::default(),
+            )
+            .unwrap()
+            .id;
+        let watcher = Actor::Watcher {
+            plugin: "fake".into(),
+        };
+        // 修复审计 002 N2 之前：不能证明账号的插件报来的负责人事件也记成可信，且没有 attested 字段。
+        let mut observed = serde_json::to_value(ObservedEvent {
+            source: "fake".into(),
+            event: WatchEvent {
+                id: "legacy-1".into(),
+                kind: ExternalKind::ChangeOpened,
+                external_ref: target.into(),
+                actor: ExternalActor {
+                    account: "owner".into(),
+                },
+                body: None,
+                data: serde_json::Value::Null,
+                occurred_at: None,
+            },
+            by_principal: true,
+            attested: false,
+            observed_at: 1,
+        })
+        .unwrap();
+        observed.as_object_mut().unwrap().remove("attested");
+        kernel
+            .append_legacy_event(
+                &goal,
+                kinds::EXTERNAL_OBSERVED,
+                &watcher,
+                Taint::Trusted,
+                observed,
+            )
+            .unwrap();
+        // 旧版守门据此认为目标登记过，评论按默认门级自动放行；之后没来得及执行。
+        let record = EffectRecord {
+            id: "E-1".into(),
+            scope: goal.clone(),
+            request: EffectRequest {
+                kind: EffectKind::ChangeComment,
+                plugin: "fake".into(),
+                target: Some(target.into()),
+                params: json!({ "body": "进展" }),
+            },
+            gate: GateLevel::ActAndLog,
+            gate_source: "default-table".into(),
+        };
+        kernel
+            .append_legacy_event(
+                &goal,
+                kinds::EFFECT_REQUESTED,
+                &Actor::Principal,
+                Taint::Trusted,
+                serde_json::to_value(&record).unwrap(),
+            )
+            .unwrap();
+        (goal, record.id)
+    };
+
+    // 新版打开旧账本：验链、重放都成立，副作用仍是自动放行、未执行。
+    let kernel = Kernel::open(&db, Default::default(), Arc::new(SystemClock)).unwrap();
+    kernel.verify_chain().unwrap();
+    kernel.rebuild_projections().unwrap();
+    let st = kernel.effect(&effect).unwrap();
+    assert_eq!(st.status, EffectStatus::Approved);
+    assert_eq!(st.authority, Some(EffectAuthority::Auto));
+
+    let file = PluginsFile::parse(&plugins_toml_with(&queue, &log, false)).unwrap();
+    let configs = file
+        .resolve(|k| match k {
+            "FAKE_TOKEN" => Some("t".into()),
+            _ => std::env::var(k).ok(),
+        })
+        .unwrap();
+    let mut wiring = Wiring::start(configs).expect("python3 必须可用：假插件用它跑");
+    let logs = wiring.round(&kernel);
+
+    // 插件写入数为 0，副作用进入待拍板，依据写明是执行前重新核验。
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "", "{logs:?}");
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("! ") && l.contains(&effect)),
+        "{logs:?}"
+    );
+    let st = kernel.effect(&effect).unwrap();
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    assert_eq!(st.record.gate, GateLevel::Ask);
+    assert_eq!(st.record.gate_source, "recheck:ownership-unknown");
+    assert_eq!(st.authority, None);
+    let pending = kernel.awaiting_effects().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].record.id, effect);
+
+    // 原事件保留不改写；重新核验和待拍板各落一条。
+    let events = kernel.events(Some(&goal), None, 10_000).unwrap();
+    let requested: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == kinds::EFFECT_REQUESTED)
+        .collect();
+    assert_eq!(requested.len(), 1);
+    assert_eq!(requested[0].payload["gate"], "act_and_log");
+    let rechecked: Vec<_> = events
+        .iter()
+        .filter(|e| e.kind == kinds::EFFECT_RECHECKED)
+        .collect();
+    assert_eq!(rechecked.len(), 1);
+    assert_eq!(rechecked[0].payload["gate"], "ask");
+    assert_eq!(rechecked[0].payload["was"]["authority"], "auto");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == kinds::DECISION_ESCALATED && e.payload["effect"] == effect.as_str())
+    );
+    kernel.verify_chain().unwrap();
+    kernel.rebuild_projections().unwrap();
+    assert_eq!(
+        kernel.effect(&effect).unwrap().status,
+        EffectStatus::AwaitingPrincipal
+    );
+
+    // 再跑一轮：不重复核验、不执行。
+    wiring.round(&kernel);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+    let n = kernel
+        .events(Some(&goal), None, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kinds::EFFECT_RECHECKED)
+        .count();
+    assert_eq!(n, 1);
+
+    // 负责人批准：下一轮执行，账本和日志都写明是负责人批准。
+    kernel.approve_effect(&effect, Some("看过了")).unwrap();
+    let logs = wiring.round(&kernel);
+    assert!(logs.iter().any(|l| l.contains("负责人批准")), "{logs:?}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(logged.lines().count(), 1, "{logged}");
+    assert!(logged.starts_with("change.comment "), "{logged}");
+    let st = kernel.effect(&effect).unwrap();
+    assert!(matches!(
+        st.status,
+        EffectStatus::Executed | EffectStatus::Observed
+    ));
+    assert_eq!(st.authority, Some(EffectAuthority::Principal));
+    let executed = kernel
+        .events(Some(&goal), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == kinds::EFFECT_EXECUTED)
+        .unwrap();
+    assert_eq!(executed.payload["authority"], "principal");
+
+    // 单次批准只对这一次有效：同一目标的下一条评论仍要拍板（审计 003 L1）。
+    let next = kernel
+        .request_effect(
+            &Actor::Principal,
+            &goal,
+            EffectRequest {
+                kind: EffectKind::ChangeComment,
+                plugin: "fake".into(),
+                target: Some(target.into()),
+                params: json!({ "body": "又一条" }),
+            },
+        )
+        .unwrap();
+    assert_eq!(next.status, EffectStatus::AwaitingPrincipal);
+    kernel.verify_chain().unwrap();
 }

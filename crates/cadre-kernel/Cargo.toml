@@ -14,5 +14,9 @@ blake3.workspace = true
 ulid.workspace = true
 getrandom = "0.3"
 
+[features]
+# 只给测试用：按旧版语义直接往账本追加事件，复现升级前留下的账本（审计 003 H1）。
+legacy-ledger = []
+
 [dev-dependencies]
 tempfile.workspace = true
