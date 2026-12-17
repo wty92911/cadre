@@ -198,3 +198,64 @@ spec 包括：
 - 产出只有两条路：推到受限命名空间的分支，或者上传 blob。沙箱内的 git 凭据只能推 `cadre/*`，forge 侧的分支保护配合执行。
 - 依赖缓存（cargo、pnpm store、sccache）可以只读挂载给多个沙箱共享。缓存不是状态，丢了只会慢一点。
 - 受信模式（worktree）的安全性依赖策略和分支保护，不依赖隔离。文档和 `cadre doctor` 都会明确提示这一点。
+
+### 受信模式的过渡护栏（AUT-6）
+
+在 Cedar 和副作用代理落地之前，受信模式靠运行器做第一道过滤：
+
+- 会话默认只拿到**只读**的工具集。能写外部系统的 MCP 服务和带写权限的凭据环境变量，默认不传给会话；要用，必须在项目或 realm 的白名单里显式列出。
+- 运行器启动会话时只传白名单里的环境变量，其余一律清掉（`CADRE_*` 和 `PATH` 等基础变量除外）。
+- 这是过渡措施：它挡的是"顺手就做了"，挡不住刻意绕过。严格隔离仍然靠 `oci` 沙箱。
+
+## 8. 观察者与效果插件
+
+内核不认识任何具体的代码平台、聊天工具或配置中心。它只认下面这些**中性类型**；每个平台各写一个插件，把自己的概念映射过来。GitHub 是第一方参考实现（[ADR-011](../rationale/decisions.md#adr-011-平台中立github-作为第一方参考实现)）。
+
+### 协议
+
+插件和运行器一样，是独立进程，通过 stdio 用 JSON-RPC 2.0 与内核通信，什么语言写都可以。
+
+| 方法 | 方向 | 说明 |
+|---|---|---|
+| `plugin.describe` | 内核 → 插件 | 返回插件 ID、支持的事件类型和副作用类型、需要的凭据名 |
+| `watch.poll(cursor)` | 内核 → 插件 | 拉取自游标以来的外部事件，返回中性事件和新游标；也可以由插件主动推 `watch.event` 通知 |
+| `effect.execute(request)` | 内核 → 插件 | 执行一个**已经过守门**的副作用，返回结果和外部引用 |
+| `effect.observe(ref)` | 内核 → 插件 | 查询副作用是否已经生效（用于观察窗口）|
+
+插件拿到的凭据由内核按 realm 发放，会话里拿不到。插件不能直接写账本：它返回的事件由内核加上 `taint`、来源和时间后再落账。
+
+### 中性事件
+
+| 类型 | 含义 | GitHub 的对应 |
+|---|---|---|
+| `change.opened` / `change.updated` / `change.closed` / `change.merged` | 一个变更请求的生命周期 | Pull Request |
+| `review.submitted` | 评审结论：approve / request_changes / comment | PR review |
+| `review.comment` | 评审中的一条意见（可带文件和行号）| review comment |
+| `check.completed` | 一次外部检查的结果：通过、失败、取消 | Check run / Actions |
+| `issue.opened` / `issue.comment` / `issue.closed` | 议题 | Issue |
+| `principal.acted` | 负责人本人在平台上的动作（回复、推提交、合并）| 作者是 Principal 的上述事件 |
+
+每个事件带 `source`（插件 ID）、`external_ref`（平台上的 URL 或 ID）、`actor`（平台账号，映射到 Principal 或外部人员）。非 Principal 写的正文一律标为不可信（AUT-4）。
+
+`principal.acted` 是 ALN-5 的输入：负责人在 cadre 之外做的决定也算决定，内核据此关闭对应的待拍板项、通知正在做同一件事的会话。
+
+### 中性副作用
+
+| 类型 | 含义 | 默认门级 |
+|---|---|---|
+| `change.open` | 从承诺分支开一个变更请求 | act_and_log |
+| `change.comment` | 在 cadre 自己开的变更请求上回复 | act_and_log |
+| `change.label` | 打标签、请评审人 | act |
+| `git.merge` | 合并变更请求 | ask（M1 期间一律）|
+| `issue.comment` | 在议题上评论 | ask |
+| `notify.send` | 发通知给负责人 | act（受注意力预算约束）|
+
+门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested → executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
+
+### 第一方插件
+
+| 插件 | 事件 | 副作用 | 里程碑 |
+|---|---|---|---|
+| `github` | 变更请求、评审、检查、议题 | change.*、git.merge、issue.comment | M1 |
+| `ntfy` / `telegram` | — | notify.send | M1（个人通知，二选一）|
+| 私有插件 | 按需 | 按需 | 公司或团队自己维护，不进本仓库 |
