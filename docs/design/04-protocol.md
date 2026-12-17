@@ -259,7 +259,13 @@ spec 包括：
 - 去重键是结构化的 `(source, 事件 ID)`，查的是 `external.observed` 事件本身，和会话写入用的幂等键不在一个空间：会话不能占用外部事件的键。幂等键前缀 `external:` 保留给内核，调用方传这种键直接拒绝。同一 `(source, 事件 ID)` 再来一次：类型相同就跳过；类型不同算冲突，整批回滚并报错，游标不动。
 - 插件主动推的 `watch.event` 先留在宿主手里，和下一次轮询的结果一起落账；**落账事务提交成功后才确认**（从宿主缓冲里移除）。落账失败（比如范围写错）就留着，下次重试还在。
 - 游标只能前进：宿主把发起轮询时读到的游标一起交给内核，内核在同一事务里比较，当前游标已经被别的轮询改过就整批回滚并报错（比较后再写）。游标和事件在同一事务里更新。
-- 副作用目标要核对归属。带目标（`target`）的副作用，只有目标是下面两种之一才按默认门级走：同一插件在本范围或其上级目标里执行过的副作用返回的 `external_ref`（cadre 自己创建的），或同一插件在本范围或其上级目标里落过账的外部事件的 `external_ref`（范围内登记过的）。归属未知一律升为 `ask`，`gate_source` 记 `ownership-unknown`；`deny` 不变。
+- 副作用目标要核对种类和归属（审计 001 第 6 项、审计 002 N1）。`change.comment`、`change.label`、`git.merge` 只能作用于变更请求，`issue.comment` 只能作用于议题。内核只看账本里同一插件留下的事实判断目标是哪种对象：同一插件执行 `change.open` 返回的 `external_ref` 是变更请求；经重新核验的负责人事件（见下条）按事件类型说明种类（`change.*`、`review.*` 是变更请求，`issue.*` 是议题；`check.completed`、`principal.acted` 说明不了）。
+  - 已知目标是另一种对象：一律 `deny`，`gate_source` 记 `target-kind-mismatch`，不论默认门级。
+  - 默认门级是 `act` / `act_and_log` 时，目标必须是本范围或其上级目标里归属成立的**同种**对象（cadre 自己创建的，或范围内由负责人登记过的），否则升为 `ask`，`gate_source` 记 `ownership-unknown`；`deny` 不变。
+  - 插件在执行前也要按类型校验目标，不匹配返回错误、不执行（GitHub 插件的做法见[插件说明](../plugins/github.md#副作用)）。内核和插件各核一次，任何一边不认都不执行。
+- 负责人动作用时重新核验（审计 002 N2）。`by_principal` 只是落账那一刻的判定；授权和投影要用负责人动作时（目标归属、ALN-5 关闭待拍板项等），一律按**当前**配置重新核验，三条都满足才算：落账时插件就是可证明账号（payload 的 `attested = true`）；这个插件现在仍登记为可证明账号；账号现在仍在负责人账号里。当前配置由组合根和插件宿主用 `Kernel::set_plugin_trust` 登记（serve 每轮轮询、插件宿主每次申请副作用时登记）；没登记的插件，它报过的负责人动作一律不可信。实现是内核的 `principal_verified`，下游不得只看 `by_principal` 或事件的 `taint`。
+
+**迁移说明（审计 002 N2）。** 修复前的版本里，没配置可证明账号的插件报来的负责人账号事件也记成了 `by_principal = true`、`trusted`。这些事件没有 `attested` 字段，账本里也分不出哪些来自可证明账号，所以升级后**所有没有 `attested = true` 的历史事件一律按不可信处理**：它们不再让目标算作"登记过"，也不能关闭待拍板项或授权写入。账本本身不改写（哈希链和重放不受影响），只是用法变了。升级后的影响：负责人在平台上开的、此前靠历史事件登记的对象，对它的 `act` / `act_and_log` 副作用会先进待拍板；负责人批准一次，或在平台上再有一次动作（由可证明账号的插件重新落账），就恢复默认门级。不需要手工迁移数据。
 - `effect.observe` 只能由执行该副作用的插件、在 `executed` 之后调用；别的插件的宿主拿不到外部引用，内核也拒绝记它的观察。`effect.executed`、`effect.failed`、`effect.observed` 的 payload 里有插件返回的 `detail` 和错误文本，事件标 `untrusted(plugin:<ID>)`；状态迁移本身由内核按事件种类推出。
 - 副作用编号用 `E-` 前缀。守门先查下表的静态默认门级（Cedar 落地后替换）：`act` / `act_and_log` 才调用 `effect.execute`；`ask` 只落 `effect.requested` 和 `decision.escalated`（待拍板），不执行；`deny` 只落请求。内核拒绝给没过门或已经执行过的副作用记 `effect.executed`。
 
@@ -317,7 +323,7 @@ LOG_LEVEL = "info"
 
 每个事件带 `source`（插件 ID）、`external_ref`（平台上的 URL 或 ID）、`actor`（平台账号，映射到 Principal 或外部人员）。非 Principal 写的正文一律标为不可信（AUT-4）。
 
-`principal.acted` 是 ALN-5 的输入：负责人在 cadre 之外做的决定也算决定，内核据此关闭对应的待拍板项、通知正在做同一件事的会话。
+`principal.acted` 是 ALN-5 的输入：负责人在 cadre 之外做的决定也算决定，内核据此关闭对应的待拍板项、通知正在做同一件事的会话。只有按上文「负责人动作用时重新核验」通过的 `principal.acted` 才能这样用。
 
 ### 中性副作用
 
