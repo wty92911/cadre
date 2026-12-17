@@ -303,17 +303,6 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
-fn quote_cmd_for_hint(run: &str) -> String {
-    if run
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./- ".contains(c))
-    {
-        run.to_string()
-    } else {
-        shell_quote(run)
-    }
-}
-
 fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_default()
 }
@@ -357,7 +346,7 @@ pub fn scope_next(k: &Kernel, scope: &str) -> Vec<String> {
         .acceptance
         .checks
         .iter()
-        .map(|ch| format!("验收检查：cadre run -- {}", quote_cmd_for_hint(&ch.run)))
+        .map(|ch| format!("验收检查：{}", cadre_types::run_command_line(&ch.run)))
         .collect();
     v.push(format!(
         "检查都通过后：cadre claim --commitment {} --receipt <凭证ID>…",

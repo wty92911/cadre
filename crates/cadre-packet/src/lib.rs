@@ -375,6 +375,7 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
             }
             for (i, ck) in c.acceptance.checks.iter().enumerate() {
                 s.push_str(&format!("{}. `{}`\n", i + 1, ck.run));
+                s.push_str(&format!("   复制执行：`{}`\n", run_command_line(&ck.run)));
             }
             s.push_str("\n### 判断标准\n");
             if c.acceptance.criteria.is_empty() {

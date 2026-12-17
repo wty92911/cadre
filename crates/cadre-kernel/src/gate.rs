@@ -30,9 +30,9 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
             )),
             Some(r) if r.scope != c.id => failures.push(format!(
                 "规则2（凭证归属）：凭证 {rid} 属于范围 {}，不属于承诺 {cid}。复现：在 {cid} 的会话里 \
-                 `cadre run -- {}`",
+                 `{}`",
                 r.scope,
-                r.cmd.trim(),
+                run_command_line(&r.cmd),
                 cid = c.id
             )),
             Some(r) => usable.push(r),
@@ -45,22 +45,22 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
             Some(rs) if rs == sha => {}
             Some(rs) => failures.push(format!(
                 "规则3（sha 一致）：凭证 {} 跑在 {rs} 上，声明的是 {sha}。复现：检出 {sha} 后 \
-                 `cadre run -- {}`",
+                 `{}`",
                 r.id,
-                r.cmd.trim()
+                run_command_line(&r.cmd)
             )),
             None => failures.push(format!(
                 "规则3（sha 一致）：凭证 {} 没有记录 sha（不在 git 仓库里跑的？）。复现：在仓库里检出 \
-                 {sha} 后 `cadre run -- {}`",
+                 {sha} 后 `{}`",
                 r.id,
-                r.cmd.trim()
+                run_command_line(&r.cmd)
             )),
         }
         if r.dirty {
             failures.push(format!(
-                "规则3（干净）：凭证 {} 是在有未提交改动时跑的。复现：提交并推送改动后 `cadre run -- {}`",
+                "规则3（干净）：凭证 {} 是在有未提交改动时跑的。复现：提交并推送改动后 `{}`",
                 r.id,
-                r.cmd.trim()
+                run_command_line(&r.cmd)
             ));
         }
     }
@@ -97,7 +97,8 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
                     format!("命令一致的凭证都没过：{}", tried.join("、"))
                 };
                 failures.push(format!(
-                    "规则4（检查）：检查 `{run}` 没有满足的凭证，{why}。复现：`cadre run -- {run}`"
+                    "规则4（检查）：检查 `{run}` 没有满足的凭证，{why}。复现：`{}`",
+                    run_command_line(run)
                 ));
             }
         }
