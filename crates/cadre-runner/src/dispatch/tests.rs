@@ -35,6 +35,38 @@ fn operator_prompt_includes_packet_and_handoff_order() {
 }
 
 #[test]
+fn shift_deadline_is_start_plus_shift_max() {
+    let max = Duration::from_secs(30 * 60);
+    assert_eq!(shift_deadline(1_000, max), 1_000 + 1_800_000);
+    assert_eq!(shift_deadline(Timestamp::MAX, max), Timestamp::MAX);
+}
+
+#[test]
+fn dispatch_passes_shift_deadline_to_session() -> Result<()> {
+    let project = Project::new();
+    let (mut state, _commitment) = fixture(&project, r#"echo "$CADRE_SHIFT_DEADLINE""#)?;
+    let before = SystemClock.now();
+    run_once(&mut state)?;
+    let after = SystemClock.now();
+    let id = state.shifts.keys().next().unwrap().clone();
+    state.config.max_concurrency = 0;
+    let wait = Instant::now() + Duration::from_secs(5);
+    while !state.shifts.is_empty() {
+        assert!(Instant::now() < wait);
+        std::thread::sleep(state.config.poll_interval);
+        run_once(&mut state)?;
+    }
+    let log = std::fs::read_to_string(project.root.join(format!("{id}.log")))?;
+    let deadline: Timestamp = log.trim().parse()?;
+    let max = state.config.shift_max.as_millis() as Timestamp;
+    assert!(
+        (before + max..=after + max).contains(&deadline),
+        "{deadline}"
+    );
+    Ok(())
+}
+
+#[test]
 fn verified_takes_precedence_over_process_exit_code() {
     let exit = |code| SessionExit::Exited { code, usage: None };
     assert_eq!(

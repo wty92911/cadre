@@ -10,6 +10,8 @@ use crate::output::{CliError, CliResult};
 
 pub const TOKEN_ENV: &str = "CADRE_SESSION_TOKEN";
 pub const DB_ENV: &str = "CADRE_DB";
+/// serve 派班时写入：本班截止时间（毫秒 Unix 时间戳）。
+pub const SHIFT_DEADLINE_ENV: &str = "CADRE_SHIFT_DEADLINE";
 
 #[derive(Debug, Clone)]
 pub struct Ctx {

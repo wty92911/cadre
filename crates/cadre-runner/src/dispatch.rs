@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use cadre_kernel::{Kernel, KernelConfig, SessionToken, TickFinding};
 use cadre_packet::PacketRequest;
 use cadre_types::{
-    Actor, Commitment, CommitmentStatus, EndReason, ErrorCode, Id, MessageKind, NewMessage,
-    ReadModel, Seat, Session, SessionStatus, StartSession, SystemClock, Taint,
+    Actor, Clock, Commitment, CommitmentStatus, EndReason, ErrorCode, Id, MessageKind, NewMessage,
+    ReadModel, Seat, Session, SessionStatus, StartSession, SystemClock, Taint, Timestamp,
 };
 
 use crate::sandbox::{self, Sandbox};
@@ -310,6 +310,10 @@ impl DispatchState {
         self.kernel.consume_messages(&token, &packet.message_ids)?;
         let mut env = self.env.clone();
         env.insert("CADRE_SESSION_TOKEN".into(), token.0);
+        env.insert(
+            "CADRE_SHIFT_DEADLINE".into(),
+            shift_deadline(SystemClock.now(), self.config.shift_max).to_string(),
+        );
         self.runner.start(&SessionSpec {
             workdir: sandbox.workdir.clone(),
             model: self.config.model.clone(),
@@ -324,6 +328,11 @@ fn cleanup(repo: &Path, sandbox: &Sandbox, logs: &mut Vec<String>) {
     if let Err(e) = sandbox::teardown(repo, sandbox, false) {
         logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
     }
+}
+
+/// 班次截止时间（毫秒 Unix 时间戳）：派班时刻加班次上限，不含宽限。
+fn shift_deadline(now: Timestamp, shift_max: Duration) -> Timestamp {
+    now.saturating_add(i64::try_from(shift_max.as_millis()).unwrap_or(i64::MAX))
 }
 
 fn overdue(elapsed: Duration, max: Duration, grace: Duration) -> bool {
