@@ -154,7 +154,7 @@ checkpoint:
 - **何时抢救。** 会话以崩溃（`Crashed`）、被杀（`Killed`）、失租（`LeaseLost`）或超过班次上限（`ShiftCap`）结束，且 worktree 有未提交改动或未推送提交。正常交班（`Released`、`Completed`）不抢救，照常 teardown。
 - **怎么抢救。** 调度器在 worktree 里 `git add -A` 后提交一条 `WIP（抢救）` 提交，提交信息写会话 ID 和结束原因；跳过钩子和签名，因为这是保全现场，不是交付。**只在本地保全，不推送**：现场里可能有未忽略的敏感文件或大文件，推到远端（尤其是公开仓库）就收不回来。提交时禁用全部 git 钩子（`core.hooksPath=/dev/null`，不只是 `--no-verify`），前后都核对 HEAD 仍是承诺自己的分支。提交前逐个检查待提交文件，下面任何一条命中就不提交，原样留在目录里，路径和原因只进不可信消息（[审计 002](../audits/002-m1-guard-recheck.md) N5）：
   - **路径**：文件名像凭据（`.env`、`.env.*`、`id_rsa*`、`*.pem`、`*.key` 等），或任一级目录是凭据目录（`.ssh/`、`.aws/`、`.gnupg/`、`.docker/`、`.kube/`、`.azure/`、`.gcloud/`、`.config/gcloud/` 等，所以 `.ssh/config` 也算）；
-  - **内容**：读的是暂存区里将要提交的那份内容（不是磁盘路径），所以改名的副本也逃不掉：私钥头（`-----BEGIN … PRIVATE KEY-----`、OpenSSH、PGP 私钥块、PuTTY 私钥）、DER 编码的私钥或 PKCS#12、常见令牌格式（AWS 访问密钥、GitHub、GitLab、Slack、Google API、Stripe、npm、`sk-` 开头的模型 API 密钥、JWT、`aws_secret_access_key`、`.netrc` 式的 `password` 行）、高熵长串（≥ 32 个字符、大小写字母和数字都有、香农熵 ≥ 4.3 比特/字符；纯十六进制串按哈希处理不算）；
+  - **内容**：读的是暂存区里将要提交的那份内容（不是磁盘路径），所以改名的副本也逃不掉：私钥头（`-----BEGIN … PRIVATE KEY-----`、OpenSSH、PGP 私钥块、PuTTY 私钥）、DER 编码的私钥或 PKCS#12、常见令牌格式（AWS 访问密钥、GitHub、GitLab、Slack、Google API、Stripe、npm、`sk-` 开头的模型 API 密钥、JWT、`aws_secret_access_key`、`.netrc` 式的 `password` 行）、高熵长串（≥ 32 个字符、大小写字母和数字都有、香农熵 ≥ 4.3 比特/字符；纯十六进制串按哈希处理不算，带 `.` 的按域名、文件名处理不算）；
   - **拿不准**：磁盘上的文件有多个硬链接（可能是工作区外某个凭据的别名）、读不出暂存内容的，一律不提交，原因写「拿不准」；
   - **大小**：超过 5 MiB。
 

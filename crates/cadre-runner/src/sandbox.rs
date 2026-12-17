@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use crate::secrets;
+
 use anyhow::{Context, Result, ensure};
 
 /// 为一次班次准备的工作目录。
@@ -168,7 +170,7 @@ fn ensure_on_branch(sandbox: &Sandbox) -> Result<()> {
     Ok(())
 }
 
-/// 抢救时不提交的文件：疑似凭据，或超过大小上限。文件留在目录里。
+/// 抢救时不提交的文件：疑似凭据、拿不准，或超过大小上限。文件留在目录里。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Skipped {
     pub path: String,
@@ -191,34 +193,62 @@ pub struct Rescued {
     pub skipped: Vec<Skipped>,
 }
 
-/// 疑似凭据的文件名（只看最后一段，不区分大小写）。
-fn sensitive(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
-    let exact = [
-        ".env",
-        ".netrc",
-        ".pgpass",
-        ".git-credentials",
-        ".npmrc",
-        ".pypirc",
-        "credentials",
-        "credentials.json",
-    ];
-    let prefixes = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".env."];
-    let suffixes = [
-        ".pem",
-        ".key",
-        ".p12",
-        ".pfx",
-        ".jks",
-        ".keystore",
-        ".ppk",
-        ".asc",
-        ".gpg",
-    ];
-    exact.contains(&name.as_str())
-        || prefixes.iter().any(|p| name.starts_with(p))
-        || suffixes.iter().any(|s| name.ends_with(s))
+/// 判定一个待提交文件该不该留下（审计 002 N5）。`entry` 来自 `git diff --cached --raw`。
+/// 依次看：路径、磁盘大小、硬链接、暂存区里将要提交的内容；拿不准的一律留下。
+fn withhold(dir: &Path, entry: &Staged) -> Option<&'static str> {
+    if let Some(why) = secrets::by_path(&entry.path) {
+        return Some(why);
+    }
+    if entry.mode == "160000" {
+        return None;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir.join(&entry.path)) {
+        if meta.len() > RESCUE_MAX_FILE_BYTES {
+            return Some("超过大小上限");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.is_file() && meta.nlink() > 1 {
+                return Some("拿不准（有硬链接，可能是别处文件的别名）");
+            }
+        }
+    }
+    let blob = match run_git(dir, &["cat-file", "blob", &entry.blob]) {
+        Ok(out) if out.status.success() => out.stdout,
+        _ => return Some("拿不准（读不出暂存内容）"),
+    };
+    if blob.len() as u64 > RESCUE_MAX_FILE_BYTES {
+        return Some("超过大小上限");
+    }
+    secrets::by_content(&blob)
+}
+
+/// 暂存区里一条将要提交的改动（删除不算）。
+struct Staged {
+    mode: String,
+    blob: String,
+    path: String,
+}
+
+/// 解析 `git diff --cached --raw -z --no-renames --no-abbrev`，跳过删除。
+fn staged_entries(raw: &str) -> Result<Vec<Staged>> {
+    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
+    let mut out = Vec::new();
+    while let Some(meta) = fields.next() {
+        let path = fields.next().context("git diff --raw 输出缺路径")?;
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        ensure!(parts.len() == 5, "无法解析 git diff --raw 输出");
+        if parts[4] == "D" {
+            continue;
+        }
+        out.push(Staged {
+            mode: parts[1].to_owned(),
+            blob: parts[3].to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    Ok(out)
 }
 
 /// 抢救用的 git：禁用全部钩子和签名，路径按字面解释。
@@ -235,7 +265,7 @@ fn rescue_git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// 把 worktree 里未提交的改动提交为一条抢救提交，只在本地保全，不推送。
-/// 疑似凭据或超过大小上限的文件不提交，留在目录里，列在 `skipped`。
+/// 疑似凭据、拿不准或超过大小上限的文件不提交，留在目录里，列在 `skipped`（见 [`withhold`]）。
 /// 调用前必须确认会话进程组已全部退出。现场没有可提交的改动也没有未推送的提交时返回 None。不拆 worktree。
 pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
     let dir = &sandbox.workdir;
@@ -244,22 +274,21 @@ pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
     let mut committed = false;
     if dirty(dir)? {
         rescue_git(dir, &["add", "-A"])?;
-        let staged = rescue_git(
+        let raw = rescue_git(
             dir,
-            &["diff", "--cached", "--name-only", "-z", "--no-renames"],
+            &[
+                "diff",
+                "--cached",
+                "--raw",
+                "-z",
+                "--no-renames",
+                "--no-abbrev",
+            ],
         )?;
-        for path in staged.split('\0').filter(|p| !p.is_empty()) {
-            let why = if sensitive(path) {
-                Some("疑似凭据")
-            } else {
-                match std::fs::symlink_metadata(dir.join(path)) {
-                    Ok(meta) if meta.len() > RESCUE_MAX_FILE_BYTES => Some("超过大小上限"),
-                    _ => None,
-                }
-            };
-            if let Some(why) = why {
+        for entry in staged_entries(&raw)? {
+            if let Some(why) = withhold(dir, &entry) {
                 skipped.push(Skipped {
-                    path: path.to_owned(),
+                    path: entry.path,
                     why,
                 });
             }
