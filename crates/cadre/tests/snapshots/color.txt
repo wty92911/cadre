@@ -265,8 +265,10 @@ $ cadre describe
       [2m查看任意对象或它的事件[0m
   cadre tick | cadre verify
       [2m手动 tick；校验哈希链[0m
-  cadre serve [--runner claude-code] [--once]
-      [2m调度循环[0m
+  cadre serve [--runner claude-code] [--plugins <文件>] [--once]
+      [2m调度循环：派工，并按插件配置轮询、开变更请求、执行已批准的副作用[0m
+  cadre approve <E-n> [--note N] | cadre reject <E-n> [--reason R]
+      [2m负责人批准或拒绝待拍板的副作用[0m
   cadre mcp
       [2mstdio MCP 服务[0m
 
