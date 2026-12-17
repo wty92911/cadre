@@ -1,7 +1,21 @@
 //! `cadre serve` 的调度循环。
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use cadre_kernel::{Kernel, KernelConfig, SessionToken, TickFinding};
+use cadre_packet::PacketRequest;
+use cadre_types::{
+    Actor, Commitment, CommitmentStatus, EndReason, ErrorCode, Id, MessageKind, NewMessage,
+    ReadModel, Seat, Session, SessionStatus, StartSession, SystemClock, Taint,
+};
+
+use crate::sandbox::{self, Sandbox};
+use crate::{Runner, RunningSession, SessionExit, SessionSpec, builtin};
 
 #[derive(Debug, Clone)]
 pub struct DispatchConfig {
@@ -22,20 +36,334 @@ pub struct DispatchConfig {
 }
 
 /// 跑一轮：tick、回收结束的会话、执行班次上限、给可派工的承诺开新班次。返回本轮做了什么（人看的日志行）。
-pub fn run_once(state: &mut DispatchState) -> anyhow::Result<Vec<String>> {
-    let _ = state;
-    todo!()
+pub fn run_once(state: &mut DispatchState) -> Result<Vec<String>> {
+    let mut logs = Vec::new();
+    state.tick(&mut logs)?;
+    state.reap(&mut logs)?;
+    state.limit_shifts(&mut logs)?;
+    state.dispatch(&mut logs)?;
+    Ok(logs)
+}
+
+struct Shift {
+    repo: PathBuf,
+    sandbox: Sandbox,
+    process: Box<dyn RunningSession>,
+    started: Instant,
 }
 
 /// 调度器的进程内状态（正在跑的会话句柄等）。账本之外的状态丢了也没关系：重启后由租约过期兜底。
 pub struct DispatchState {
     pub config: DispatchConfig,
-    _private: (),
+    kernel: Kernel,
+    runner: Box<dyn Runner>,
+    env: BTreeMap<String, String>,
+    shifts: BTreeMap<Id, Shift>,
 }
 
 impl DispatchState {
-    pub fn new(config: DispatchConfig) -> anyhow::Result<Self> {
-        let _ = config;
-        todo!()
+    pub fn new(mut config: DispatchConfig) -> Result<Self> {
+        let runner =
+            builtin(&config.runner).with_context(|| format!("未知运行器 {}", config.runner))?;
+        ensure!(runner.available(), "找不到运行器 {}", config.runner);
+        config.work_root = std::path::absolute(&config.work_root)?;
+        std::fs::create_dir_all(&config.work_root)?;
+        config.db = std::path::absolute(&config.db)?;
+        if let Some(parent) = config.db.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let kernel = Kernel::open(&config.db, KernelConfig::default(), Arc::new(SystemClock))?;
+        let bin = std::path::absolute(&config.cadre_bin)?;
+        let dir = bin.parent().context("cadre 二进制路径无效")?;
+        let path = env::var_os("PATH").unwrap_or_default();
+        let path = env::join_paths(std::iter::once(dir.to_owned()).chain(env::split_paths(&path)))?;
+        let mut env = BTreeMap::from([
+            (
+                "CADRE_DB".into(),
+                config.db.to_str().context("账本路径不是 UTF-8")?.into(),
+            ),
+            (
+                "PATH".into(),
+                path.into_string()
+                    .map_err(|_| anyhow::anyhow!("PATH 不是 UTF-8"))?,
+            ),
+        ]);
+        if config.runner == "script"
+            && let Ok(script) = env::var("CADRE_SCRIPT")
+        {
+            env.insert("CADRE_SCRIPT".into(), script);
+        }
+        Ok(Self {
+            config,
+            kernel,
+            runner,
+            env,
+            shifts: BTreeMap::new(),
+        })
+    }
+
+    fn tick(&mut self, logs: &mut Vec<String>) -> Result<()> {
+        for finding in self.kernel.tick()? {
+            match finding {
+                TickFinding::LeaseExpired { session, .. } => {
+                    if let Some(shift) = self.shifts.get_mut(&session) {
+                        shift.process.kill()?;
+                        logs.push(format!("{session} 租约过期，已停止进程"));
+                    }
+                }
+                TickFinding::LoopDetected {
+                    scope,
+                    session,
+                    next_action,
+                } => {
+                    if let Some(shift) = self.shifts.get_mut(&session) {
+                        shift.process.kill()?;
+                    }
+                    self.end_if_running(&session, EndReason::Killed)?;
+                    let count = self.kernel.config().loop_threshold;
+                    self.kernel.send_message(
+                        &Actor::Kernel {
+                            component: "dispatch".into(),
+                        },
+                        NewMessage {
+                            to: scope.clone(),
+                            kind: MessageKind::Actionable,
+                            body: format!(
+                                "上一班在『{next_action}』上重复了 {count} 次，换个思路，先确认根因"
+                            ),
+                            taint: Taint::Trusted,
+                        },
+                        Default::default(),
+                    )?;
+                    logs.push(format!("{session} 打转，已向 {scope} 发送换思路的提醒"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn end_if_running(&self, id: &str, reason: EndReason) -> Result<()> {
+        if self.kernel.session(id)?.status == SessionStatus::Running {
+            // 与另一个进程中的 release 竞争时保留先写入的结束原因。
+            match self.kernel.end_session(id, reason) {
+                Err(e) if e.code == ErrorCode::SessionEnded => (),
+                result => {
+                    result?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reap(&mut self, logs: &mut Vec<String>) -> Result<()> {
+        let mut exited = Vec::new();
+        for (id, shift) in &mut self.shifts {
+            if let Some(exit) = shift.process.try_wait()? {
+                exited.push((id.clone(), exit));
+            }
+        }
+        for (id, exit) in exited {
+            let session = self.kernel.session(&id)?;
+            if session.status == SessionStatus::Running {
+                let status = self.kernel.commitment(&session.scope)?.status;
+                self.end_if_running(&id, exit_reason(status, &exit))?;
+            }
+            let detail = match exit {
+                SessionExit::Killed => "进程已终止".to_owned(),
+                SessionExit::Exited { code, usage } => {
+                    let mut detail = format!("退出码 {code}");
+                    if let Some(usage) = usage {
+                        detail.push_str(&format!(
+                            "，输入 {}、输出 {} 个 token",
+                            usage.input_tokens, usage.output_tokens
+                        ));
+                    }
+                    detail
+                }
+            };
+            logs.push(format!("{id} {detail}"));
+            self.cleanup(&id, logs);
+        }
+        Ok(())
+    }
+
+    fn limit_shifts(&mut self, logs: &mut Vec<String>) -> Result<()> {
+        let expired: Vec<_> = self
+            .shifts
+            .iter()
+            .filter(|(_, shift)| {
+                overdue(
+                    shift.started.elapsed(),
+                    self.config.shift_max,
+                    self.config.shift_grace,
+                )
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(shift) = self.shifts.get_mut(&id) {
+                shift.process.kill()?;
+            }
+            self.end_if_running(&id, EndReason::ShiftCap)?;
+            logs.push(format!("{id} 超过班次上限，已停止进程"));
+            self.cleanup(&id, logs);
+        }
+        Ok(())
+    }
+
+    fn cleanup(&mut self, id: &str, logs: &mut Vec<String>) {
+        if let Some(shift) = self.shifts.remove(id) {
+            cleanup(&shift.repo, &shift.sandbox, logs);
+        }
+    }
+
+    fn dispatch(&mut self, logs: &mut Vec<String>) -> Result<()> {
+        if self.shifts.len() >= self.config.max_concurrency {
+            return Ok(());
+        }
+        for commitment in self.kernel.staffable_commitments()? {
+            if self.shifts.len() >= self.config.max_concurrency {
+                break;
+            }
+            let goal = self.kernel.goal(&commitment.goal)?;
+            let Some(project) = goal.project.filter(|p| !p.trim().is_empty()) else {
+                logs.push(format!(
+                    "跳过 {}，目标 {} 未指定项目仓库",
+                    commitment.id, goal.id
+                ));
+                continue;
+            };
+            if let Err(e) = self.assign(&commitment, project.into(), logs) {
+                logs.push(format!("{} 派工失败，{e:#}", commitment.id));
+            }
+        }
+        Ok(())
+    }
+
+    fn assign(
+        &mut self,
+        commitment: &Commitment,
+        repo: PathBuf,
+        logs: &mut Vec<String>,
+    ) -> Result<()> {
+        if self.config.runner == "script" {
+            ensure!(self.env.contains_key("CADRE_SCRIPT"), "未指定 CADRE_SCRIPT");
+        }
+        let branch = commitment.branch.as_deref().context("承诺未指定分支")?;
+        let base = sandbox::default_base(&repo)?;
+        let mut sandbox = sandbox::provision_worktree(&repo, &self.config.work_root, branch, base)?;
+        let (session, token) = match self.kernel.start_session(StartSession {
+            seat: Seat::Operator,
+            scope: commitment.id.clone(),
+            runner: self.config.runner.clone(),
+            model: self.config.model.clone().unwrap_or_default(),
+        }) {
+            Ok(pair) => pair,
+            Err(e) => {
+                cleanup(&repo, &sandbox, logs);
+                return Err(e.into());
+            }
+        };
+        let process = match self.launch(&repo, &mut sandbox, &session, token) {
+            Ok(process) => process,
+            Err(e) => {
+                cleanup(&repo, &sandbox, logs);
+                self.end_if_running(&session.id, EndReason::Crashed)?;
+                return Err(e);
+            }
+        };
+        logs.push(format!(
+            "{} 已派给 {}，进程 {}",
+            commitment.id,
+            session.id,
+            process.pid()
+        ));
+        self.shifts.insert(
+            session.id,
+            Shift {
+                repo,
+                sandbox,
+                process,
+                started: Instant::now(),
+            },
+        );
+        Ok(())
+    }
+
+    fn launch(
+        &self,
+        repo: &Path,
+        sandbox: &mut Sandbox,
+        session: &Session,
+        token: SessionToken,
+    ) -> Result<Box<dyn RunningSession>> {
+        sandbox::name_for_session(repo, sandbox, &session.id)?;
+        let packet = cadre_packet::compile(
+            &self.kernel,
+            &PacketRequest {
+                seat: session.seat,
+                scope: session.scope.clone(),
+                budget_tokens: 8000,
+                session: Some(session.id.clone()),
+            },
+        )?;
+        self.kernel.consume_messages(&token, &packet.message_ids)?;
+        let mut env = self.env.clone();
+        env.insert("CADRE_SESSION_TOKEN".into(), token.0);
+        self.runner.start(&SessionSpec {
+            workdir: sandbox.workdir.clone(),
+            model: self.config.model.clone(),
+            prompt: prompt(&packet.markdown, self.config.shift_max),
+            env,
+            log_path: self.config.work_root.join(format!("{}.log", session.id)),
+        })
     }
 }
+
+fn cleanup(repo: &Path, sandbox: &Sandbox, logs: &mut Vec<String>) {
+    if let Err(e) = sandbox::teardown(repo, sandbox, false) {
+        logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
+    }
+}
+
+fn overdue(elapsed: Duration, max: Duration, grace: Duration) -> bool {
+    elapsed > max.saturating_add(grace)
+}
+
+fn exit_reason(status: CommitmentStatus, exit: &SessionExit) -> EndReason {
+    if status == CommitmentStatus::Verified {
+        return EndReason::Completed;
+    }
+    match exit {
+        SessionExit::Exited { code: 0, .. } => EndReason::Released,
+        SessionExit::Exited { .. } => EndReason::Crashed,
+        SessionExit::Killed => EndReason::Killed,
+    }
+}
+
+fn prompt(markdown: &str, shift: Duration) -> String {
+    let minutes = shift.as_secs() / 60;
+    format!(
+        r#"{markdown}
+
+## 使用说明
+
+你有 {minutes} 分钟，到时前写检查点并 `cadre release`。定期写检查点续租。
+CADRE_SESSION_TOKEN 是会话令牌，切勿打印或分享。CADRE_DB 指向账本，PATH 已包含 cadre 所在目录。
+
+- `cadre brief` 查看交接包。
+- `cadre checkpoint --situation "现状" --next "下一步"` 写检查点。
+- 在干净提交上用 `cadre run -- <验收命令>` 逐项验证并保存凭证 ID。
+- `cadre claim --commitment <承诺ID> --receipt <凭证ID>` 提交声明，多张凭证重复指定 --receipt。
+- `cadre release --situation "现状" --next "下一步"` 交班。
+- `cadre commit new --goal <目标ID> --title "标题" --check "验收命令"` 新开承诺。
+- `cadre decide --question "问题" --choice "选择" --rationale "理由" --cost "选错的代价"` 记录决定。
+- `cadre message <范围ID> "正文"` 发送消息。
+
+做完后先推送分支，再 `cadre claim`，再 `cadre release`。
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests;
