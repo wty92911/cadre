@@ -71,6 +71,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "cadre show <ID> [--events] [--checkpoints]",
         "查看任意对象或它的事件",
     ),
+    (
+        "cadre report [--since 7d] [--until <UTC 时间>]",
+        "负责人简报：进展、花费、待拍板，同一时间窗输出不变",
+    ),
     ("cadre tick | cadre verify", "手动 tick；校验哈希链"),
     ("cadre serve [--runner claude-code] [--once]", "调度循环"),
     ("cadre mcp", "stdio MCP 服务"),
@@ -255,7 +259,7 @@ fn minutes_left(at: Timestamp, now: Timestamp) -> i64 {
 }
 
 /// 毫秒时间戳 → UTC 的 `YYYY-MM-DDTHH:MM:SSZ`。
-fn iso_utc(ms: Timestamp) -> String {
+pub(crate) fn iso_utc(ms: Timestamp) -> String {
     let secs = ms.div_euclid(1000);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // 公历日期换算（Howard Hinnant 的 civil_from_days）
@@ -1798,6 +1802,37 @@ fn find_other(k: &Kernel, id: &str) -> CliResult<Value> {
 }
 
 // ------------------------------------------------------------------ 维护
+
+/// `cadre report`：负责人简报。`--until` 缺省为现在；给定 `--until` 时输出只取决于账本。
+pub fn report(ctx: &Ctx, since: &str, until: Option<&str>) -> CliResult<Reply> {
+    let until = match until {
+        None => now(),
+        Some(raw) => crate::report::parse_iso(raw).ok_or_else(|| {
+            CliError::invalid(
+                format!("看不懂 --until {raw}"),
+                "写成 UTC 时间，例如 --until 2026-12-17 或 --until 2026-12-17T08:00:00Z",
+            )
+        })?,
+    };
+    let since = crate::report::parse_since(since, until).ok_or_else(|| {
+        CliError::invalid(
+            format!("看不懂 --since {since}"),
+            "写成 7d、24h、30m，或 UTC 时间，例如 --since 2026-12-10",
+        )
+    })?;
+    if since >= until {
+        return Err(CliError::invalid(
+            "时间窗的起点不早于终点",
+            "把 --since 调早，或把 --until 调晚，例如 cadre report --since 7d",
+        ));
+    }
+    let k = ctx.kernel()?;
+    let events = k.events(None, None, ALL_EVENTS)?;
+    let r = crate::report::build(&events, crate::report::Window { since, until }, iso_utc);
+    let human = crate::report::render(&r, &Style::stdout());
+    let next = crate::report::next_steps(&r);
+    Ok(Reply::new(&r, human).with_next(next))
+}
 
 pub fn tick(ctx: &Ctx) -> CliResult<Reply> {
     let k = ctx.kernel()?;

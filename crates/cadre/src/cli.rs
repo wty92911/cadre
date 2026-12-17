@@ -76,6 +76,8 @@ pub enum Cmd {
     Release(CheckpointFlags),
     /// 查看任意对象（G-/C-/S-/K-/R-/L-/M-/D-）
     Show(ShowArgs),
+    /// 负责人简报：进展、花费、待拍板（同一账本同一时间窗输出不变）
+    Report(ReportArgs),
     /// 手动 tick：收回过期租约、检测打转
     Tick,
     /// 校验账本哈希链
@@ -84,6 +86,16 @@ pub enum Cmd {
     Serve(ServeArgs),
     /// stdio MCP 服务（令牌来自环境变量 CADRE_SESSION_TOKEN）
     Mcp,
+}
+
+#[derive(Args, Debug)]
+pub struct ReportArgs {
+    /// 时间窗起点：7d、24h、30m（相对终点），或 UTC 时间 2026-12-10[T08:00:00Z]
+    #[arg(long, default_value = "7d")]
+    pub since: String,
+    /// 时间窗终点（UTC 时间，不含）；缺省为现在
+    #[arg(long)]
+    pub until: Option<String>,
 }
 
 #[derive(Args, Debug)]

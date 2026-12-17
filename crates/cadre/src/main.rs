@@ -6,6 +6,7 @@ mod git;
 mod mcp;
 mod ops;
 mod output;
+mod report;
 mod run;
 mod serve;
 mod style;
@@ -258,6 +259,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 checkpoints: a.checkpoints,
             },
         ),
+        Cmd::Report(a) => report(ctx, &a.since, a.until.as_deref()),
         Cmd::Tick => tick(ctx),
         Cmd::Verify => verify(ctx),
         Cmd::Run { .. } | Cmd::Evidence(_) | Cmd::Serve(_) | Cmd::Mcp => {
