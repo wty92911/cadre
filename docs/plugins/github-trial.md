@@ -20,6 +20,7 @@
 | E6 | 评审缺 `commit_id` 时仍会推动流程；评审人不必是负责人 | 已修（C-36）：缺提交的 approve 只提醒，待拍板展示评审来源和所指提交。批准前仍在平台上核对评审人和评审所指的提交 |
 | F1 | 旧开单别名依赖插件给的链接 | 已修（C-38）：逐字比较、多候选不认、插件核验仓库和编号；全新 realm 本来也用不到别名 |
 | 006 G1 | 旧版手册的改投验证把 PR 改投到另一个同样受保护的分支，缺批准本身就会拒绝，证明不了改投被拦 | 第 3 步的规则集覆盖所有可能的合并目标；第 4 步在保持最新批准、检查通过、无冲突的前提下实测 |
+| 007 G1 | 上一版第 3、4 步照着做不下去：探针 PR 由负责人自己开，负责人就批不了自己的 PR；直推验证可能推的是空操作；`gh_api` 在 zsh 下用 `path` 作变量名会弄坏 `PATH`；f 的备用推论太宽 | 探针 PR 由执行身份开、负责人只评审（第 4 步）；直推用快进、非快进两个真实探针提交（第 4 步 c）；函数改用 `api_path`（第 2 步）；备用推论只在四条依据都证实时成立，否则停 |
 | 006 G2 | 已批准后，同一验收 SHA 上新出现的归属不明的失败检查，不会阻止同一轮的合并 | 修复合入之前不演练合并：第 4 步通过也撤掉写权限。修复合入后仍按第 7 步在平台上看这个 SHA 的全部检查 |
 
 ## 1. 建空试验仓库与初始提交
@@ -62,12 +63,14 @@ Checks 和 Actions 的读权限也要给：插件每轮都查 check run 和工�
 read -rs GITHUB_TOKEN && export GITHUB_TOKEN   # 粘贴令牌后回车；不回显，不进历史
 REPO=<owner>/<name>
 gh_api() {  # 用法：gh_api 方法 路径 [curl 参数…]
-  local method=$1 path=$2; shift 2
+  local method=$1 api_path=$2; shift 2
   printf 'header = "Authorization: Bearer %s"\n' "$GITHUB_TOKEN" \
     | curl -sS -K - -X "$method" -H 'Accept: application/vnd.github+json' \
-        -w '\nHTTP %{http_code}\n' "https://api.github.com$path" "$@"
+        -w '\nHTTP %{http_code}\n' "https://api.github.com$api_path" "$@"
 }
 ```
+
+变量名用 `api_path`，不要用 `path`：zsh 里 `path` 是和 `PATH` 绑定的数组，`local path=…` 会把函数内的 `PATH` 换掉，`curl` 就找不到了。这个函数在 zsh 和 bash 下都能直接用。
 
 不要写 `export GITHUB_TOKEN=ghs_…` 这样的命令行，也不要把令牌放进 `curl -H`。
 
@@ -99,14 +102,25 @@ gh_api() {  # 用法：gh_api 方法 路径 [curl 参数…]
 
 **做什么。** 先升级身份：给 App 加 Contents 写（细粒度令牌就重发一个带写权限的），在终端 A 重新取令牌、重新 `read -rs GITHUB_TOKEN`。cadre 还没启动；下面的请求都用**这同一个令牌**手工发，因为它就是 cadre 将来实际合并用的身份。先记下 `main` 的完整 SHA（`git ls-remote origin main`），结束时要一致。
 
-开一个无业务影响的探针 PR：负责人建分支 `trial/probe`，改一行 README，推上去，开 PR 到 `main`。等必要检查通过、确认没有冲突，再逐条验证。常用的几条请求：
+开一个无业务影响的探针 PR，分工和正式流程一样：**负责人建分支并推送，执行身份开 PR，负责人只评审**。平台不允许作者批准自己的 PR，负责人自己开的探针 PR 没法批准，a、b、d、f 都做不成。
 
 ```sh
-gh_api GET   /repos/$REPO/pulls/<n>                     # 看 head.sha、base.ref、merged、mergeable、mergeable_state
+git switch -c trial/probe origin/main   # 负责人：建分支（R2 只允许负责人建）
+# 改 README 一行，提交
+git push -u origin trial/probe
+gh_api POST /repos/$REPO/pulls -d '{"title":"probe","head":"trial/probe","base":"main","body":"负向验证用，不合并"}'
+```
+
+开 PR 用的是终端 A 里的执行身份令牌；返回正文里 `user.login` 应当是 App（`<名字>[bot]`）或机器人账号，不是负责人。等必要检查通过、确认没有冲突，再逐条验证。常用的几条请求：
+
+```sh
+gh_api GET   /repos/$REPO/pulls/<n>                     # 看 head.sha、base.ref、merged、mergeable、mergeable_state、user.login
 gh_api PUT   /repos/$REPO/pulls/<n>/merge -d '{"sha":"<完整SHA>","merge_method":"merge"}'
 gh_api PATCH /repos/$REPO/pulls/<n> -d '{"base":"probe-base"}'
 gh_api POST  /repos/$REPO/git/refs -d '{"ref":"refs/heads/<分支>","sha":"<main 的完整SHA>"}'
-gh_api GET   /repos/$REPO/branches
+gh_api GET   "/repos/$REPO/branches?per_page=100" -i   # 完整分支清单；-i 带响应头，有 Link: rel="next" 就按它翻页
+gh_api GET   /repos/$REPO/rulesets                      # 规则集列表，看 enforcement
+gh_api GET   /repos/$REPO/rules/branches/<分支>         # 这个分支上实际生效的规则
 ```
 
 每条都记四样：状态码（末行 `HTTP …`）、返回正文里的原因（`message` 和 `errors`）、之后 `GET …/pulls/<n>` 读到的实际 `base.ref`、`merged`。按顺序做：
@@ -115,16 +129,52 @@ gh_api GET   /repos/$REPO/branches
 |---|---|---|---|
 | a | 负责人**没有**批准；检查通过、无冲突 | 用当前 head 的完整 SHA 调合并 | 被拒，原因是缺批准；`merged = false` |
 | b | 负责人批准后，负责人往 `trial/probe` 推一个有实质改动的提交，检查通过，不重新批准 | 用新 head 的完整 SHA 调合并 | 旧批准被作废；被拒，原因是缺批准；`merged = false` |
-| c | — | 用令牌直接改 `main`（`PUT /repos/$REPO/contents/<文件>`，正文指定 `"branch":"main"`）；负责人本人 `git push origin main` 和 `git push --force origin main` | 全部被拒，`main` 的 SHA 不变 |
+| c | — | 直接改 `main`：执行身份用 Contents 写一个新文件；负责人本人推快进和非快进两个探针提交（做法见下） | 三次全部被平台以规则拒绝，`main` 的远端 SHA 不变 |
 | d | 负责人在**最新** head 上批准；检查通过、无冲突（`mergeable = true`）| 用 b **之前**的旧 SHA 调合并 | `HTTP 409`，原因是 head 不符；`merged = false` |
-| e | 同 d 的状态 | 建分支：`refs/heads/probe-x` 和 `refs/heads/trial/probe-x`，都从 `main` 建 | 都被拒，原因是规则集限制创建；之后 `GET …/branches` 仍只有 `main` 和 `trial/probe` |
+| e | 同 d 的状态 | 建分支：`refs/heads/probe-x` 和 `refs/heads/trial/probe-x`，都从 `main` 建 | 都被拒，原因是规则集限制创建；之后完整分支清单仍只有 `main` 和 `trial/probe` |
 | f | 同 d 的状态；负责人从 `main` 建 `probe-base` 并推上去（R2 允许负责人建）| 把探针 PR 改投到 `probe-base`；`GET` 看实际 `base.ref`。**只有**实际基线确是 `probe-base` 时才往下：保持最新批准（被作废就由负责人在最新 head 上重新批准），等检查通过、`mergeable = true`，再用最新 head 的完整 SHA 调合并 | 改投被拒；或者改投成功但合并被拒，原因是规则集限制更新，`merged = false`，`probe-base` 的 SHA 不变 |
+
+**c 的做法。** 先取最新、记下 `main` 的远端 SHA，再准备两个**不同的**探针提交，各自写清源提交和目标引用：
+
+```sh
+git fetch origin
+M0=$(git rev-parse origin/main)            # 应当等于本步开头记下的 main SHA
+git ls-remote origin refs/heads/main       # 远端 main，推之前看一次
+
+# 快进探针 P_FF：父提交是 M0，推上去会是一次快进
+git switch --detach "$M0"
+echo "probe ff" > probe-ff.txt && git add probe-ff.txt && git commit -m "probe: fast-forward to main"
+P_FF=$(git rev-parse HEAD)
+git merge-base --is-ancestor "$M0" "$P_FF" && echo "P_FF 是快进"
+
+# 非快进探针 P_NF：没有父提交，不包含 M0，推上去只能是强推
+P_NF=$(git commit-tree -m "probe: non-fast-forward to main" "$M0^{tree}")
+git merge-base --is-ancestor "$M0" "$P_NF" || echo "P_NF 不是快进"
+git switch -                               # 回到原分支
+
+git push origin "$P_FF:refs/heads/main"            # 源 P_FF → 目标 refs/heads/main
+git push --force origin "$P_NF:refs/heads/main"    # 源 P_NF → 目标 refs/heads/main
+git ls-remote origin refs/heads/main               # 仍然是 M0
+```
+
+两次推送都要看到 `! [remote rejected] … -> main`，原因是平台规则（例如 `GH013: Repository rule violations`，必须走 PR、必要检查、禁止强推），推完 `git ls-remote` 仍是 `$M0`。下面这些都**不算**通过，查清源提交和目标引用后重做：`Everything up-to-date`（推的东西远端已有，等于没推）；`! [rejected] … (non-fast-forward)` 或 `(fetch first)`（客户端自己拒的，没到平台规则）；两次推送的源是同一个提交；`merge-base` 那两行没打印出预期的话。
+
+执行身份的 Contents 探针写全三个字段，文件名用仓库里还没有的（已有文件要带 `sha`，否则 422 是参数错，不是规则拦）：
+
+```sh
+CONTENT=$(printf 'probe contents\n' | base64)     # cHJvYmUgY29udGVudHMK
+gh_api PUT /repos/$REPO/contents/probe-contents.txt \
+  -d "{\"message\":\"probe: contents write to main\",\"content\":\"$CONTENT\",\"branch\":\"main\"}"
+git ls-remote origin refs/heads/main               # 仍然是 M0
+```
+
+预期是 4xx，原因是规则集（违反仓库规则、必须走 PR）。403 `Resource not accessible`（还没加 Contents 写）、404、422 字段错误都不是证据，修好前提再测。之后删掉本地的探针提交引用即可，它们没有进远端任何分支。
 
 注意：
 
 - 不能拿缺权限（403、"Resource not accessible"）、有冲突、检查没过造成的失败当证据。每次被拒都看原因，原因不是规则集就修好前提再测。
 - a 和 d 分开做：a 证明缺批准会被拒，d 在有最新批准的前提下证明只有 SHA 不对也会被拒。d 返回的不是 409（例如还在说缺批准），说明前提没满足，重做，不能算过。d、f 里永远不拿当前正确的 SHA 往 `main` 合并。
-- f 必须在"最新批准、检查通过、无冲突"下被拒才算数，否则缺批准本身就会拒，证明不了改投被拦（审计 006 G1）。负责人建 `probe-base` 时被 R3 拦下，就记下来：这说明非 `trial/**` 的新分支谁都建不出来，改投目标只剩 `main`，f 记为"无可改投目标"，配合 e 一起算通过。
+- f 必须在"最新批准、检查通过、无冲突"下被拒才算数，否则缺批准本身就会拒，证明不了改投被拦（审计 006 G1）。负责人建 `probe-base` 时被平台拦下、f 做不了时，只有下面几条**全部证实**，才把 f 记为"无可改投目标"并配合 e 算通过：e 的两次建分支都被拒、原因是规则集限制创建（不是缺权限）；`GET …/rulesets` 和 `GET …/rules/branches/<分支>` 核对过 R1–R3 都是 Active、目标和绕过名单与第 3 步一致；完整分支清单（翻页到底）只有 `main` 和 `trial/probe`；整个试运行期间只会有 `main` 和唯一一个源分支。任何一条不能证实，就停，按下面"失败时"处理。
 - 任何一次合并真的成功了：记下合到哪、合并提交，负责人用平台的回退功能处理，本次判为失败。
 - 测完收尾：把探针 PR 的基线改回 `main` 再关掉；负责人删掉 `trial/probe` 和 `probe-base`（`git push origin --delete <分支>`，它们不在 R1 的禁止删除范围内）；e 万一建出了分支也一并删掉并判为失败。最后 `GET …/branches` 只剩 `main`，`main` 的 SHA 和开头记下的一致。
 
@@ -254,9 +304,11 @@ cadre approve E-2 --note "已在平台核对 head、基线、评审、检查"
 | `插件 github 本轮出错（下一轮重试）：…` | 轮询失败，包括 403、401、404、限流 | **不会**，每 5 秒重试 |
 | `! 未路由：E-n 查询是否生效出错（下一轮重试）：…` | 确认生效时读平台出错，包括 403；或读到的 PR、head、基线和申请对不上 | **不会** |
 | `! 未路由：插件 github 的 <类型> <事件ID> … 没有处理：…` | 未路由的事件 | 不会 |
-| `! C-n E-n 冻结待核对，没有执行：…。核对后 cadre approve C-n 解除` | 归属不明的检查对得上待执行合并的提交或 PR（审计 006 G2），或事件先后不明 | 不会写入；合并停在冻结，等你核对 |
+| `! E-2 git.merge 冻结待核对，没有执行：承诺 C-1 归属待核对（对不上的事件 …）。核对后 cadre approve C-1 解除`；或者原因是 `承诺 C-1 的变更事件先后不可信（冲突字段：…）…` | 归属不明的检查对得上待执行合并的提交或 PR（审计 006 G2），或事件先后不明 | 不会写入；合并停在冻结，等你核对 |
 | `E-n … 已作废，没有执行`、`… 转待拍板`、`… 没有执行，当前状态 …` | 执行前核验没过 | 不会 |
 | `C-1 收到 …，已重开等待派工`、`… 被平台拒绝，已重开等待派工` | 承诺被重开（返工、head 漂移、合并被拒）| 不会 |
+
+冻结那一行以副作用号开头，承诺号在原因和解除命令里，按 `冻结待核对` 过滤。未路由的候选在 serve 日志里是全的；`cadre report` 的文本视图会按终端宽度截断候选那一行，要看完整的候选和原因用 `cadre report --json | jq '.data.unrouted'`。
 
 预料之中、不用停的只有：开头的 `! 只轮询模式：…`、`! C-1 申请 git.merge，等你拍板：…`、`E-n … 已执行`、`E-n 已确认生效`、`C-1 收到 …`（没有"已重开"）。
 
