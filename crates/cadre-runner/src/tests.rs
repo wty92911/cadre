@@ -112,12 +112,13 @@ fn script_kill_reaps_process() {
 fn usage_from_last_result_ignores_noise() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("session.log");
+    // 字段名取自本机 claude / codex CLI 的实际输出。
     fs::write(
         &log,
         r#"{"type":"result","usage":{"input_tokens":1,"output_tokens":2}}
 stderr
-{"type":"result","usage":{"input_tokens":3,"output_tokens":4,"cache":42}}
-{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":6}}
+{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":24835,"cache_read_input_tokens":17988,"output_tokens":4,"cache_creation":{"ephemeral_1h_input_tokens":24835}}}
+{"type":"turn.completed","usage":{"input_tokens":15220,"cached_input_tokens":9472,"cache_write_input_tokens":7,"output_tokens":5,"reasoning_output_tokens":0}}
 {"bad json"#,
     )
     .unwrap();
@@ -125,18 +126,42 @@ stderr
         read_usage(&log, Builtin::Claude),
         Some(Usage {
             input_tokens: 3,
-            output_tokens: 4
+            output_tokens: 4,
+            cache_read_tokens: 17988,
+            cache_write_tokens: 24835
         })
     );
     assert_eq!(
         read_usage(&log, Builtin::Codex),
         Some(Usage {
-            input_tokens: 5,
-            output_tokens: 6
+            input_tokens: 15220,
+            output_tokens: 5,
+            cache_read_tokens: 9472,
+            cache_write_tokens: 7
         })
     );
     fs::write(&log, r#"{"type":"result"}"#).unwrap();
     assert_eq!(read_usage(&log, Builtin::Claude), None);
+}
+
+#[test]
+fn usage_without_cache_fields_defaults_to_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("session.log");
+    fs::write(
+        &log,
+        r#"{"type":"turn.completed","usage":{"input_tokens":5,"output_tokens":6}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        read_usage(&log, Builtin::Codex),
+        Some(Usage {
+            input_tokens: 5,
+            output_tokens: 6,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0
+        })
+    );
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {

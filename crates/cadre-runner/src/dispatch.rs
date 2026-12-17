@@ -174,8 +174,11 @@ impl DispatchState {
                     let mut detail = format!("退出码 {code}");
                     if let Some(usage) = usage {
                         detail.push_str(&format!(
-                            "，输入 {}、输出 {} 个 token",
-                            usage.input_tokens, usage.output_tokens
+                            "，输入 {}、输出 {}、缓存读 {}、缓存写 {} 个 token",
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.cache_read_tokens,
+                            usage.cache_write_tokens
                         ));
                     }
                     detail
