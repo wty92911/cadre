@@ -114,3 +114,238 @@ fn gated_effect_executes_only_after_gate() {
         .unwrap();
     assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
 }
+
+fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// 开一个承诺并让它过闸门（已验收），返回承诺 ID。
+fn verified_commitment(k: &Kernel, g: &str, repo: &std::path::Path) -> Id {
+    let c = k
+        .open_commitment_by(
+            &Actor::Principal,
+            NewCommitment {
+                goal: g.into(),
+                title: "加一个功能".into(),
+                traces_to: vec![],
+                acceptance: Acceptance {
+                    checks: vec![],
+                    criteria: vec![],
+                },
+                risk: Risk::Low,
+                branch: Some("feature".into()),
+            },
+            WriteOpts::default(),
+        )
+        .unwrap()
+        .id;
+    git(repo, &["init", "-q"]);
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "第一版"]);
+    let sha = git(repo, &["rev-parse", "HEAD"]);
+    let (_, token) = k
+        .start_session(StartSession {
+            seat: Seat::Operator,
+            scope: c.clone(),
+            runner: "test".into(),
+            model: "test".into(),
+        })
+        .unwrap();
+    let receipt = k
+        .execute(
+            &token,
+            cadre_kernel::ExecRequest {
+                cmd: "true".into(),
+                cwd: repo.to_path_buf(),
+                evidence: None,
+            },
+            cadre_kernel::ExecIo::discard(),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    let claim = k
+        .claim(
+            &token,
+            NewClaim {
+                commitment: c.clone(),
+                sha,
+                base: None,
+                receipts: vec![receipt.id],
+                notes: String::new(),
+            },
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+    k.release(
+        &token,
+        NewCheckpoint {
+            situation: "过闸门".into(),
+            next_action: "等评审".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    c
+}
+
+#[test]
+fn h3_review_and_check_route_by_change_and_head() {
+    // 审计 003 H3：预登记 PR #7，首轮夹具里 PR 的评审、行评、同一 head 的失败检查都要送到承诺。
+    let dir = tempfile::tempdir().unwrap();
+    let (k, g) = kernel();
+    let c = verified_commitment(&k, &g, dir.path());
+    let open = k
+        .request_effect(
+            &Actor::Principal,
+            &c,
+            EffectRequest {
+                kind: EffectKind::ChangeOpen,
+                plugin: "github".into(),
+                target: None,
+                params: json!({ "head": "feature", "base": "main", "title": "加一个功能" }),
+            },
+        )
+        .unwrap();
+    k.record_effect_executed(
+        &open.record.id,
+        EffectOutcome {
+            external_ref: Some("https://github.com/acme/widgets/pull/7".into()),
+            change: Some("acme/widgets#7".into()),
+            detail: json!({ "number": 7 }),
+        },
+    )
+    .unwrap();
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    assert_eq!(k.watch_cursor("github").unwrap(), None);
+
+    let mut h = host("poll_first.json");
+    let polled = h.poll_routed(&k).unwrap();
+
+    let observed: Vec<serde_json::Value> = k
+        .events(Some(&c), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kinds::EXTERNAL_OBSERVED)
+        .map(|e| e.payload)
+        .collect();
+    let ids: Vec<&str> = observed.iter().map(|p| p["id"].as_str().unwrap()).collect();
+    // PR 已开、行评、评审（及负责人动作）、同 head 的失败检查。
+    assert_eq!(
+        ids,
+        [
+            "gh-event:1001",
+            "gh-event:1002",
+            "gh-event:1003",
+            "gh-event:1003:principal",
+            "gh-check-run:9001",
+        ]
+    );
+    // 无关的：议题评论、推到 main 的负责人推送、main 上的工作流运行（head 不同）。
+    assert_eq!(polled.unrouted, 3);
+    assert_eq!(polled.recorded.len(), 5);
+    // 失败检查按机制重开承诺并发 actionable 消息。
+    assert!(
+        polled
+            .wakes
+            .iter()
+            .any(|w| w.kind == ExternalKind::CheckCompleted && w.reopened),
+        "{:?}",
+        polled.wakes
+    );
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    assert!(
+        k.events(Some(&c), None, 10_000)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+    );
+    // 处理完才推进游标。
+    assert!(k.watch_cursor("github").unwrap().unwrap().contains("1005"));
+}
+
+#[test]
+fn h3_check_on_stale_head_is_not_routed() {
+    // 承诺的 head 已推进（PR 有新提交），旧 head 上的失败检查不再影响承诺。
+    let dir = tempfile::tempdir().unwrap();
+    let (k, g) = kernel();
+    let c = verified_commitment(&k, &g, dir.path());
+    let open = k
+        .request_effect(
+            &Actor::Principal,
+            &c,
+            EffectRequest {
+                kind: EffectKind::ChangeOpen,
+                plugin: "github".into(),
+                target: None,
+                params: json!({}),
+            },
+        )
+        .unwrap();
+    k.record_effect_executed(
+        &open.record.id,
+        EffectOutcome {
+            external_ref: Some("https://github.com/acme/widgets/pull/7".into()),
+            change: Some("acme/widgets#7".into()),
+            detail: json!({ "number": 7 }),
+        },
+    )
+    .unwrap();
+    let trust = PluginTrust {
+        plugin: "github".into(),
+        principals: vec!["owner".into()],
+        attests_principal: true,
+    };
+    let ev = |id: &str, kind: ExternalKind, sha: &str, data: serde_json::Value| WatchEvent {
+        id: id.into(),
+        kind,
+        external_ref: format!("https://github.com/acme/widgets/x/{id}"),
+        change: (kind != ExternalKind::CheckCompleted).then(|| "acme/widgets#7".into()),
+        head_sha: Some(sha.into()),
+        actor: ExternalActor {
+            account: "bot".into(),
+        },
+        body: None,
+        data,
+        occurred_at: None,
+    };
+    let polled = k
+        .record_routed_observations(
+            &trust,
+            None,
+            PollResult {
+                events: vec![
+                    ev("u1", ExternalKind::ChangeUpdated, "new222", json!({})),
+                    ev(
+                        "k1",
+                        ExternalKind::CheckCompleted,
+                        "old111",
+                        json!({ "conclusion": "failure" }),
+                    ),
+                ],
+                cursor: Some("c1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(polled.recorded.len(), 1);
+    assert_eq!(polled.unrouted, 1);
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    assert_eq!(k.watch_cursor("github").unwrap().as_deref(), Some("c1"));
+}

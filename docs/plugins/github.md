@@ -74,6 +74,8 @@ attests_principal = true
 | 负责人账号做的上述动作 | | 额外一条 `principal.acted`，`data.action` 说明动作 | `<原事件ID>:principal` |
 | `PushEvent` | 仅负责人 | `principal.acted`（`action = pushed`）| `gh-event:<事件ID>:principal` |
 
+每条事件的 `external_ref` 是它自己的链接（评审、行评、运行的地址）；所属 PR 写在 `change`，格式 `owner/repo#编号`（PR 事件、评审、行评、PR 下的讨论）；提交写在 `head_sha`（PR 事件是 PR 的 head，check run 和工作流运行是被检查的提交，评审和行评是它们针对的提交）。check run 和工作流运行不填 `change`，由内核按 head 找变更。`change.open` 的执行结果也带 `change`。
+
 `check.completed` 的 `data.conclusion` 归一成 `success` / `failure` / `cancelled` / `neutral`，原值在 `data.raw_conclusion`。其他仓库事件（star、fork 等）忽略。
 
 **不可信正文。** 带正文的事件在 `data.body_trusted` 标出作者是否负责人；内核落账时按自己配置的负责人账号再判一次，非负责人一律 `untrusted(plugin:github)`（AUT-4）。插件只对负责人产出 `principal.acted`，否则内核整批拒收。

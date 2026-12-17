@@ -2149,6 +2149,8 @@ fn watch(id: &str, kind: ExternalKind, r: &str, account: &str) -> WatchEvent {
         id: id.into(),
         kind,
         external_ref: r.into(),
+        change: None,
+        head_sha: None,
         actor: ExternalActor {
             account: account.into(),
         },
@@ -2262,6 +2264,7 @@ fn n1_issue_effect_on_change_target_is_denied() {
         &open.record.id,
         EffectOutcome {
             external_ref: Some("plat://changes/8".into()),
+            change: None,
             detail: serde_json::Value::Null,
         },
     )

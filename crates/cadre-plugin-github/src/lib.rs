@@ -338,7 +338,11 @@ impl<T: Transport> Plugin<T> {
             });
             for e in &fresh {
                 track_heads(&mut cur.heads, e);
-                events.extend(map_repo_event(e, &self.config.principals));
+                events.extend(map_repo_event(
+                    e,
+                    &self.config.repo,
+                    &self.config.principals,
+                ));
             }
             if let Some(max) = fresh.last().and_then(|e| s(e, "/id")) {
                 cur.event_id = Some(max.to_string());
@@ -427,7 +431,8 @@ impl<T: Transport> Plugin<T> {
                             .map(str::to_string)
                             .unwrap_or(format!("{html}/pull/{n}")),
                     ),
-                    detail: json!({ "number": n }),
+                    change: Some(change_key(&self.config.repo, n)),
+                    detail: json!({ "number": n, "head_sha": s(&r.body, "/head/sha") }),
                 })
             }
             EffectKind::ChangeComment | EffectKind::IssueComment => {
@@ -452,6 +457,7 @@ impl<T: Transport> Plugin<T> {
                     "issues"
                 };
                 Ok(EffectOutcome {
+                    change: None,
                     external_ref: Some(
                         s(&r.body, "/html_url")
                             .map(str::to_string)
@@ -485,6 +491,7 @@ impl<T: Transport> Plugin<T> {
                     )?;
                 }
                 Ok(EffectOutcome {
+                    change: None,
                     external_ref: Some(format!("{html}/pull/{n}#labels={}", labels.join(","))),
                     detail: json!({ "number": n, "labels": labels, "reviewers": reviewers }),
                 })
@@ -509,6 +516,7 @@ impl<T: Transport> Plugin<T> {
                     None,
                 )?;
                 Ok(EffectOutcome {
+                    change: None,
                     external_ref: Some(format!("{html}/pull/{n}#merged")),
                     detail: json!({ "number": n, "sha": r.body.get("sha").cloned().unwrap_or(Value::Null) }),
                 })
@@ -731,10 +739,20 @@ pub fn api_error(method: &str, path: &str, resp: &Response) -> RpcError {
 
 // ---------- 事件映射 ----------
 
+/// 变更请求的稳定引用："仓库#编号"。change.open 的执行结果和事件的 `change` 用同一写法。
+pub fn change_key(repo: &str, number: u64) -> String {
+    format!("{repo}#{number}")
+}
+
+/// 事件所属变更请求、对应提交：(change, head_sha)。
+type Link = (Option<String>, Option<String>);
+
+#[allow(clippy::too_many_arguments)]
 fn neutral(
     id: String,
     kind: ExternalKind,
     external_ref: &str,
+    link: Link,
     account: &str,
     body: Option<&str>,
     mut data: Value,
@@ -749,6 +767,8 @@ fn neutral(
         id,
         kind,
         external_ref: external_ref.to_string(),
+        change: link.0,
+        head_sha: link.1,
         actor: ExternalActor {
             account: account.to_string(),
         },
@@ -766,6 +786,8 @@ fn principal_acted(base: &WatchEvent, action: &str, principals: &[String]) -> Op
             id: format!("{}:principal", base.id),
             kind: ExternalKind::PrincipalActed,
             external_ref: base.external_ref.clone(),
+            change: base.change.clone(),
+            head_sha: base.head_sha.clone(),
             actor: base.actor.clone(),
             body: None,
             data: json!({ "action": action, "event": base.id }),
@@ -774,7 +796,8 @@ fn principal_acted(base: &WatchEvent, action: &str, principals: &[String]) -> Op
 }
 
 /// 把一条仓库事件（`/repos/{repo}/events` 的元素）映射成中性事件。不关心的事件返回空。
-pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
+/// `repo` 是配置的仓库（`owner/name`），用来写变更请求的稳定引用。
+pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<WatchEvent> {
     let Some(eid) = s(e, "/id") else {
         return Vec::new();
     };
@@ -783,6 +806,7 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
     let at = s(e, "/created_at");
     let p = e.get("payload").cloned().unwrap_or(Value::Null);
     let action = s(&p, "/action").unwrap_or("");
+    let key = |n: Option<&Value>| n.and_then(Value::as_u64).map(|n| change_key(repo, n));
     let mut out = Vec::new();
     let mut push = |ev: WatchEvent, act: &str| {
         let extra = principal_acted(&ev, act, principals);
@@ -813,6 +837,10 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id,
                     kind,
                     s(pr, "/html_url").unwrap_or(""),
+                    (
+                        key(p.get("number").or(pr.get("number"))),
+                        s(pr, "/head/sha").map(str::to_string),
+                    ),
                     actor,
                     body,
                     data,
@@ -840,6 +868,10 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id,
                     ExternalKind::ReviewSubmitted,
                     url,
+                    (
+                        key(p["pull_request"].get("number")),
+                        s(r, "/commit_id").map(str::to_string),
+                    ),
                     actor,
                     s(r, "/body"),
                     data,
@@ -859,6 +891,10 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id,
                     ExternalKind::ReviewComment,
                     s(c, "/html_url").unwrap_or(""),
+                    (
+                        key(p["pull_request"].get("number")),
+                        s(c, "/commit_id").map(str::to_string),
+                    ),
                     actor,
                     s(c, "/body"),
                     data,
@@ -885,6 +921,10 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id,
                     kind,
                     s(c, "/html_url").unwrap_or(""),
+                    (
+                        on_change.then(|| key(p["issue"].get("number"))).flatten(),
+                        None,
+                    ),
                     actor,
                     s(c, "/body"),
                     data,
@@ -907,6 +947,7 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id,
                     kind,
                     s(i, "/html_url").unwrap_or(""),
+                    (None, None),
                     actor,
                     body,
                     data,
@@ -923,6 +964,8 @@ pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
                     id: format!("{id}:principal"),
                     kind: ExternalKind::PrincipalActed,
                     external_ref: format!("{}#{r}", s(e, "/repo/name").unwrap_or("")),
+                    change: None,
+                    head_sha: s(&p, "/head").map(str::to_string),
                     actor: ExternalActor { account: actor.into() },
                     body: None,
                     data: json!({ "action": "pushed", "ref": r, "head_sha": s(&p, "/head"), "created_at": at }),
@@ -952,6 +995,7 @@ pub fn map_check_run(run: &Value, principals: &[String]) -> WatchEvent {
         format!("gh-check-run:{id}"),
         ExternalKind::CheckCompleted,
         s(run, "/html_url").unwrap_or(""),
+        (None, s(run, "/head_sha").map(str::to_string)),
         &format!("app/{app}"),
         None,
         json!({
@@ -974,6 +1018,7 @@ pub fn map_workflow_run(run: &Value, principals: &[String]) -> WatchEvent {
         format!("gh-workflow-run:{id}:{attempt}"),
         ExternalKind::CheckCompleted,
         s(run, "/html_url").unwrap_or(""),
+        (None, s(run, "/head_sha").map(str::to_string)),
         actor,
         None,
         json!({

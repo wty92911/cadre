@@ -352,19 +352,19 @@ fn closed_and_merged_changes_map_and_untrack_heads() {
                  "head": {"sha": "aaa111"}}}})
     };
     let p = vec!["owner".to_string()];
-    let m = map_repo_event(&pr_event("1", "closed", true), &p);
+    let m = map_repo_event(&pr_event("1", "closed", true), "acme/widgets", &p);
     assert_eq!(m[0].kind, ExternalKind::ChangeMerged);
     assert_eq!(m[1].data["action"], "merged");
     assert_eq!(
-        map_repo_event(&pr_event("2", "closed", false), &p)[0].kind,
+        map_repo_event(&pr_event("2", "closed", false), "acme/widgets", &p)[0].kind,
         ExternalKind::ChangeClosed
     );
     assert_eq!(
-        map_repo_event(&pr_event("3", "synchronize", false), &[])[0].kind,
+        map_repo_event(&pr_event("3", "synchronize", false), "acme/widgets", &[])[0].kind,
         ExternalKind::ChangeUpdated
     );
     assert_eq!(
-        map_repo_event(&pr_event("3", "synchronize", false), &[]).len(),
+        map_repo_event(&pr_event("3", "synchronize", false), "acme/widgets", &[]).len(),
         1
     );
     let mut heads = vec!["aaa111".to_string()];
@@ -373,12 +373,12 @@ fn closed_and_merged_changes_map_and_untrack_heads() {
     let issue = json!({"id": "5", "type": "IssuesEvent", "actor": {"login": "x"},
         "payload": {"action": "closed", "issue": {"number": 3, "html_url": "u"}}});
     assert_eq!(
-        map_repo_event(&issue, &p)[0].kind,
+        map_repo_event(&issue, "acme/widgets", &p)[0].kind,
         ExternalKind::IssueClosed
     );
     let labeled = json!({"id": "6", "type": "IssuesEvent", "actor": {"login": "x"},
         "payload": {"action": "labeled", "issue": {}}});
-    assert!(map_repo_event(&labeled, &p).is_empty());
+    assert!(map_repo_event(&labeled, "acme/widgets", &p).is_empty());
 }
 
 #[test]

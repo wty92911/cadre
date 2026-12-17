@@ -197,6 +197,8 @@ fn principal_acted_from_non_principal_is_rejected() {
             id: "p1".into(),
             kind: ExternalKind::PrincipalActed,
             external_ref: "fake://1".into(),
+            change: None,
+            head_sha: None,
             actor: ExternalActor {
                 account: "impostor".into(),
             },
@@ -278,6 +280,7 @@ fn effects_are_gated_before_execution() {
             &merge.record.id,
             EffectOutcome {
                 external_ref: None,
+                change: None,
                 detail: Value::Null,
             },
         )
@@ -290,6 +293,7 @@ fn effects_are_gated_before_execution() {
                 "E-1",
                 EffectOutcome {
                     external_ref: None,
+                    change: None,
                     detail: Value::Null,
                 }
             )
@@ -606,6 +610,8 @@ fn conflicting_external_event_rolls_back_batch() {
         id: id.into(),
         kind,
         external_ref: "fake://x".into(),
+        change: None,
+        head_sha: None,
         actor: ExternalActor {
             account: "robot".into(),
         },
