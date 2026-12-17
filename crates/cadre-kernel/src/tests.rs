@@ -1,0 +1,1294 @@
+//! 内核单元测试：逐条覆盖 m0-spec 第 1 节的规则。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use super::*;
+
+// ------------------------------------------------------------------ 夹具
+
+const TTL: i64 = 60_000;
+const SHA: &str = "abc123";
+
+struct FakeClock(AtomicI64);
+
+impl FakeClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(1_000_000)))
+    }
+    fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> Timestamp {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+fn config() -> KernelConfig {
+    KernelConfig {
+        lease_ttl_ms: TTL,
+        loop_threshold: 3,
+        realm: "test".into(),
+    }
+}
+
+fn setup() -> (Kernel, Arc<FakeClock>) {
+    let clock = FakeClock::new();
+    let k = Kernel::in_memory(config(), clock.clone()).unwrap();
+    (k, clock)
+}
+
+fn new_goal(title: &str) -> NewGoal {
+    NewGoal {
+        title: title.into(),
+        intent: format!("{title} 的意图"),
+        charter: String::new(),
+        mode: GoalMode::Deliver,
+        parent: None,
+        project: None,
+    }
+}
+
+fn goal(k: &Kernel) -> Goal {
+    k.create_goal(&Actor::Principal, new_goal("目标"), WriteOpts::default())
+        .unwrap()
+}
+
+fn new_commit(goal: &str, checks: &[&str]) -> NewCommitment {
+    NewCommitment {
+        goal: goal.into(),
+        title: "承诺".into(),
+        traces_to: vec![],
+        acceptance: Acceptance {
+            checks: checks
+                .iter()
+                .map(|c| Check {
+                    run: (*c).into(),
+                    expect: Expect::Exit0,
+                })
+                .collect(),
+            criteria: vec![],
+        },
+        risk: Risk::Low,
+        branch: None,
+    }
+}
+
+fn commit(k: &Kernel, goal: &str, checks: &[&str]) -> Commitment {
+    k.open_commitment_by(
+        &Actor::Principal,
+        new_commit(goal, checks),
+        WriteOpts::default(),
+    )
+    .unwrap()
+}
+
+fn join_as(k: &Kernel, seat: Seat, scope: &str) -> Result<(Session, SessionToken)> {
+    k.start_session(StartSession {
+        seat,
+        scope: scope.into(),
+        runner: "manual".into(),
+        model: "test".into(),
+    })
+}
+
+fn join(k: &Kernel, scope: &str) -> (Session, SessionToken) {
+    join_as(k, Seat::Operator, scope).unwrap()
+}
+
+fn cp(next: &str) -> NewCheckpoint {
+    NewCheckpoint {
+        situation: "进行中".into(),
+        next_action: next.into(),
+        ..Default::default()
+    }
+}
+
+fn receipt(cmd: &str, sha: Option<&str>, exit_code: i32, dirty: bool) -> NewReceipt {
+    NewReceipt {
+        cmd: cmd.into(),
+        cwd: "/tmp".into(),
+        sha: sha.map(Into::into),
+        dirty,
+        exit_code,
+        output_hash: "h".into(),
+        output_tail: String::new(),
+        started_at: 0,
+        ended_at: 1,
+    }
+}
+
+fn rec(k: &Kernel, t: &SessionToken, cmd: &str, exit_code: i32) -> Id {
+    k.record_receipt(
+        t,
+        receipt(cmd, Some(SHA), exit_code, false),
+        WriteOpts::default(),
+    )
+    .unwrap()
+    .id
+}
+
+fn claim_with(k: &Kernel, t: &SessionToken, c: &str, sha: &str, receipts: &[&Id]) -> Claim {
+    k.claim(
+        t,
+        NewClaim {
+            commitment: c.into(),
+            sha: sha.into(),
+            receipts: receipts.iter().map(|r| (*r).clone()).collect(),
+            notes: String::new(),
+        },
+        WriteOpts::default(),
+    )
+    .unwrap()
+}
+
+fn key(k: &str) -> WriteOpts {
+    WriteOpts {
+        idempotency_key: Some(k.into()),
+    }
+}
+
+fn all_events(k: &Kernel) -> Vec<Event> {
+    k.events(None, None, usize::MAX).unwrap()
+}
+
+fn count_kind(k: &Kernel, kind: &str) -> usize {
+    all_events(k).iter().filter(|e| e.kind == kind).count()
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T>) -> ErrorCode {
+    r.unwrap_err().code
+}
+
+impl Kernel {
+    fn exec_sql(&self, sql: &str) {
+        self.read(|c| c.execute_batch(sql).st()).unwrap();
+    }
+
+    /// 所有投影表的内容，用于比较重放前后。
+    fn projection_snapshot(&self) -> Vec<String> {
+        self.read(|c| {
+            let mut out = Vec::new();
+            for t in store::PROJECTION_TABLES {
+                let mut stmt = c.prepare(&format!("SELECT * FROM {t} ORDER BY 1")).st()?;
+                let n = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |r| {
+                        let mut cols = Vec::new();
+                        for i in 0..n {
+                            cols.push(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?));
+                        }
+                        Ok(cols.join("|"))
+                    })
+                    .st()?;
+                for row in rows {
+                    out.push(format!("{t}: {}", row.st()?));
+                }
+            }
+            Ok(out)
+        })
+        .unwrap()
+    }
+}
+
+// ------------------------------------------------------------------ 基础
+
+#[test]
+fn kernel_is_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Kernel>();
+}
+
+#[test]
+fn ids_are_prefixed_and_sequential() {
+    let (k, _) = setup();
+    let g1 = goal(&k);
+    let g2 = goal(&k);
+    let c1 = commit(&k, &g1.id, &[]);
+    assert_eq!(
+        (g1.id.as_str(), g2.id.as_str(), c1.id.as_str()),
+        ("G-1", "G-2", "C-1")
+    );
+    assert_eq!(c1.branch.as_deref(), Some("cadre/G-1/C-1"));
+    assert_eq!(c1.status, CommitmentStatus::Open);
+    let (s, _) = join(&k, &c1.id);
+    assert_eq!(s.id, "S-1");
+}
+
+#[test]
+fn stream_seq_starts_at_one_and_chain_links() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    k.checkpoint(&t, cp("下一步"), WriteOpts::default())
+        .unwrap();
+    let evs = k.events(Some(&c.id), None, 100).unwrap();
+    let seqs: Vec<u64> = evs.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, (1..=evs.len() as u64).collect::<Vec<_>>());
+    let all = all_events(&k);
+    assert_eq!(all[0].prev_hash, store::GENESIS);
+    for w in all.windows(2) {
+        assert_eq!(w[1].prev_hash, w[0].hash);
+    }
+    assert_eq!(k.verify_chain().unwrap(), all.len() as u64);
+    // after 过滤
+    let tail = k.events(None, Some(&all[1].id), 100).unwrap();
+    assert_eq!(tail.len(), all.len() - 2);
+    assert_eq!(code(k.events(None, Some("nope"), 1)), ErrorCode::NotFound);
+}
+
+// ------------------------------------------------------------------ 租约与 fencing
+
+#[test]
+fn lease_held_when_scope_taken() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s1, _) = join(&k, &c.id);
+    assert_eq!(
+        k.commitment(&c.id).unwrap().status,
+        CommitmentStatus::Active
+    );
+    clock.advance(1_000);
+    let err = join_as(&k, Seat::Operator, &c.id).unwrap_err();
+    assert_eq!(err.code, ErrorCode::LeaseHeld);
+    assert!(err.fix.contains(&s1.id), "fix 要写明持有者：{}", err.fix);
+    assert!(err.fix.contains("59 秒"), "fix 要写明到期时间：{}", err.fix);
+}
+
+#[test]
+fn epoch_increments_per_acquisition() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s1, t1) = join(&k, &c.id);
+    assert_eq!(s1.epoch, 1);
+    k.release(&t1, cp("交给下一班")).unwrap();
+    let (s2, _) = join(&k, &c.id);
+    assert_eq!(s2.epoch, 2);
+    clock.advance(TTL + 1);
+    k.tick().unwrap();
+    let (s3, _) = join(&k, &c.id);
+    assert_eq!(s3.epoch, 3);
+    assert_eq!(k.lease(&c.id).unwrap().unwrap().epoch, 3);
+}
+
+#[test]
+fn ended_session_writes_rejected_without_events() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s1, t1) = join(&k, &c.id);
+    clock.advance(TTL + 1);
+    k.tick().unwrap();
+    let (_s2, _t2) = join(&k, &c.id);
+    let before = all_events(&k).len();
+
+    assert_eq!(
+        code(k.checkpoint(&t1, cp("x"), WriteOpts::default())),
+        ErrorCode::SessionEnded
+    );
+    assert_eq!(
+        code(k.record_receipt(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
+        ErrorCode::SessionEnded
+    );
+    assert_eq!(
+        code(k.claim(
+            &t1,
+            NewClaim {
+                commitment: c.id.clone(),
+                sha: SHA.into(),
+                receipts: vec![],
+                notes: String::new()
+            },
+            WriteOpts::default()
+        )),
+        ErrorCode::SessionEnded
+    );
+    assert_eq!(code(k.release(&t1, cp("x"))), ErrorCode::SessionEnded);
+    assert_eq!(code(k.consume_messages(&t1, &[])), ErrorCode::SessionEnded);
+    assert_eq!(code(k.authenticate(&t1)), ErrorCode::SessionEnded);
+    assert_eq!(
+        code(k.message_from_session(
+            &t1,
+            NewMessage {
+                to: c.id.clone(),
+                kind: MessageKind::Fyi,
+                body: "hi".into(),
+                taint: Taint::Trusted
+            },
+            WriteOpts::default()
+        )),
+        ErrorCode::SessionEnded
+    );
+    assert_eq!(all_events(&k).len(), before, "被拒的写入不能产生事件");
+    assert_eq!(
+        k.session(&s1.id).unwrap().end_reason,
+        Some(EndReason::LeaseLost)
+    );
+}
+
+#[test]
+fn stale_epoch_rejected_without_events() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t1) = join(&k, &c.id);
+    // 模拟租约被另一个持有者以更高 epoch 拿走，而旧会话的进程还在跑。
+    k.exec_sql(&format!(
+        "UPDATE leases SET session = 'S-99', epoch = 2 WHERE scope = '{}'",
+        c.id
+    ));
+    let before = all_events(&k).len();
+    let err = k
+        .checkpoint(&t1, cp("x"), WriteOpts::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleEpoch);
+    assert!(err.message.contains("S-99"));
+    assert_eq!(
+        code(k.record_receipt(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
+        ErrorCode::StaleEpoch
+    );
+    assert_eq!(all_events(&k).len(), before);
+}
+
+#[test]
+fn bad_token_rejected() {
+    let (k, _) = setup();
+    let t = SessionToken("deadbeef".into());
+    assert_eq!(code(k.authenticate(&t)), ErrorCode::BadToken);
+    assert_eq!(
+        code(k.checkpoint(&t, cp("x"), WriteOpts::default())),
+        ErrorCode::BadToken
+    );
+}
+
+#[test]
+fn token_stored_only_as_hash() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let (s, t) = join(&k, &g.id);
+    assert_eq!(t.0.len(), 64);
+    assert_eq!(k.authenticate(&t).unwrap().id, s.id);
+    let raw = k.projection_snapshot().join("\n")
+        + &all_events(&k)
+            .iter()
+            .map(|e| e.payload.to_string())
+            .collect::<String>();
+    assert!(!raw.contains(&t.0), "令牌明文不能入库");
+    assert!(raw.contains(&token_hash(&t.0)));
+}
+
+#[test]
+fn checkpoint_renews_lease() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    clock.advance(TTL / 2);
+    k.checkpoint(&t, cp("继续"), WriteOpts::default()).unwrap();
+    let l = k.lease(&c.id).unwrap().unwrap();
+    assert_eq!(l.expires_at, clock.now() + TTL);
+    assert_eq!(count_kind(&k, kinds::LEASE_RENEWED), 1);
+    // 续租后原到期时间过了也不会被收回
+    clock.advance(TTL - 1);
+    assert!(k.tick().unwrap().is_empty());
+}
+
+#[test]
+fn writes_valid_after_expiry_until_tick() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    clock.advance(TTL + 10);
+    // 过了 expires_at、还没 tick：写入仍然有效，也不在可派工列表里
+    k.checkpoint(&t, cp("抢在 tick 前"), WriteOpts::default())
+        .unwrap();
+    assert!(k.staffable_commitments().unwrap().is_empty());
+}
+
+#[test]
+fn tick_expires_lease_and_ends_session() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s, t) = join(&k, &c.id);
+    assert!(k.staffable_commitments().unwrap().is_empty());
+    clock.advance(TTL); // expires_at == now：还没过期
+    assert!(k.tick().unwrap().is_empty());
+    clock.advance(1);
+    let f = k.tick().unwrap();
+    assert_eq!(
+        f,
+        vec![TickFinding::LeaseExpired {
+            scope: c.id.clone(),
+            session: s.id.clone()
+        }]
+    );
+    let s = k.session(&s.id).unwrap();
+    assert_eq!(s.status, SessionStatus::Ended);
+    assert_eq!(s.end_reason, Some(EndReason::LeaseLost));
+    assert!(k.lease(&c.id).unwrap().is_none());
+    assert!(k.running_sessions().unwrap().is_empty());
+    assert_eq!(
+        code(k.checkpoint(&t, cp("x"), WriteOpts::default())),
+        ErrorCode::SessionEnded
+    );
+    let staffable: Vec<Id> = k
+        .staffable_commitments()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(staffable, vec![c.id.clone()]);
+    assert!(k.tick().unwrap().is_empty(), "已收回的租约不再报告");
+}
+
+#[test]
+fn start_session_reclaims_overdue_lease_inline() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s1, _) = join(&k, &c.id);
+    clock.advance(TTL + 1);
+    let (s2, _) = join(&k, &c.id);
+    assert_eq!(s2.epoch, 2);
+    assert_eq!(
+        k.session(&s1.id).unwrap().end_reason,
+        Some(EndReason::LeaseLost)
+    );
+    assert_eq!(count_kind(&k, kinds::LEASE_EXPIRED), 1);
+}
+
+#[test]
+fn release_writes_checkpoint_releases_lease_and_ends() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s, t) = join(&k, &c.id);
+    assert_eq!(code(k.release(&t, cp("  "))), ErrorCode::InvalidInput);
+    let ended = k.release(&t, cp("接着跑测试")).unwrap();
+    assert_eq!(ended.status, SessionStatus::Ended);
+    assert_eq!(ended.end_reason, Some(EndReason::Released));
+    assert!(k.lease(&c.id).unwrap().is_none());
+    assert_eq!(
+        k.checkpoints(&c.id, 10).unwrap()[0].next_action,
+        "接着跑测试"
+    );
+    let tail: Vec<String> = k
+        .events(None, None, usize::MAX)
+        .unwrap()
+        .iter()
+        .rev()
+        .take(3)
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            kinds::SESSION_ENDED,
+            kinds::LEASE_RELEASED,
+            kinds::CHECKPOINT_WRITTEN
+        ]
+    );
+    assert_eq!(k.staffable_commitments().unwrap().len(), 1);
+    assert_eq!(k.session(&s.id).unwrap().status, SessionStatus::Ended);
+}
+
+#[test]
+fn end_session_releases_lease_and_is_idempotent() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s, t) = join(&k, &c.id);
+    let ended = k.end_session(&s.id, EndReason::Killed).unwrap();
+    assert_eq!(ended.end_reason, Some(EndReason::Killed));
+    assert!(k.lease(&c.id).unwrap().is_none());
+    let n = all_events(&k).len();
+    let again = k.end_session(&s.id, EndReason::Crashed).unwrap();
+    assert_eq!(again.end_reason, Some(EndReason::Killed));
+    assert_eq!(all_events(&k).len(), n);
+    assert_eq!(
+        code(k.checkpoint(&t, cp("x"), WriteOpts::default())),
+        ErrorCode::SessionEnded
+    );
+    assert_eq!(
+        code(k.end_session("S-404", EndReason::Killed)),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn start_session_scope_must_be_open() {
+    let (k, _) = setup();
+    assert_eq!(code(join_as(&k, Seat::Steward, "G-9")), ErrorCode::NotFound);
+    let g = goal(&k);
+    k.close_goal(&Actor::Principal, &g.id).unwrap();
+    assert_eq!(
+        code(join_as(&k, Seat::Steward, &g.id)),
+        ErrorCode::InvalidState
+    );
+}
+
+// ------------------------------------------------------------------ 检查点与打转
+
+#[test]
+fn checkpoint_requires_next_action_and_situation() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    let before = all_events(&k).len();
+    let err = k
+        .checkpoint(&t, cp(" \n\t"), WriteOpts::default())
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(err.fix.contains("下一步"));
+    let mut no_situation = cp("做点事");
+    no_situation.situation = "   ".into();
+    assert_eq!(
+        code(k.checkpoint(&t, no_situation, WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(all_events(&k).len(), before);
+
+    let ok = k
+        .checkpoint(&t, cp("做点事"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(ok.confidence, Confidence::Medium);
+    assert_eq!(ok.id, "K-1");
+}
+
+#[test]
+fn loop_detected_once_per_streak() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (s, t) = join(&k, &c.id);
+    for next in ["Run tests", "  run   TESTS ", "run tests"] {
+        k.checkpoint(&t, cp(next), WriteOpts::default()).unwrap();
+    }
+    assert_eq!(count_kind(&k, kinds::LOOP_DETECTED), 1);
+    let f = k.tick().unwrap();
+    assert_eq!(
+        f,
+        vec![TickFinding::LoopDetected {
+            scope: c.id.clone(),
+            session: s.id.clone(),
+            next_action: "run tests".into()
+        }]
+    );
+    assert!(k.tick().unwrap().is_empty(), "tick 只报告一次");
+
+    // 连串继续，不再报
+    k.checkpoint(&t, cp("run tests"), WriteOpts::default())
+        .unwrap();
+    k.checkpoint(&t, cp("run tests"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(count_kind(&k, kinds::LOOP_DETECTED), 1);
+    // next_action 变了，再出现新的连串才报
+    k.checkpoint(&t, cp("读日志"), WriteOpts::default())
+        .unwrap();
+    k.checkpoint(&t, cp("run tests"), WriteOpts::default())
+        .unwrap();
+    k.checkpoint(&t, cp("run tests"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(count_kind(&k, kinds::LOOP_DETECTED), 1);
+    k.checkpoint(&t, cp("run tests"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(count_kind(&k, kinds::LOOP_DETECTED), 2);
+    assert_eq!(k.tick().unwrap().len(), 1);
+}
+
+#[test]
+fn loop_detection_spans_shifts() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t1) = join(&k, &c.id);
+    k.checkpoint(&t1, cp("修 bug"), WriteOpts::default())
+        .unwrap();
+    k.release(&t1, cp("修 bug")).unwrap();
+    let (_, t2) = join(&k, &c.id);
+    k.checkpoint(&t2, cp("修 bug"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(count_kind(&k, kinds::LOOP_DETECTED), 1);
+}
+
+// ------------------------------------------------------------------ 闸门
+
+/// 有检查 `cargo test` 的承诺，会话已取得租约。
+fn gated() -> (Kernel, Commitment, SessionToken) {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &["cargo test"]);
+    let (_, t) = join(&k, &c.id);
+    (k, c, t)
+}
+
+#[test]
+fn gate_passes_and_verifies() {
+    let (k, c, t) = gated();
+    let r = k
+        .record_receipt(
+            &t,
+            receipt("  cargo test ", Some(SHA), 0, false),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert_eq!(r.scope, c.id);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&r.id]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+    assert!(claim.gate.failures.is_empty());
+    assert_eq!(
+        k.commitment(&c.id).unwrap().status,
+        CommitmentStatus::Verified
+    );
+    let kinds: Vec<String> = k
+        .events(Some(&c.id), None, 100)
+        .unwrap()
+        .iter()
+        .rev()
+        .take(3)
+        .map(|e| e.kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![
+            kinds::COMMITMENT_VERIFIED,
+            kinds::GATE_EVALUATED,
+            kinds::CLAIM_SUBMITTED
+        ]
+    );
+    assert_eq!(k.claims_of(&c.id).unwrap(), vec![claim]);
+    assert!(k.staffable_commitments().unwrap().is_empty());
+}
+
+fn assert_fails(k: &Kernel, c: &Commitment, claim: &Claim, rule: &str) {
+    assert!(!claim.gate.passed);
+    assert!(
+        claim
+            .gate
+            .failures
+            .iter()
+            .any(|f| f.starts_with(rule) && f.contains("复现")),
+        "应有 {rule} 失败并带复现方式：{:?}",
+        claim.gate.failures
+    );
+    assert_eq!(
+        k.commitment(&c.id).unwrap().status,
+        CommitmentStatus::Active
+    );
+    assert_eq!(count_kind(k, kinds::COMMITMENT_VERIFIED), 0);
+}
+
+#[test]
+fn gate_rule1_sha_required() {
+    let (k, c, t) = gated();
+    let r = rec(&k, &t, "cargo test", 0);
+    let claim = claim_with(&k, &t, &c.id, "  ", &[&r]);
+    assert_fails(&k, &c, &claim, "规则1");
+    assert_eq!(count_kind(&k, kinds::CLAIM_SUBMITTED), 1);
+    assert_eq!(count_kind(&k, kinds::GATE_EVALUATED), 1);
+}
+
+#[test]
+fn gate_rule2_receipt_must_exist_and_belong() {
+    let (k, c, t) = gated();
+    let ok = rec(&k, &t, "cargo test", 0);
+    let missing = "R-404".to_string();
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&ok, &missing]);
+    assert_fails(&k, &c, &claim, "规则2");
+
+    // 别的承诺的凭证
+    let other = commit(&k, &c.goal, &[]);
+    let (_, t2) = join(&k, &other.id);
+    let foreign = rec(&k, &t2, "cargo test", 0);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&foreign]);
+    assert_fails(&k, &c, &claim, "规则2");
+    assert!(claim.gate.failures.iter().any(|f| f.contains(&other.id)));
+}
+
+#[test]
+fn gate_rule2_receipt_from_earlier_shift_counts() {
+    let (k, c, t1) = gated();
+    let r = rec(&k, &t1, "cargo test", 0);
+    k.release(&t1, cp("声明")).unwrap();
+    let (_, t2) = join(&k, &c.id);
+    let claim = claim_with(&k, &t2, &c.id, SHA, &[&r]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+}
+
+#[test]
+fn gate_rule3_sha_must_match_and_be_clean() {
+    let (k, c, t) = gated();
+    let other_sha = k
+        .record_receipt(
+            &t,
+            receipt("cargo test", Some("fff"), 0, false),
+            WriteOpts::default(),
+        )
+        .unwrap()
+        .id;
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&other_sha]);
+    assert_fails(&k, &c, &claim, "规则3");
+
+    let no_sha = k
+        .record_receipt(
+            &t,
+            receipt("cargo test", None, 0, false),
+            WriteOpts::default(),
+        )
+        .unwrap()
+        .id;
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&no_sha]);
+    assert_fails(&k, &c, &claim, "规则3");
+
+    let dirty = k
+        .record_receipt(
+            &t,
+            receipt("cargo test", Some(SHA), 0, true),
+            WriteOpts::default(),
+        )
+        .unwrap()
+        .id;
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&dirty]);
+    assert_fails(&k, &c, &claim, "规则3");
+    assert!(claim.gate.failures.iter().any(|f| f.contains("未提交")));
+}
+
+#[test]
+fn gate_rule4_each_check_needs_passing_receipt() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &["cargo test", "cargo clippy"]);
+    let (_, t) = join(&k, &c.id);
+    let test_ok = rec(&k, &t, "cargo test", 0);
+    let clippy_bad = rec(&k, &t, "cargo clippy", 1);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&test_ok, &clippy_bad]);
+    assert_fails(&k, &c, &claim, "规则4");
+    assert_eq!(claim.gate.failures.len(), 1);
+    assert!(claim.gate.failures[0].contains("cadre run -- cargo clippy"));
+
+    // 没跑的检查
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&test_ok]);
+    assert_fails(&k, &c, &claim, "规则4");
+
+    let clippy_ok = rec(&k, &t, "cargo clippy", 0);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&test_ok, &clippy_ok]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+}
+
+#[test]
+fn gate_rule5_no_checks_needs_one_passing_receipt() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[]);
+    assert_fails(&k, &c, &claim, "规则5");
+    let bad = rec(&k, &t, "make demo", 2);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&bad]);
+    assert_fails(&k, &c, &claim, "规则5");
+    let good = rec(&k, &t, "make demo", 0);
+    let claim = claim_with(&k, &t, &c.id, SHA, &[&bad, &good]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+}
+
+#[test]
+fn claim_scope_rules() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c1 = commit(&k, &g.id, &[]);
+    let c2 = commit(&k, &g.id, &[]);
+    let (_, t1) = join(&k, &c1.id);
+    let r = rec(&k, &t1, "true", 0);
+    // 会话不能声明别的承诺
+    let other = k.claim(
+        &t1,
+        NewClaim {
+            commitment: c2.id.clone(),
+            sha: SHA.into(),
+            receipts: vec![r.clone()],
+            notes: String::new(),
+        },
+        WriteOpts::default(),
+    );
+    assert_eq!(code(other), ErrorCode::InvalidInput);
+
+    // Steward 在目标范围上：c1 有人持有 → LEASE_HELD
+    let (_, steward) = join_as(&k, Seat::Steward, &g.id).unwrap();
+    let held = k.claim(
+        &steward,
+        NewClaim {
+            commitment: c1.id.clone(),
+            sha: SHA.into(),
+            receipts: vec![r.clone()],
+            notes: String::new(),
+        },
+        WriteOpts::default(),
+    );
+    assert_eq!(code(held), ErrorCode::LeaseHeld);
+    // 释放后 Steward 可以替它声明
+    k.release(&t1, cp("交给 steward")).unwrap();
+    let claim = claim_with(&k, &steward, &c1.id, SHA, &[&r]);
+    assert!(claim.gate.passed, "{:?}", claim.gate.failures);
+    // 已 verified 不能再声明
+    let again = k.claim(
+        &steward,
+        NewClaim {
+            commitment: c1.id.clone(),
+            sha: SHA.into(),
+            receipts: vec![r],
+            notes: String::new(),
+        },
+        WriteOpts::default(),
+    );
+    assert_eq!(code(again), ErrorCode::InvalidState);
+}
+
+// ------------------------------------------------------------------ 承诺
+
+#[test]
+fn open_commitment_by_session_scope_rules() {
+    let (k, _) = setup();
+    let g1 = goal(&k);
+    let g2 = goal(&k);
+    let (_, steward) = join_as(&k, Seat::Steward, &g1.id).unwrap();
+    let mut input = new_commit(&g1.id, &[]);
+    input.branch = Some("feat/x".into());
+    let c = k
+        .open_commitment(&steward, input, WriteOpts::default())
+        .unwrap();
+    assert_eq!(c.branch.as_deref(), Some("feat/x"));
+    assert_eq!(
+        code(k.open_commitment(&steward, new_commit(&g2.id, &[]), WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+    // 承诺范围的会话可以在同一目标下开兄弟承诺
+    let (_, op) = join(&k, &c.id);
+    let sib = k
+        .open_commitment(&op, new_commit(&g1.id, &[]), WriteOpts::default())
+        .unwrap();
+    assert_eq!(sib.goal, g1.id);
+    let ev = k.events(Some(&sib.id), None, 1).unwrap();
+    assert!(matches!(ev[0].actor, Actor::Session { .. }));
+    assert!(ev[0].epoch.is_some());
+
+    // Principal 开承诺：目标必须 open
+    k.close_goal(&Actor::Principal, &g2.id).unwrap();
+    assert_eq!(
+        code(k.open_commitment_by(
+            &Actor::Principal,
+            new_commit(&g2.id, &[]),
+            WriteOpts::default()
+        )),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(
+        code(k.open_commitment_by(
+            &Actor::Principal,
+            new_commit("G-404", &[]),
+            WriteOpts::default()
+        )),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn staffable_and_queries() {
+    let (k, _) = setup();
+    let g1 = goal(&k);
+    let g2 = goal(&k);
+    let a = commit(&k, &g1.id, &[]);
+    let b = commit(&k, &g1.id, &[]);
+    let c = commit(&k, &g2.id, &[]);
+    let (_, tb) = join(&k, &b.id);
+    k.close_goal(&Actor::Principal, &g2.id).unwrap();
+    let ids: Vec<Id> = k
+        .staffable_commitments()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![a.id.clone()]);
+    k.release(&tb, cp("下一班继续")).unwrap();
+    let ids: Vec<Id> = k
+        .staffable_commitments()
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(ids, vec![a.id.clone(), b.id.clone()]);
+    assert_eq!(k.commitments_of(&g1.id).unwrap().len(), 2);
+    assert_eq!(code(k.commitments_of("G-404")), ErrorCode::NotFound);
+    assert_eq!(k.goals().unwrap().len(), 2);
+    assert_eq!(k.goal(&g2.id).unwrap().status, GoalStatus::Closed);
+    assert_eq!(
+        code(k.close_goal(&Actor::Principal, &g2.id)),
+        ErrorCode::InvalidState
+    );
+    assert_eq!(k.commitment(&c.id).unwrap().status, CommitmentStatus::Open);
+    let (s, _) = join(&k, &a.id);
+    assert_eq!(k.running_sessions().unwrap(), vec![s]);
+}
+
+// ------------------------------------------------------------------ 消息与决定
+
+#[test]
+fn messages_pending_and_consume() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let send = |body: &str, taint: Taint| {
+        k.send_message(
+            &Actor::Principal,
+            NewMessage {
+                to: c.id.clone(),
+                kind: MessageKind::Actionable,
+                body: body.into(),
+                taint,
+            },
+            WriteOpts::default(),
+        )
+        .unwrap()
+    };
+    let m1 = send("先看日志", Taint::Trusted);
+    let m2 = send(
+        "外部评论",
+        Taint::Untrusted {
+            source: "github".into(),
+        },
+    );
+    let pending = k.pending_messages(&c.id).unwrap();
+    assert_eq!(pending, vec![m1.clone(), m2.clone()]);
+    let ev = k.events(Some(&c.id), None, 10).unwrap();
+    assert!(matches!(ev[2].taint, Taint::Untrusted { .. }));
+    assert_eq!(ev[1].taint, Taint::Trusted);
+
+    let (_, t) = join(&k, &c.id);
+    k.consume_messages(&t, std::slice::from_ref(&m1.id))
+        .unwrap();
+    assert_eq!(k.pending_messages(&c.id).unwrap(), vec![m2.clone()]);
+    // 已消费的跳过，不重复写事件
+    k.consume_messages(&t, std::slice::from_ref(&m1.id))
+        .unwrap();
+    assert_eq!(count_kind(&k, kinds::MESSAGE_CONSUMED), 1);
+    assert_eq!(
+        code(k.consume_messages(&t, &["M-404".into()])),
+        ErrorCode::NotFound
+    );
+
+    // 发给别的范围的消息不能消费
+    let elsewhere = k
+        .send_message(
+            &Actor::Principal,
+            NewMessage {
+                to: g.id.clone(),
+                kind: MessageKind::Fyi,
+                body: "fyi".into(),
+                taint: Taint::Trusted,
+            },
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        code(k.consume_messages(&t, &[elsewhere.id])),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        code(k.send_message(
+            &Actor::Principal,
+            NewMessage {
+                to: "C-404".into(),
+                kind: MessageKind::Fyi,
+                body: "x".into(),
+                taint: Taint::Trusted
+            },
+            WriteOpts::default()
+        )),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn decisions_include_goal_chain() {
+    let (k, _) = setup();
+    let root = goal(&k);
+    let mut child_input = new_goal("子目标");
+    child_input.parent = Some(root.id.clone());
+    let child = k
+        .create_goal(&Actor::Principal, child_input, WriteOpts::default())
+        .unwrap();
+    let c = commit(&k, &child.id, &[]);
+    let other = commit(&k, &child.id, &[]);
+    let decide = |scope: &str, q: &str| {
+        let (_, t) = join_as(&k, Seat::Steward, scope).unwrap();
+        let d = k
+            .decide(
+                &t,
+                NewDecision {
+                    scope: String::new(),
+                    question: q.into(),
+                    choice: "A".into(),
+                    rationale: "因为".into(),
+                    cost_if_wrong: "小".into(),
+                    door: Door::TwoWay,
+                },
+                WriteOpts::default(),
+            )
+            .unwrap();
+        k.release(&t, cp("完")).unwrap();
+        d
+    };
+    let d_root = decide(&root.id, "根");
+    let d_child = decide(&child.id, "子");
+    let d_c = decide(&c.id, "承诺");
+    let _d_other = decide(&other.id, "兄弟");
+    assert_eq!(d_c.scope, c.id);
+    let got: Vec<Id> = k
+        .decisions(&c.id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(got, vec![d_c.id, d_child.id.clone(), d_root.id.clone()]);
+    let got: Vec<Id> = k
+        .decisions(&child.id)
+        .unwrap()
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(got, vec![d_child.id, d_root.id]);
+}
+
+// ------------------------------------------------------------------ 幂等
+
+#[test]
+fn idempotency_key_returns_first_result() {
+    let (k, _) = setup();
+    let g1 = k
+        .create_goal(&Actor::Principal, new_goal("一"), key("goal-1"))
+        .unwrap();
+    let n = all_events(&k).len();
+    let g2 = k
+        .create_goal(&Actor::Principal, new_goal("不同的标题"), key("goal-1"))
+        .unwrap();
+    assert_eq!(g1, g2);
+    assert_eq!(all_events(&k).len(), n);
+    assert_eq!(k.goals().unwrap().len(), 1);
+
+    let c = k
+        .open_commitment_by(&Actor::Principal, new_commit(&g1.id, &[]), key("c-1"))
+        .unwrap();
+    let c_again = k
+        .open_commitment_by(&Actor::Principal, new_commit(&g1.id, &[]), key("c-1"))
+        .unwrap();
+    assert_eq!(c, c_again);
+
+    let (_, t) = join(&k, &c.id);
+    let k1 = k.checkpoint(&t, cp("一"), key("cp-1")).unwrap();
+    let k2 = k.checkpoint(&t, cp("二"), key("cp-1")).unwrap();
+    assert_eq!(k1, k2);
+    let r1 = k
+        .record_receipt(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
+        .unwrap();
+    let r2 = k
+        .record_receipt(&t, receipt("false", Some(SHA), 1, false), key("r-1"))
+        .unwrap();
+    assert_eq!(r1, r2);
+    let input = NewClaim {
+        commitment: c.id.clone(),
+        sha: SHA.into(),
+        receipts: vec![r1.id.clone()],
+        notes: String::new(),
+    };
+    let l1 = k.claim(&t, input.clone(), key("l-1")).unwrap();
+    let n = all_events(&k).len();
+    let l2 = k.claim(&t, input, key("l-1")).unwrap();
+    assert_eq!(l1, l2);
+    assert!(l1.gate.passed);
+    assert_eq!(all_events(&k).len(), n);
+    assert_eq!(k.claims_of(&c.id).unwrap().len(), 1);
+
+    let msg = NewMessage {
+        to: c.id.clone(),
+        kind: MessageKind::Fyi,
+        body: "x".into(),
+        taint: Taint::Trusted,
+    };
+    let m1 = k
+        .send_message(&Actor::Principal, msg.clone(), key("m-1"))
+        .unwrap();
+    let m2 = k.message_from_session(&t, msg, key("m-1")).unwrap();
+    assert_eq!(m1, m2);
+
+    // 同一个 key 用在另一种写入上
+    assert_eq!(
+        code(k.create_goal(&Actor::Principal, new_goal("x"), key("cp-1"))),
+        ErrorCode::InvalidInput
+    );
+}
+
+// ------------------------------------------------------------------ 哈希链与重放
+
+#[test]
+fn verify_chain_detects_tampered_payload() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit(&k, &g.id, &[]);
+    let (_, t) = join(&k, &c.id);
+    k.checkpoint(&t, cp("下一步"), WriteOpts::default())
+        .unwrap();
+    let n = k.verify_chain().unwrap();
+    assert_eq!(n, all_events(&k).len() as u64);
+
+    let target = all_events(&k)
+        .into_iter()
+        .find(|e| e.kind == kinds::CHECKPOINT_WRITTEN)
+        .unwrap();
+    k.exec_sql(&format!(
+        "UPDATE events SET payload = replace(payload, '下一步', '别的') WHERE id = '{}'",
+        target.id
+    ));
+    let err = k.verify_chain().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Storage);
+    assert!(
+        err.message.contains(&target.id),
+        "要指出第一个坏事件：{}",
+        err.message
+    );
+
+    // 不可解析的 payload 也能发现
+    let (k, _) = setup();
+    goal(&k);
+    k.exec_sql("UPDATE events SET payload = '{oops'");
+    assert_eq!(code(k.verify_chain()), ErrorCode::Storage);
+}
+
+#[test]
+fn rebuild_projections_matches_incremental() {
+    let (k, clock) = setup();
+    let g = goal(&k);
+    let c1 = commit(&k, &g.id, &["cargo test"]);
+    let c2 = commit(&k, &g.id, &[]);
+    let (_, t1) = join(&k, &c1.id);
+    for _ in 0..3 {
+        k.checkpoint(&t1, cp("跑测试"), WriteOpts::default())
+            .unwrap();
+    }
+    let r = rec(&k, &t1, "cargo test", 0);
+    claim_with(&k, &t1, &c1.id, "wrong", &[&r]);
+    claim_with(&k, &t1, &c1.id, SHA, &[&r]);
+    k.decide(
+        &t1,
+        NewDecision {
+            scope: c1.id.clone(),
+            question: "q".into(),
+            choice: "c".into(),
+            rationale: "r".into(),
+            cost_if_wrong: "x".into(),
+            door: Door::OneWay,
+        },
+        WriteOpts::default(),
+    )
+    .unwrap();
+    let m = k
+        .message_from_session(
+            &t1,
+            NewMessage {
+                to: c1.id.clone(),
+                kind: MessageKind::Fyi,
+                body: "自言自语".into(),
+                taint: Taint::Trusted,
+            },
+            WriteOpts::default(),
+        )
+        .unwrap();
+    k.consume_messages(&t1, &[m.id]).unwrap();
+    k.release(&t1, cp("完成")).unwrap();
+    let (_, _t2) = join(&k, &c2.id);
+    clock.advance(TTL + 1);
+    k.tick().unwrap();
+    let (_, _t3) = join(&k, &c2.id);
+    k.close_goal(&Actor::Principal, &g.id).unwrap();
+
+    let before = k.projection_snapshot();
+    assert!(before.len() > 15);
+    k.rebuild_projections().unwrap();
+    assert_eq!(k.projection_snapshot(), before);
+    // 重放后继续发号不冲突
+    let g2 = goal(&k);
+    assert_eq!(g2.id, "G-2");
+}
+
+// ------------------------------------------------------------------ 多进程
+
+#[test]
+fn two_kernels_share_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("realm").join("ledger.db");
+    let clock = FakeClock::new();
+    let k1 = Kernel::open(&path, config(), clock.clone()).unwrap();
+    let k2 = Kernel::open(&path, config(), clock.clone()).unwrap();
+
+    let g = goal(&k1);
+    assert_eq!(k2.goal(&g.id).unwrap(), g);
+    let c = commit(&k2, &g.id, &[]);
+    let (s, t) = join(&k1, &c.id);
+    assert_eq!(
+        code(join_as(&k2, Seat::Operator, &c.id)),
+        ErrorCode::LeaseHeld
+    );
+    // 一个进程签的令牌，另一个进程认
+    assert_eq!(k2.authenticate(&t).unwrap().id, s.id);
+    k2.checkpoint(&t, cp("从另一个进程写"), WriteOpts::default())
+        .unwrap();
+    assert_eq!(
+        k1.checkpoints(&c.id, 1).unwrap()[0].next_action,
+        "从另一个进程写"
+    );
+
+    // 并发写：ID 不冲突，哈希链完整
+    let k1 = Arc::new(k1);
+    let k2 = Arc::new(k2);
+    let handles: Vec<_> = [k1.clone(), k2.clone()]
+        .into_iter()
+        .map(|k| {
+            std::thread::spawn(move || {
+                (0..20)
+                    .map(|i| {
+                        k.create_goal(
+                            &Actor::Principal,
+                            new_goal(&format!("并发{i}")),
+                            WriteOpts::default(),
+                        )
+                        .unwrap()
+                        .id
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect();
+    let mut ids: Vec<Id> = handles
+        .into_iter()
+        .flat_map(|h| h.join().unwrap())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 40);
+    assert_eq!(k1.goals().unwrap().len(), 41);
+    assert_eq!(k1.verify_chain().unwrap(), k2.verify_chain().unwrap());
+    assert_eq!(k1.projection_snapshot(), k2.projection_snapshot());
+
+    // 重新打开仍然一致
+    drop(k1);
+    let k3 = Kernel::open(&path, config(), clock).unwrap();
+    assert_eq!(k3.goals().unwrap().len(), 41);
+    assert!(k3.verify_chain().unwrap() > 40);
+}

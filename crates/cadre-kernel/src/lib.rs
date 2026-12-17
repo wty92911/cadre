@@ -2,11 +2,30 @@
 //!
 //! 确定性：不调用大模型，不读系统时钟以外的环境（时钟可注入）。
 //! 行为规格见 docs/design/m0-spec.md。
+//!
+//! 实现要点：
+//! - 每个写操作是一个 `IMMEDIATE` 事务；事件追加和投影更新（[`projection::apply`]）在同一事务里。
+//! - 投影只由事件决定，[`Kernel::rebuild_projections`] 重放全部事件可得到同样的投影。
+//! - 内核不在内存里缓存状态，多个进程打开同一个库时读写一致。
+
+mod gate;
+mod projection;
+mod query;
+mod store;
+#[cfg(test)]
+mod tests;
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use cadre_types::*;
+use rusqlite::{Connection, TransactionBehavior};
+use serde_json::json;
+
+use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
+use query::{self as q, LeaseState, Scope};
+use store::{Draft, SqlExt, storage, to_value};
 
 /// 内核参数。默认值见 m0-spec。
 #[derive(Debug, Clone)]
@@ -47,37 +66,272 @@ pub enum TickFinding {
 }
 
 pub struct Kernel {
-    // 实现自定：连接、时钟、配置……
-    _private: (),
+    conn: Mutex<Connection>,
+    config: KernelConfig,
+    clock: Arc<dyn Clock>,
+}
+
+/// 一个写事务里的上下文：同一操作的所有事件共用一个时间。
+struct Ctx<'a> {
+    conn: &'a Connection,
+    now: Timestamp,
+    config: &'a KernelConfig,
+}
+
+impl Ctx<'_> {
+    fn emit(&self, d: Draft) -> Result<Event> {
+        store::append(self.conn, self.now, d)
+    }
+    fn next_id(&self, prefix: &str) -> Result<Id> {
+        store::next_id(self.conn, prefix)
+    }
+}
+
+/// meta 表里 tick 游标的键：上次 tick 时的最大事件位置。
+const TICK_CURSOR: &str = "tick_cursor";
+
+fn invalid(message: impl Into<String>, fix: impl Into<String>) -> CadreError {
+    CadreError::new(ErrorCode::InvalidInput, message, fix)
+}
+
+fn invalid_state(message: impl Into<String>, fix: impl Into<String>) -> CadreError {
+    CadreError::new(ErrorCode::InvalidState, message, fix)
+}
+
+fn blank(s: &str) -> bool {
+    s.trim().is_empty()
+}
+
+fn token_hash(token: &str) -> String {
+    blake3::hash(token.as_bytes()).to_hex().to_string()
+}
+
+fn session_actor(s: &Session) -> Actor {
+    Actor::Session {
+        id: s.id.clone(),
+        seat: s.seat,
+        runner: s.runner.clone(),
+        model: s.model.clone(),
+    }
+}
+
+fn kernel_actor(component: &str) -> Actor {
+    Actor::Kernel {
+        component: component.into(),
+    }
+}
+
+/// 打转检测用的规范化：去首尾空白、合并空白、小写。
+fn normalize_action(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn lease_fix(l: &Lease, now: Timestamp) -> String {
+    let secs = ((l.expires_at - now).max(0) + 999) / 1000;
+    format!(
+        "范围 {} 正由会话 {} 持有（epoch {}），租约到 {}（约 {secs} 秒后）到期；等它 release 或过期后再接手",
+        l.scope, l.session, l.epoch, l.expires_at
+    )
 }
 
 impl Kernel {
     /// 打开（或创建）一个 realm 账本。
     pub fn open(path: &Path, config: KernelConfig, clock: Arc<dyn Clock>) -> Result<Self> {
-        let _ = (path, config, clock);
-        todo!()
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(dir).map_err(storage)?;
+        }
+        let conn = Connection::open(path).st()?;
+        conn.busy_timeout(Duration::from_secs(5)).st()?;
+        let _mode: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .st()?;
+        conn.pragma_update(None, "synchronous", "NORMAL").st()?;
+        Self::init(conn, config, clock)
     }
 
     /// 内存账本，测试和仿真用。
     pub fn in_memory(config: KernelConfig, clock: Arc<dyn Clock>) -> Result<Self> {
-        let _ = (config, clock);
-        todo!()
+        let conn = Connection::open_in_memory().st()?;
+        Self::init(conn, config, clock)
+    }
+
+    fn init(mut conn: Connection, config: KernelConfig, clock: Arc<dyn Clock>) -> Result<Self> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .st()?;
+        store::init_schema(&tx)?;
+        tx.commit().st()?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            config,
+            clock,
+        })
     }
 
     pub fn config(&self) -> &KernelConfig {
-        todo!()
+        &self.config
+    }
+
+    fn write<T>(&self, f: impl FnOnce(&Ctx<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .st()?;
+        let ctx = Ctx {
+            conn: &tx,
+            now: self.clock.now(),
+            config: &self.config,
+        };
+        let out = f(&ctx)?; // 出错时事务随 drop 回滚
+        tx.commit().st()?;
+        Ok(out)
+    }
+
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        f(&conn)
+    }
+
+    // ---------------------------------------------------------- 内部：令牌、fencing、幂等
+
+    /// 令牌 → 会话。不认识的令牌返回 BAD_TOKEN。
+    fn lookup_token(conn: &Connection, token: &SessionToken) -> Result<Session> {
+        q::session_by_token_hash(conn, &token_hash(&token.0))?.ok_or_else(|| {
+            CadreError::new(
+                ErrorCode::BadToken,
+                "会话令牌无效",
+                "检查 CADRE_SESSION_TOKEN；没有令牌就先 `cadre join --seat <席位> --scope <范围>`",
+            )
+        })
+    }
+
+    fn ensure_running(s: &Session) -> Result<()> {
+        if s.status != SessionStatus::Running {
+            return Err(CadreError::new(
+                ErrorCode::SessionEnded,
+                format!(
+                    "会话 {} 已结束（{}），不能再写入",
+                    s.id,
+                    s.end_reason
+                        .as_ref()
+                        .map(store::enum_str)
+                        .unwrap_or_default()
+                ),
+                format!(
+                    "停止在 {} 上的工作；需要继续就重新 `cadre join --scope {}`，先读交接包",
+                    s.scope, s.scope
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 会话写入的 fencing：会话 running，且范围租约的持有者是它、epoch 一致。
+    fn fence(conn: &Connection, s: &Session) -> Result<()> {
+        Self::ensure_running(s)?;
+        match q::lease_row(conn, &s.scope)? {
+            Some((l, LeaseState::Held)) if l.session == s.id && l.epoch == s.epoch => Ok(()),
+            other => {
+                let now_holder = match other {
+                    Some((l, LeaseState::Held)) => {
+                        format!("现在由会话 {} 持有（epoch {}）", l.session, l.epoch)
+                    }
+                    _ => "现在没有人持有".to_string(),
+                };
+                Err(CadreError::new(
+                    ErrorCode::StaleEpoch,
+                    format!(
+                        "会话 {} 的租约（epoch {}）已失效：范围 {} {now_holder}",
+                        s.id, s.epoch, s.scope
+                    ),
+                    "停止写入，你的改动不会被接受；重新 `cadre join` 拿新令牌，先读交接包",
+                ))
+            }
+        }
+    }
+
+    /// 令牌有效、会话 running、租约归它。
+    fn session_for_write(conn: &Connection, token: &SessionToken) -> Result<Session> {
+        let s = Self::lookup_token(conn, token)?;
+        Self::fence(conn, &s)?;
+        Ok(s)
+    }
+
+    /// 幂等键已用过 → 返回第一次写入的对象 ID；键被别的写入用过 → INVALID_INPUT。
+    fn replayed_id(conn: &Connection, opts: &WriteOpts, kind: &str) -> Result<Option<Id>> {
+        let Some(key) = opts.idempotency_key.as_deref() else {
+            return Ok(None);
+        };
+        let Some((k, payload)) = q::idempotent_event(conn, key)? else {
+            return Ok(None);
+        };
+        if k != kind {
+            return Err(invalid(
+                format!("幂等键 {key} 已经用于另一种写入（{k}）"),
+                "每个写操作用自己的幂等键，例如加上操作名前缀",
+            ));
+        }
+        payload
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| storage(format!("幂等事件 {k} 的 payload 缺少 id")))
     }
 
     // ---------------------------------------------------------- Principal / 内核自身的写入
 
     pub fn create_goal(&self, actor: &Actor, input: NewGoal, opts: WriteOpts) -> Result<Goal> {
-        let _ = (actor, input, opts);
-        todo!()
+        self.write(|cx| {
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::GOAL_CREATED)? {
+                return q::goal(cx.conn, &id);
+            }
+            if blank(&input.title) {
+                return Err(invalid("目标标题为空", "用 `--title` 写一句话说明目标"));
+            }
+            if let Some(p) = &input.parent {
+                q::goal(cx.conn, p)?;
+            }
+            let goal = Goal {
+                id: cx.next_id("G")?,
+                parent: input.parent,
+                title: input.title,
+                intent: input.intent,
+                charter: input.charter,
+                mode: input.mode,
+                status: GoalStatus::Open,
+                project: input.project,
+                created_at: cx.now,
+            };
+            cx.emit(
+                Draft::new(&goal.id, kinds::GOAL_CREATED, actor, to_value(&goal)?)
+                    .key(opts.idempotency_key),
+            )?;
+            Ok(goal)
+        })
     }
 
     pub fn close_goal(&self, actor: &Actor, goal: &str) -> Result<Goal> {
-        let _ = (actor, goal);
-        todo!()
+        self.write(|cx| {
+            let g = q::goal(cx.conn, goal)?;
+            if g.status == GoalStatus::Closed {
+                return Err(invalid_state(
+                    format!("目标 {goal} 已经关闭"),
+                    "不需要再关；用 `cadre show` 查看它的状态",
+                ));
+            }
+            cx.emit(Draft::new(
+                goal,
+                kinds::GOAL_CLOSED,
+                actor,
+                to_value(&Ref { id: goal.into() })?,
+            ))?;
+            q::goal(cx.conn, goal)
+        })
     }
 
     /// Principal 或内核直接开承诺（不需要会话）。
@@ -87,20 +341,214 @@ impl Kernel {
         input: NewCommitment,
         opts: WriteOpts,
     ) -> Result<Commitment> {
-        let _ = (actor, input, opts);
-        todo!()
+        if matches!(actor, Actor::Session { .. }) {
+            return Err(invalid(
+                "会话不能用 open_commitment_by 开承诺",
+                "会话请带令牌调用 open_commitment（CLI 会自动读取 CADRE_SESSION_TOKEN）",
+            ));
+        }
+        self.write(|cx| {
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::COMMITMENT_OPENED)? {
+                return q::commitment(cx.conn, &id);
+            }
+            Self::create_commitment(cx, actor, None, input, opts.idempotency_key)
+        })
+    }
+
+    fn create_commitment(
+        cx: &Ctx<'_>,
+        actor: &Actor,
+        epoch: Option<u64>,
+        input: NewCommitment,
+        key: Option<String>,
+    ) -> Result<Commitment> {
+        let g = q::goal(cx.conn, &input.goal)?;
+        if g.status != GoalStatus::Open {
+            return Err(invalid_state(
+                format!("目标 {} 已关闭，不能再开承诺", g.id),
+                "在仍然 open 的目标下开承诺",
+            ));
+        }
+        if blank(&input.title) {
+            return Err(invalid("承诺标题为空", "用 `--title` 写清这块工作做什么"));
+        }
+        let id = cx.next_id("C")?;
+        let branch = match input.branch {
+            Some(b) if !blank(&b) => b.trim().to_string(),
+            _ => format!("cadre/{}/{id}", g.id),
+        };
+        let c = Commitment {
+            id,
+            goal: g.id,
+            title: input.title,
+            traces_to: input.traces_to,
+            acceptance: input.acceptance,
+            risk: input.risk,
+            status: CommitmentStatus::Open,
+            branch: Some(branch),
+            created_at: cx.now,
+        };
+        cx.emit(
+            Draft::new(&c.id, kinds::COMMITMENT_OPENED, actor, to_value(&c)?)
+                .epoch(epoch)
+                .key(key),
+        )?;
+        Ok(c)
     }
 
     /// 开会话并取得范围的租约（epoch + 1）。范围已被未过期租约持有时返回 LEASE_HELD。
     pub fn start_session(&self, input: StartSession) -> Result<(Session, SessionToken)> {
-        let _ = input;
-        todo!()
+        self.write(|cx| {
+            match q::scope(cx.conn, &input.scope)? {
+                Scope::Goal(g) if g.status != GoalStatus::Open => {
+                    return Err(invalid_state(
+                        format!("目标 {} 已关闭，不能开会话", g.id),
+                        "选一个 open 的目标或承诺",
+                    ));
+                }
+                Scope::Commitment(c)
+                    if !matches!(c.status, CommitmentStatus::Open | CommitmentStatus::Active) =>
+                {
+                    return Err(invalid_state(
+                        format!(
+                            "承诺 {} 的状态是 {}，不能开会话",
+                            c.id,
+                            store::enum_str(&c.status)
+                        ),
+                        "只有 open 或 active 的承诺可以接手；用 `cadre status` 找可派工的承诺",
+                    ));
+                }
+                _ => {}
+            }
+            let prev = q::lease_row(cx.conn, &input.scope)?;
+            if let Some((l, LeaseState::Held)) = &prev {
+                if l.expires_at >= cx.now {
+                    return Err(CadreError::new(
+                        ErrorCode::LeaseHeld,
+                        format!("范围 {} 已被会话 {} 持有", l.scope, l.session),
+                        lease_fix(l, cx.now),
+                    ));
+                }
+                // 已过期但还没被 tick 收回：就地收回，再发新租约。
+                Self::expire_lease(cx, l, "lease")?;
+            }
+            let epoch = prev.map(|(l, _)| l.epoch).unwrap_or(0) + 1;
+            let token = SessionToken(
+                store::random_bytes::<32>()?
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            );
+            let session = Session {
+                id: cx.next_id("S")?,
+                seat: input.seat,
+                scope: input.scope.clone(),
+                runner: input.runner,
+                model: input.model,
+                epoch,
+                status: SessionStatus::Running,
+                started_at: cx.now,
+                ended_at: None,
+                end_reason: None,
+            };
+            let actor = session_actor(&session);
+            let started = cx.emit(
+                Draft::new(
+                    &session.id,
+                    kinds::SESSION_STARTED,
+                    &actor,
+                    to_value(&SessionStarted {
+                        session: session.clone(),
+                        token_hash: token_hash(&token.0),
+                    })?,
+                )
+                .epoch(Some(epoch)),
+            )?;
+            let lease = Lease {
+                scope: input.scope.clone(),
+                session: session.id.clone(),
+                epoch,
+                expires_at: cx.now + cx.config.lease_ttl_ms,
+            };
+            cx.emit(
+                Draft::new(
+                    &input.scope,
+                    kinds::LEASE_ACQUIRED,
+                    &actor,
+                    to_value(&lease)?,
+                )
+                .epoch(Some(epoch))
+                .caused_by(&started),
+            )?;
+            Ok((session, token))
+        })
     }
 
-    /// 结束会话；如果它还持有租约，一并释放。
+    /// 写 lease.expired，并以 LeaseLost 结束持有它的会话。
+    fn expire_lease(cx: &Ctx<'_>, l: &Lease, component: &str) -> Result<()> {
+        let actor = kernel_actor(component);
+        let ev = cx.emit(
+            Draft::new(&l.scope, kinds::LEASE_EXPIRED, &actor, to_value(l)?).epoch(Some(l.epoch)),
+        )?;
+        if let Some(s) = q::find_session(cx.conn, &l.session)?
+            && s.status == SessionStatus::Running
+        {
+            Self::emit_session_end(cx, &s, EndReason::LeaseLost, &actor, Some(&ev))?;
+        }
+        Ok(())
+    }
+
+    fn emit_session_end(
+        cx: &Ctx<'_>,
+        s: &Session,
+        reason: EndReason,
+        actor: &Actor,
+        cause: Option<&Event>,
+    ) -> Result<()> {
+        let mut d = Draft::new(
+            &s.id,
+            kinds::SESSION_ENDED,
+            actor,
+            to_value(&SessionEnded {
+                id: s.id.clone(),
+                reason,
+                at: cx.now,
+            })?,
+        )
+        .epoch(Some(s.epoch));
+        if let Some(e) = cause {
+            d = d.caused_by(e);
+        }
+        cx.emit(d)?;
+        Ok(())
+    }
+
+    /// 本会话持有范围租约时，写 lease.released。
+    fn release_lease_of(cx: &Ctx<'_>, s: &Session, actor: &Actor) -> Result<()> {
+        if let Some(l) = q::held_lease(cx.conn, &s.scope)?
+            && l.session == s.id
+            && l.epoch == s.epoch
+        {
+            cx.emit(
+                Draft::new(&l.scope, kinds::LEASE_RELEASED, actor, to_value(&l)?)
+                    .epoch(Some(l.epoch)),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 结束会话；如果它还持有租约，一并释放。会话已经结束时原样返回，不写事件。
     pub fn end_session(&self, session: &str, reason: EndReason) -> Result<Session> {
-        let _ = (session, reason);
-        todo!()
+        self.write(|cx| {
+            let s = q::session(cx.conn, session)?;
+            if s.status == SessionStatus::Ended {
+                return Ok(s);
+            }
+            let actor = kernel_actor("session");
+            Self::release_lease_of(cx, &s, &actor)?;
+            Self::emit_session_end(cx, &s, reason, &actor, None)?;
+            q::session(cx.conn, session)
+        })
     }
 
     pub fn send_message(
@@ -109,21 +557,93 @@ impl Kernel {
         input: NewMessage,
         opts: WriteOpts,
     ) -> Result<Message> {
-        let _ = (from, input, opts);
-        todo!()
+        self.write(|cx| {
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::MESSAGE_SENT)? {
+                return Self::message_by_id(cx.conn, &id);
+            }
+            Self::create_message(cx, from, None, input, opts.idempotency_key)
+        })
+    }
+
+    fn message_by_id(conn: &Connection, id: &str) -> Result<Message> {
+        q::find_message(conn, id)?.ok_or_else(|| q::not_found("消息", id))
+    }
+
+    fn create_message(
+        cx: &Ctx<'_>,
+        from: &Actor,
+        epoch: Option<u64>,
+        input: NewMessage,
+        key: Option<String>,
+    ) -> Result<Message> {
+        q::scope(cx.conn, &input.to)?;
+        if blank(&input.body) {
+            return Err(invalid("消息正文为空", "写清楚要对方知道或做什么"));
+        }
+        let m = Message {
+            id: cx.next_id("M")?,
+            to: input.to,
+            from: from.clone(),
+            kind: input.kind,
+            body: input.body,
+            taint: input.taint,
+            consumed: false,
+            at: cx.now,
+        };
+        cx.emit(
+            Draft::new(&m.to, kinds::MESSAGE_SENT, from, to_value(&m)?)
+                .epoch(epoch)
+                .key(key)
+                .taint(m.taint.clone()),
+        )?;
+        Ok(m)
     }
 
     /// 过期租约、检测打转。调度器周期性调用。
     pub fn tick(&self) -> Result<Vec<TickFinding>> {
-        todo!()
+        self.write(|cx| {
+            let mut findings = Vec::new();
+            for l in q::overdue_leases(cx.conn, cx.now)? {
+                Self::expire_lease(cx, &l, "tick")?;
+                findings.push(TickFinding::LeaseExpired {
+                    scope: l.scope,
+                    session: l.session,
+                });
+            }
+            let cursor: i64 = store::meta_get(cx.conn, TICK_CURSOR)?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            for (_, p) in q::loop_events_after(cx.conn, cursor)? {
+                let field = |k: &str| {
+                    p.get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                findings.push(TickFinding::LoopDetected {
+                    scope: field("scope"),
+                    session: field("session"),
+                    next_action: field("next_action"),
+                });
+            }
+            store::meta_set(
+                cx.conn,
+                TICK_CURSOR,
+                &q::max_event_pos(cx.conn)?.to_string(),
+            )?;
+            Ok(findings)
+        })
     }
 
     // ---------------------------------------------------------- 会话的写入（都做 fencing）
 
     /// 解析令牌，返回会话。会话已结束返回 SESSION_ENDED。
     pub fn authenticate(&self, token: &SessionToken) -> Result<Session> {
-        let _ = token;
-        todo!()
+        self.read(|conn| {
+            let s = Self::lookup_token(conn, token)?;
+            Self::ensure_running(&s)?;
+            Ok(s)
+        })
     }
 
     pub fn open_commitment(
@@ -132,8 +652,31 @@ impl Kernel {
         input: NewCommitment,
         opts: WriteOpts,
     ) -> Result<Commitment> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::COMMITMENT_OPENED)? {
+                return q::commitment(cx.conn, &id);
+            }
+            Self::fence(cx.conn, &s)?;
+            let allowed = s.scope == input.goal
+                || matches!(q::find_commitment(cx.conn, &s.scope)?, Some(c) if c.goal == input.goal);
+            if !allowed {
+                return Err(invalid(
+                    format!(
+                        "会话 {} 的范围是 {}，不能在目标 {} 下开承诺",
+                        s.id, s.scope, input.goal
+                    ),
+                    "只能在自己范围所在的目标下开承诺；别的目标请发消息给它的负责人",
+                ));
+            }
+            Self::create_commitment(
+                cx,
+                &session_actor(&s),
+                Some(s.epoch),
+                input,
+                opts.idempotency_key,
+            )
+        })
     }
 
     /// 写检查点并续租。next_action 为空返回 INVALID_INPUT。
@@ -143,8 +686,106 @@ impl Kernel {
         input: NewCheckpoint,
         opts: WriteOpts,
     ) -> Result<Checkpoint> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::CHECKPOINT_WRITTEN)? {
+                return q::find_checkpoint(cx.conn, &id)?
+                    .ok_or_else(|| q::not_found("检查点", &id));
+            }
+            Self::fence(cx.conn, &s)?;
+            Self::write_checkpoint(cx, &s, input, opts.idempotency_key, true)
+        })
+    }
+
+    fn write_checkpoint(
+        cx: &Ctx<'_>,
+        s: &Session,
+        input: NewCheckpoint,
+        key: Option<String>,
+        renew: bool,
+    ) -> Result<Checkpoint> {
+        if blank(&input.situation) {
+            return Err(invalid(
+                "检查点的 situation 为空",
+                "用一两句话写现在处于什么状态（`--situation`）",
+            ));
+        }
+        if blank(&input.next_action) {
+            return Err(invalid(
+                "检查点的 next_action 为空",
+                "写下一步具体做什么，粒度要能让接手的人直接执行（`--next`）",
+            ));
+        }
+        let cp = Checkpoint {
+            id: cx.next_id("K")?,
+            scope: s.scope.clone(),
+            session: s.id.clone(),
+            situation: input.situation,
+            background: input.background,
+            known: input.known,
+            ruled_out: input.ruled_out,
+            risks: input.risks,
+            next_action: input.next_action,
+            open_questions: input.open_questions,
+            artifacts: input.artifacts,
+            confidence: input.confidence.unwrap_or(Confidence::Medium),
+            cites: input.cites,
+            at: cx.now,
+        };
+        let actor = session_actor(s);
+        let ev = cx.emit(
+            Draft::new(&s.scope, kinds::CHECKPOINT_WRITTEN, &actor, to_value(&cp)?)
+                .epoch(Some(s.epoch))
+                .key(key),
+        )?;
+        if renew {
+            let lease = Lease {
+                scope: s.scope.clone(),
+                session: s.id.clone(),
+                epoch: s.epoch,
+                expires_at: cx.now + cx.config.lease_ttl_ms,
+            };
+            cx.emit(
+                Draft::new(&s.scope, kinds::LEASE_RENEWED, &actor, to_value(&lease)?)
+                    .epoch(Some(s.epoch))
+                    .caused_by(&ev),
+            )?;
+        }
+        Self::detect_loop(cx, s, &cp, &ev)?;
+        Ok(cp)
+    }
+
+    /// 最近 loop_threshold 个检查点（含本次）的 next_action 规范化后相同 → loop.detected。
+    /// 连续相同的个数恰好等于阈值时才报，所以同一连串只报一次。
+    fn detect_loop(cx: &Ctx<'_>, s: &Session, cp: &Checkpoint, ev: &Event) -> Result<()> {
+        let threshold = cx.config.loop_threshold;
+        if threshold == 0 {
+            return Ok(());
+        }
+        let target = normalize_action(&cp.next_action);
+        let streak = q::checkpoints(cx.conn, &s.scope, threshold + 1)?
+            .iter()
+            .take_while(|c| normalize_action(&c.next_action) == target)
+            .count();
+        if streak == threshold {
+            cx.emit(
+                Draft::new(
+                    &s.scope,
+                    kinds::LOOP_DETECTED,
+                    &kernel_actor("loop"),
+                    json!({
+                        "scope": s.scope,
+                        "session": s.id,
+                        "next_action": cp.next_action,
+                        "count": streak,
+                        "checkpoint": cp.id,
+                    }),
+                )
+                .epoch(Some(s.epoch))
+                .caused_by(ev),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn record_receipt(
@@ -153,14 +794,130 @@ impl Kernel {
         input: NewReceipt,
         opts: WriteOpts,
     ) -> Result<Receipt> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::RECEIPT_RECORDED)? {
+                return q::find_receipt(cx.conn, &id)?.ok_or_else(|| q::not_found("凭证", &id));
+            }
+            Self::fence(cx.conn, &s)?;
+            if blank(&input.cmd) {
+                return Err(invalid(
+                    "凭证的命令为空",
+                    "用 `cadre run -- <命令>` 产生凭证",
+                ));
+            }
+            let r = Receipt {
+                id: cx.next_id("R")?,
+                session: s.id.clone(),
+                scope: s.scope.clone(),
+                cmd: input.cmd,
+                cwd: input.cwd,
+                sha: input.sha,
+                dirty: input.dirty,
+                exit_code: input.exit_code,
+                output_hash: input.output_hash,
+                output_tail: input.output_tail,
+                started_at: input.started_at,
+                ended_at: input.ended_at,
+            };
+            cx.emit(
+                Draft::new(
+                    &s.scope,
+                    kinds::RECEIPT_RECORDED,
+                    &session_actor(&s),
+                    to_value(&r)?,
+                )
+                .epoch(Some(s.epoch))
+                .key(opts.idempotency_key),
+            )?;
+            Ok(r)
+        })
     }
 
     /// 提交完成声明并过闸门（VER-1/VER-2 的 M0 版本）。闸门不过时仍记录声明，返回的 Claim.gate.passed = false。
     pub fn claim(&self, token: &SessionToken, input: NewClaim, opts: WriteOpts) -> Result<Claim> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::CLAIM_SUBMITTED)? {
+                return q::claim(cx.conn, &id);
+            }
+            Self::fence(cx.conn, &s)?;
+            let c = q::commitment(cx.conn, &input.commitment)?;
+            if s.scope != c.id && s.scope != c.goal {
+                return Err(invalid(
+                    format!("会话 {} 的范围是 {}，不能声明承诺 {}", s.id, s.scope, c.id),
+                    "只能声明自己持有的承诺，或（Steward）自己目标下无人持有的承诺",
+                ));
+            }
+            if s.scope == c.goal
+                && let Some(l) = q::held_lease(cx.conn, &c.id)?
+            {
+                return Err(CadreError::new(
+                    ErrorCode::LeaseHeld,
+                    format!("承诺 {} 正由会话 {} 持有，不能替它声明", c.id, l.session),
+                    lease_fix(&l, cx.now),
+                ));
+            }
+            if !matches!(c.status, CommitmentStatus::Open | CommitmentStatus::Active) {
+                return Err(invalid_state(
+                    format!(
+                        "承诺 {} 的状态是 {}，不能再声明",
+                        c.id,
+                        store::enum_str(&c.status)
+                    ),
+                    "已验收或已放弃的承诺不需要再声明；用 `cadre show` 查看",
+                ));
+            }
+            let gate = gate::evaluate(cx.conn, &c, &input)?;
+            let id = cx.next_id("L")?;
+            let actor = session_actor(&s);
+            let submitted = cx.emit(
+                Draft::new(
+                    &c.id,
+                    kinds::CLAIM_SUBMITTED,
+                    &actor,
+                    to_value(&ClaimSubmitted {
+                        id: id.clone(),
+                        commitment: c.id.clone(),
+                        session: s.id.clone(),
+                        sha: input.sha.trim().to_string(),
+                        receipts: input.receipts,
+                        notes: input.notes,
+                        at: cx.now,
+                    })?,
+                )
+                .epoch(Some(s.epoch))
+                .key(opts.idempotency_key),
+            )?;
+            let passed = gate.passed;
+            cx.emit(
+                Draft::new(
+                    &c.id,
+                    kinds::GATE_EVALUATED,
+                    &kernel_actor("gate"),
+                    to_value(&GateEvaluated {
+                        claim: id.clone(),
+                        commitment: c.id.clone(),
+                        gate,
+                    })?,
+                )
+                .epoch(Some(s.epoch))
+                .caused_by(&submitted),
+            )?;
+            if passed {
+                cx.emit(
+                    Draft::new(
+                        &c.id,
+                        kinds::COMMITMENT_VERIFIED,
+                        &kernel_actor("gate"),
+                        json!({ "id": c.id, "claim": id }),
+                    )
+                    .epoch(Some(s.epoch))
+                    .caused_by(&submitted),
+                )?;
+            }
+            q::claim(cx.conn, &id)
+        })
     }
 
     pub fn decide(
@@ -169,8 +926,42 @@ impl Kernel {
         input: NewDecision,
         opts: WriteOpts,
     ) -> Result<Decision> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::DECISION_RECORDED)? {
+                return q::find_decision(cx.conn, &id)?.ok_or_else(|| q::not_found("决定", &id));
+            }
+            Self::fence(cx.conn, &s)?;
+            let scope = if blank(&input.scope) {
+                s.scope.clone()
+            } else {
+                input.scope.trim().to_string()
+            };
+            q::scope(cx.conn, &scope)?;
+            if blank(&input.question) || blank(&input.choice) {
+                return Err(invalid(
+                    "决定缺少问题或选择",
+                    "用 `--question` 写要决定什么，`--choice` 写选了什么",
+                ));
+            }
+            let d = Decision {
+                id: cx.next_id("D")?,
+                scope,
+                question: input.question,
+                choice: input.choice,
+                rationale: input.rationale,
+                cost_if_wrong: input.cost_if_wrong,
+                door: input.door,
+                by: session_actor(&s),
+                at: cx.now,
+            };
+            cx.emit(
+                Draft::new(&d.scope, kinds::DECISION_RECORDED, &d.by, to_value(&d)?)
+                    .epoch(Some(s.epoch))
+                    .key(opts.idempotency_key),
+            )?;
+            Ok(d)
+        })
     }
 
     pub fn message_from_session(
@@ -179,14 +970,50 @@ impl Kernel {
         input: NewMessage,
         opts: WriteOpts,
     ) -> Result<Message> {
-        let _ = (token, input, opts);
-        todo!()
+        self.write(|cx| {
+            let s = Self::lookup_token(cx.conn, token)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::MESSAGE_SENT)? {
+                return Self::message_by_id(cx.conn, &id);
+            }
+            Self::fence(cx.conn, &s)?;
+            Self::create_message(
+                cx,
+                &session_actor(&s),
+                Some(s.epoch),
+                input,
+                opts.idempotency_key,
+            )
+        })
     }
 
-    /// 把范围内未消费的消息标为已消费（交接包取走之后调用）。
+    /// 把范围内未消费的消息标为已消费（交接包取走之后调用）。已消费的跳过。
     pub fn consume_messages(&self, token: &SessionToken, ids: &[Id]) -> Result<()> {
-        let _ = (token, ids);
-        todo!()
+        self.write(|cx| {
+            let s = Self::session_for_write(cx.conn, token)?;
+            let actor = session_actor(&s);
+            for id in ids {
+                let m = Self::message_by_id(cx.conn, id)?;
+                if m.to != s.scope {
+                    return Err(invalid(
+                        format!("消息 {id} 发给 {}，不在会话范围 {} 内", m.to, s.scope),
+                        "只能消费发给自己范围的消息",
+                    ));
+                }
+                if m.consumed {
+                    continue;
+                }
+                cx.emit(
+                    Draft::new(
+                        &m.to,
+                        kinds::MESSAGE_CONSUMED,
+                        &actor,
+                        to_value(&Ref { id: m.id.clone() })?,
+                    )
+                    .epoch(Some(s.epoch)),
+                )?;
+            }
+            Ok(())
+        })
     }
 
     /// 写最后一个检查点、释放租约、结束会话。
@@ -195,71 +1022,72 @@ impl Kernel {
         token: &SessionToken,
         final_checkpoint: NewCheckpoint,
     ) -> Result<Session> {
-        let _ = (token, final_checkpoint);
-        todo!()
+        self.write(|cx| {
+            let s = Self::session_for_write(cx.conn, token)?;
+            Self::write_checkpoint(cx, &s, final_checkpoint, None, false)?;
+            let actor = session_actor(&s);
+            Self::release_lease_of(cx, &s, &actor)?;
+            Self::emit_session_end(cx, &s, EndReason::Released, &actor, None)?;
+            q::session(cx.conn, &s.id)
+        })
     }
 
     // ---------------------------------------------------------- 查询（ReadModel 之外的）
 
     pub fn goals(&self) -> Result<Vec<Goal>> {
-        todo!()
+        self.read(q::goals)
     }
 
     /// 可以派工的承诺：状态为 open/active、没有未过期租约、所属目标 open。
     pub fn staffable_commitments(&self) -> Result<Vec<Commitment>> {
-        todo!()
+        self.read(q::staffable_commitments)
     }
 
     pub fn running_sessions(&self) -> Result<Vec<Session>> {
-        todo!()
+        self.read(q::running_sessions)
     }
 
     /// 校验整条哈希链，返回事件数。
     pub fn verify_chain(&self) -> Result<u64> {
-        todo!()
+        self.read(store::verify_chain)
+    }
+
+    /// 清空投影表，从 events 重放重建。结果与增量维护的投影一致。
+    pub fn rebuild_projections(&self) -> Result<()> {
+        self.write(|cx| projection::rebuild(cx.conn))
     }
 }
 
 impl ReadModel for Kernel {
     fn goal(&self, id: &str) -> Result<Goal> {
-        let _ = id;
-        todo!()
+        self.read(|c| q::goal(c, id))
     }
     fn commitment(&self, id: &str) -> Result<Commitment> {
-        let _ = id;
-        todo!()
+        self.read(|c| q::commitment(c, id))
     }
     fn commitments_of(&self, goal: &str) -> Result<Vec<Commitment>> {
-        let _ = goal;
-        todo!()
+        self.read(|c| q::commitments_of(c, goal))
     }
     fn session(&self, id: &str) -> Result<Session> {
-        let _ = id;
-        todo!()
+        self.read(|c| q::session(c, id))
     }
     fn lease(&self, scope: &str) -> Result<Option<Lease>> {
-        let _ = scope;
-        todo!()
+        self.read(|c| q::held_lease(c, scope))
     }
     fn checkpoints(&self, scope: &str, limit: usize) -> Result<Vec<Checkpoint>> {
-        let _ = (scope, limit);
-        todo!()
+        self.read(|c| q::checkpoints(c, scope, limit))
     }
     fn pending_messages(&self, scope: &str) -> Result<Vec<Message>> {
-        let _ = scope;
-        todo!()
+        self.read(|c| q::pending_messages(c, scope))
     }
     fn decisions(&self, scope: &str) -> Result<Vec<Decision>> {
-        let _ = scope;
-        todo!()
+        self.read(|c| q::decisions(c, scope))
     }
     fn receipts_of(&self, scope: &str) -> Result<Vec<Receipt>> {
-        let _ = scope;
-        todo!()
+        self.read(|c| q::receipts_of(c, scope))
     }
     fn claims_of(&self, commitment: &str) -> Result<Vec<Claim>> {
-        let _ = commitment;
-        todo!()
+        self.read(|c| q::claims_of(c, commitment))
     }
     fn events(
         &self,
@@ -267,7 +1095,6 @@ impl ReadModel for Kernel {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Event>> {
-        let _ = (stream, after, limit);
-        todo!()
+        self.read(|c| q::events(c, stream, after, limit))
     }
 }

@@ -110,6 +110,7 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "cadre-types",
+ "getrandom 0.3.4",
  "rusqlite",
  "serde",
  "serde_json",
