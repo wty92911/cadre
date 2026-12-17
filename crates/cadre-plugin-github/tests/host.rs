@@ -1034,4 +1034,246 @@ fn g2_ambiguous_check_on_bound_sha_sends_no_merge_first_round_or_after_restart()
     k.clear_ownership_hold(&c, Some("9101 是 main 上的 push 运行"))
         .unwrap();
     assert!(k.effect_frozen(&m).unwrap().is_none());
+
+    // 审计 007 G2：解除后的下一轮，插件重读到同一条、内容未变的 9101，不再冻结：
+    // 只发一次绑定 sha1 的合并，并观察到已合并。
+    let holds = holds_on(&k, &c);
+    let runs = vec![passing_run(&sha1), unlinked_failure(9101, &sha1, "failure")];
+    let logs = g2_round(&k, &dir, "g2_after_clear.json", &sha1, runs, true);
+    assert_eq!(holds_on(&k, &c), holds, "同一份证据不新增冻结：{logs:?}");
+    let put = merge_requests(&log);
+    assert_eq!(put.len(), 1, "{logs:?}");
+    assert_eq!(put[0]["body"]["sha"], sha1.as_str());
+    assert_eq!(k.effect(&m).unwrap().status, EffectStatus::Observed);
+}
+
+/// 承诺上 `wiring.hold` 的条数。
+fn holds_on(k: &Kernel, c: &str) -> usize {
+    k.events(Some(c), None, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "wiring.hold")
+        .count()
+}
+
+/// 关联到 PR #8 的通过检查（已落账过，重读时去重）。
+fn passing_run(sha: &str) -> serde_json::Value {
+    json!({
+        "id": 9001, "name": "test", "status": "completed", "conclusion": "success",
+        "head_sha": sha, "html_url": "https://github.com/acme/widgets/runs/9001",
+        "pull_requests": [{ "number": 8, "url": "https://api.github.com/repos/acme/widgets/pulls/8" }],
+        "app": { "slug": "github-actions" }, "completed_at": "2026-12-01T10:03:00Z"
+    })
+}
+
+/// 没有 PR 关联、没有分支的检查：归属不明。
+fn unlinked_failure(id: u64, sha: &str, conclusion: &str) -> serde_json::Value {
+    json!({
+        "id": id, "name": "push-job", "status": "completed", "conclusion": conclusion,
+        "head_sha": sha, "html_url": format!("https://github.com/acme/widgets/runs/{id}"),
+        "pull_requests": [], "app": { "slug": "github-actions" },
+        "completed_at": "2026-12-01T10:06:00Z"
+    })
+}
+
+/// 一轮的回放：轮询（事件、`sha` 上的检查、工作流运行）；`merge` 时接着合并前读 PR、合并、观察。
+fn round_fixture(sha: &str, runs: Vec<serde_json::Value>, merge: bool) -> serde_json::Value {
+    let get = |path: &str, body: serde_json::Value| {
+        json!({
+            "request": { "method": "GET", "path": path },
+            "response": { "status": 200, "headers": {}, "body": body }
+        })
+    };
+    let mut steps = vec![
+        get("/repos/acme/widgets/events?per_page=100", json!([])),
+        get(
+            &format!("/repos/acme/widgets/commits/{sha}/check-runs?per_page=100"),
+            json!({ "total_count": runs.len(), "check_runs": runs }),
+        ),
+        get(
+            "/repos/acme/widgets/actions/runs?status=completed&per_page=100",
+            json!({ "total_count": 0, "workflow_runs": [] }),
+        ),
+    ];
+    if merge {
+        steps.push(get(
+            "/repos/acme/widgets/pulls/8",
+            json!({ "number": 8, "state": "open", "merged": false,
+                    "head": { "sha": sha }, "base": { "ref": "main" } }),
+        ));
+        steps.push(json!({
+            "request": { "method": "PUT", "path": "/repos/acme/widgets/pulls/8/merge" },
+            "response": { "status": 200, "headers": {}, "body": {
+                "sha": "fedcba9876543210fedcba9876543210fedcba98", "merged": true,
+                "message": "Pull Request successfully merged" } }
+        }));
+        steps.push(get(
+            "/repos/acme/widgets/pulls/8",
+            json!({ "number": 8, "state": "closed", "merged": true, "head": { "sha": sha },
+                    "base": { "ref": "main", "repo": { "full_name": "acme/widgets" } } }),
+        ));
+    }
+    json!(steps)
+}
+
+/// 按试运行的方式跑一轮（`--no-dispatch --halt-on-effect-error --once`）：新进程、同一账本，
+/// 回放 [`round_fixture`]。断言没有停机、没有执行失败，返回本轮日志。
+fn g2_round(
+    k: &Kernel,
+    dir: &tempfile::TempDir,
+    name: &str,
+    sha: &str,
+    runs: Vec<serde_json::Value>,
+    merge: bool,
+) -> Vec<String> {
+    let path = dir.path().join(name);
+    std::fs::write(&path, round_fixture(sha, runs, merge).to_string()).unwrap();
+    let log = dir.path().join("requests.jsonl");
+    let mut wiring = Wiring::start(vec![wired_config_at(&path, &log, &["--base", "main"])])
+        .unwrap()
+        .halt_on_effect_error();
+    let logs = wiring.round(k);
+    assert!(wiring.halted().is_none(), "{logs:?}");
+    logs
+}
+
+/// G2 的起点：PR #8 已开、评审 approve、合并绑定 sha1 并已批准。返回 (内核, 承诺, 目录, sha1, 合并)。
+fn g2_approved() -> (Kernel, Id, tempfile::TempDir, String, Id) {
+    let (k, c, dir) = wired_setup();
+    let repo = dir.path().join("repo");
+    let log = dir.path().join("requests.jsonl");
+    let sha1 = commit(&repo, "第一版");
+    let first = render_fixture("g2_ambiguous_check.json", dir.path(), &[&sha1]);
+    let mut wiring = Wiring::start(vec![wired_config_at(&first, &log, &["--base", "main"])])
+        .unwrap()
+        .halt_on_effect_error();
+    gate_head(&k, &c, &repo);
+    wiring.round(&k);
+    let logs = wiring.round(&k);
+    let pending = k.awaiting_effects().unwrap();
+    assert_eq!(pending.len(), 1, "{logs:?}");
+    let m = pending[0].record.id.clone();
+    assert_eq!(pending[0].record.request.params["sha"], sha1.as_str());
+    k.approve_effect(&m, None).unwrap();
+    (k, c, dir, sha1, m)
+}
+
+/// 本轮被冻结、没有发任何写请求。
+fn assert_frozen_round(k: &Kernel, dir: &tempfile::TempDir, m: &str, logs: &[String]) {
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with(&format!("! {m} git.merge 冻结待核对"))),
+        "{logs:?}"
+    );
+    let log = dir.path().join("requests.jsonl");
+    assert!(
+        !sent(&log).iter().any(|r| r["method"] == "PUT"),
+        "{:?}",
+        sent(&log)
+    );
+    assert_eq!(k.effect(m).unwrap().status, EffectStatus::Approved);
+}
+
+#[test]
+fn g2_cleared_check_round_after_sends_one_merge_and_changed_check_refreezes() {
+    // 审计 007 G2：每轮独立启动。同 SHA 无关联的失败检查持续返回 → 冻结两轮零合并 →
+    // 负责人解除 → 同一检查结论变了再冻结 → 解除 → 换成新检查再冻结 → 解除 → 下一轮只发一次合并。
+    let (k, c, dir, sha1, m) = g2_approved();
+    let log = dir.path().join("requests.jsonl");
+    let failing = || vec![passing_run(&sha1), unlinked_failure(9101, &sha1, "failure")];
+    for i in 0..2 {
+        let logs = g2_round(
+            &k,
+            &dir,
+            &format!("g2_hold_{i}.json"),
+            &sha1,
+            failing(),
+            false,
+        );
+        assert_frozen_round(&k, &dir, &m, &logs);
+    }
+    k.clear_ownership_hold(&c, Some("9101 是 main 上的 push 运行"))
+        .unwrap();
+
+    // 同一条检查重跑后结论变了（取消）：内容摘要不同，重新冻结。
+    let cancelled = || {
+        vec![
+            passing_run(&sha1),
+            unlinked_failure(9101, &sha1, "cancelled"),
+        ]
+    };
+    let logs = g2_round(&k, &dir, "g2_changed.json", &sha1, cancelled(), false);
+    assert_frozen_round(&k, &dir, &m, &logs);
+    k.clear_ownership_hold(&c, None).unwrap();
+
+    // 换成一条新检查：重新冻结；9101 已核对过的内容不再单独冻结。
+    let with_new = || {
+        let mut runs = cancelled();
+        runs.push(unlinked_failure(9102, &sha1, "failure"));
+        runs
+    };
+    let before = holds_on(&k, &c);
+    let logs = g2_round(&k, &dir, "g2_new_check.json", &sha1, with_new(), false);
+    assert_frozen_round(&k, &dir, &m, &logs);
+    assert_eq!(holds_on(&k, &c), before + 1, "只有新检查冻结");
+    k.clear_ownership_hold(&c, None).unwrap();
+
+    // 都核对过了：下一轮同一份回放只发一次绑定 sha1 的合并，并确认生效。
+    let logs = g2_round(&k, &dir, "g2_merge.json", &sha1, with_new(), true);
+    let put = merge_requests(&log);
+    assert_eq!(put.len(), 1, "{logs:?}");
+    assert_eq!(put[0]["body"]["sha"], sha1.as_str());
+    assert_eq!(k.effect(&m).unwrap().status, EffectStatus::Observed);
+}
+
+#[test]
+fn g2_candidates_check_recovers_after_clear() {
+    // 审计 007 G2：平台把同 SHA 的检查关联到 #8 和 #99 两个 PR（候选不唯一，不路由）：
+    // 冻结两轮零合并；负责人解除后下一轮同一份回放只发一次合并并确认生效。
+    let (k, c, dir, sha1, m) = g2_approved();
+    let log = dir.path().join("requests.jsonl");
+    let runs = || {
+        vec![
+            passing_run(&sha1),
+            json!({
+                "id": 9201, "name": "matrix", "status": "completed", "conclusion": "failure",
+                "head_sha": sha1, "html_url": "https://github.com/acme/widgets/runs/9201",
+                "pull_requests": [
+                    { "number": 8, "url": "https://api.github.com/repos/acme/widgets/pulls/8" },
+                    { "number": 99, "url": "https://api.github.com/repos/acme/widgets/pulls/99" }
+                ],
+                "app": { "slug": "github-actions" }, "completed_at": "2026-12-01T10:07:00Z"
+            }),
+        ]
+    };
+    for i in 0..2 {
+        let logs = g2_round(&k, &dir, &format!("g2_cand_{i}.json"), &sha1, runs(), false);
+        // 未路由记录同一事件只记一次，只在首轮打印。
+        if i == 0 {
+            assert!(
+                logs.iter()
+                    .any(|l| l.starts_with("! 未路由：") && l.contains("gh-check-run:9201")),
+                "{logs:?}"
+            );
+        }
+        assert_frozen_round(&k, &dir, &m, &logs);
+    }
+    let hold = k
+        .events(Some(&c), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == "wiring.hold")
+        .unwrap()
+        .payload;
+    assert_eq!(
+        hold["candidates"],
+        json!([c.as_str(), "acme/widgets#8", "acme/widgets#99"])
+    );
+    k.clear_ownership_hold(&c, Some("9201 是 #99 的矩阵任务"))
+        .unwrap();
+    let logs = g2_round(&k, &dir, "g2_cand_merge.json", &sha1, runs(), true);
+    let put = merge_requests(&log);
+    assert_eq!(put.len(), 1, "{logs:?}");
+    assert_eq!(put[0]["body"]["sha"], sha1.as_str());
+    assert_eq!(k.effect(&m).unwrap().status, EffectStatus::Observed);
 }
