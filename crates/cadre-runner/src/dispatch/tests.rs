@@ -514,13 +514,19 @@ fn rescue_waits_for_whole_process_group() -> Result<()> {
     let project = Project::new();
     let (mut state, commitment) = fixture(
         &project,
-        "(sleep 0.5; echo late > child.txt) & echo wip > work.txt; exit 1",
+        r#"(sleep 30; echo late > child.txt) & echo $! > ../bg.pid; echo wip > work.txt; exit 1"#,
     )?;
     let branch = commitment.branch.clone().unwrap();
     run_once(&mut state)?;
     let (_, dir) = only_shift(&state);
     drain(&mut state)?;
-    std::thread::sleep(Duration::from_millis(800));
+    // 主进程退出后，同组的后台子进程也必须已停，才轮到抢救。
+    let pid = std::fs::read_to_string(project.root.join("bg.pid"))?;
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .status()?
+        .success();
+    assert!(!alive, "后台子进程 {pid} 仍在运行");
     assert!(!dir.exists());
     let files = git(
         &project.repo,
@@ -532,7 +538,6 @@ fn rescue_waits_for_whole_process_group() -> Result<()> {
         ],
     );
     assert_eq!(files, "work.txt");
-    assert!(!dir.join("child.txt").exists());
     Ok(())
 }
 
