@@ -283,6 +283,6 @@ spec 包括：
 
 | 插件 | 事件 | 副作用 | 里程碑 |
 |---|---|---|---|
-| `github` | 变更请求、评审、检查、议题 | change.*、git.merge、issue.comment | M1 |
+| `github`（[说明](../plugins/github.md)）| 变更请求、评审、检查、议题 | change.*、git.merge、issue.comment | M1 |
 | `ntfy` / `telegram` | — | notify.send | M1（个人通知，二选一）|
 | 私有插件 | 按需 | 按需 | 公司或团队自己维护，不进本仓库 |

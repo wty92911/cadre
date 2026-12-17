@@ -1,0 +1,19 @@
+[
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/events?per_page=100"},
+   "response": {"status": 304, "headers": {"x-ratelimit-remaining": "4999"}, "body": null}},
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/commits/aaa111/check-runs?per_page=100"},
+   "response": {"status": 200, "headers": {}, "body": {"total_count": 2, "check_runs": [
+       {"id": 9001, "name": "lint", "status": "completed", "conclusion": "failure", "head_sha": "aaa111", "app": {"slug": "github-actions"}},
+       {"id": 9002, "name": "test", "status": "completed", "conclusion": "success", "head_sha": "aaa111", "app": {"slug": "github-actions"}}
+     ]}}},
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100"},
+   "response": {"status": 200, "headers": {"link": "<https://api.github.com/repos/acme/widgets/actions/runs?status=completed&per_page=100&page=2>; rel=\"next\""},
+     "body": {"total_count": 3, "workflow_runs": [
+       {"id": 503, "run_attempt": 2, "name": "CI", "conclusion": "cancelled", "updated_at": "2026-12-01T11:00:00Z", "actor": {"login": "reviewer"}},
+       {"id": 502, "run_attempt": 1, "name": "CI", "conclusion": "failure", "updated_at": "2026-12-01T10:30:00Z", "actor": {"login": "reviewer"}}
+     ]}}},
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100&page=2"},
+   "response": {"status": 200, "headers": {}, "body": {"total_count": 3, "workflow_runs": [
+       {"id": 501, "run_attempt": 1, "name": "CI", "conclusion": "success", "updated_at": "2026-12-01T10:07:00Z", "actor": {"login": "owner"}}
+     ]}}}
+]

@@ -1,0 +1,944 @@
+//! GitHub 第一方插件（协议 §8，ADR-011）。
+//!
+//! GitHub 的概念只存在于这个 crate：这里把仓库事件映射成中性事件（`change.*`、`review.*`、
+//! `check.completed`、`issue.*`、`principal.acted`），把中性副作用（`change.open` 等）
+//! 翻译成 REST 调用。说明和映射表见 `docs/plugins/github.md`。
+//!
+//! - [`Plugin::handle`]：处理一条 JSON-RPC 请求（方法名 + 参数），返回结果或 [`RpcError`]。
+//! - [`transport`]：生产用 curl，测试用录制回放。
+
+pub mod transport;
+
+use std::collections::BTreeSet;
+
+use cadre_types::{
+    EffectKind, EffectObservation, EffectOutcome, EffectRequest, ExternalActor, ExternalKind,
+    PluginDescription, PollResult, WatchEvent,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use transport::{Request, Response, Transport};
+
+pub const PLUGIN_ID: &str = "github";
+pub const TOKEN_ENV: &str = "GITHUB_TOKEN";
+pub const DEFAULT_API: &str = "https://api.github.com";
+/// 每次轮询最多翻几页，防止一次拉爆额度。
+const MAX_PAGES: usize = 10;
+/// 游标里最多跟踪几个变更请求的 head 提交（用来查检查结果）。
+const MAX_HEADS: usize = 30;
+
+/// JSON-RPC 错误。`code` 区分错误类别，`data` 带机器可读的细节。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+    pub data: Value,
+}
+
+pub mod codes {
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INTERNAL: i64 = -32000;
+    pub const NOT_FOUND: i64 = -32001;
+    pub const FORBIDDEN: i64 = -32002;
+    pub const RATE_LIMITED: i64 = -32003;
+    pub const UNAUTHORIZED: i64 = -32004;
+    pub const REJECTED: i64 = -32005;
+    pub const TRANSPORT: i64 = -32006;
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: Value::Null,
+        }
+    }
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_PARAMS, message)
+    }
+    pub fn to_json(&self) -> Value {
+        let mut e = json!({ "code": self.code, "message": self.message });
+        if !self.data.is_null() {
+            e["data"] = self.data.clone();
+        }
+        e
+    }
+}
+
+type R<T> = Result<T, RpcError>;
+
+/// 插件配置：仓库、负责人账号、API 根。由命令行参数给出（见 `main.rs`）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// `owner/name`。
+    pub repo: String,
+    /// 负责人的平台账号。只用于标注 `principal.acted` 和正文可信度；最终判定在内核。
+    pub principals: Vec<String>,
+    pub api: String,
+    /// 内核传入的令牌（环境变量 `GITHUB_TOKEN`）。
+    pub token: Option<String>,
+}
+
+impl Config {
+    /// 解析参数：`--repo owner/name`、`--principal <账号>`（可重复）、`--api <URL>`。
+    pub fn from_args(args: &[String], token: Option<String>) -> Result<Self, String> {
+        let mut repo = None;
+        let mut principals = Vec::new();
+        let mut api = DEFAULT_API.to_string();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let mut val = || it.next().cloned().ok_or(format!("{a} 缺少取值"));
+            match a.as_str() {
+                "--repo" => repo = Some(val()?),
+                "--principal" => principals.push(val()?),
+                "--api" => api = val()?.trim_end_matches('/').to_string(),
+                other => return Err(format!("不认识的参数 {other}")),
+            }
+        }
+        let repo = repo.ok_or("缺少 --repo owner/name")?;
+        if repo.split('/').filter(|s| !s.is_empty()).count() != 2 {
+            return Err(format!("--repo 应为 owner/name，收到 {repo}"));
+        }
+        Ok(Self {
+            repo,
+            principals,
+            api,
+            token: token.filter(|t| !t.is_empty()),
+        })
+    }
+}
+
+/// 游标：序列化成 JSON 字符串交给内核保存，插件不留状态。
+///
+/// - `event_id`：已处理到的仓库事件 ID（事件 ID 单调递增，新的在前）。
+/// - `etag`：上次事件列表第一页的 ETag；带 `If-None-Match`，没有新事件时得 304，不耗额度。
+/// - `runs_since`：已处理到的 Actions 运行的 `updated_at`。
+/// - `heads`：仍开着的变更请求的 head 提交，每次查它们的 check run。
+///
+/// 游标只是为了少拉；重复上报的事件由内核按事件 ID 去重。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cursor {
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub runs_since: Option<String>,
+    #[serde(default)]
+    pub heads: Vec<String>,
+}
+
+impl Cursor {
+    pub fn parse(s: Option<&str>) -> R<Self> {
+        match s {
+            None => Ok(Self::default()),
+            Some(s) => {
+                serde_json::from_str(s).map_err(|e| RpcError::invalid(format!("游标格式不对：{e}")))
+            }
+        }
+    }
+}
+
+pub struct Plugin<T: Transport> {
+    pub config: Config,
+    transport: T,
+}
+
+fn s<'a>(v: &'a Value, ptr: &str) -> Option<&'a str> {
+    v.pointer(ptr).and_then(Value::as_str)
+}
+
+/// 事件 ID 比较：数字串按数值，退化成按长度再字典序。
+fn id_newer(a: &str, b: &str) -> bool {
+    (a.len(), a) > (b.len(), b)
+}
+
+/// 从 `Link` 头里取 `rel="next"` 的 URL。
+pub fn next_link(link: Option<&str>) -> Option<String> {
+    link?.split(',').find_map(|part| {
+        let (url, rest) = part.split_once(';')?;
+        rest.contains("rel=\"next\"").then(|| {
+            url.trim()
+                .trim_start_matches('<')
+                .trim_end_matches('>')
+                .to_string()
+        })
+    })
+}
+
+impl<T: Transport> Plugin<T> {
+    pub fn new(config: Config, transport: T) -> Self {
+        Self { config, transport }
+    }
+
+    pub fn describe() -> PluginDescription {
+        PluginDescription {
+            id: PLUGIN_ID.into(),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            events: ExternalKind::ALL.to_vec(),
+            effects: vec![
+                EffectKind::ChangeOpen,
+                EffectKind::ChangeComment,
+                EffectKind::ChangeLabel,
+                EffectKind::GitMerge,
+                EffectKind::IssueComment,
+            ],
+            credentials: vec![TOKEN_ENV.into()],
+        }
+    }
+
+    /// 处理一条 JSON-RPC 请求。
+    pub fn handle(&mut self, method: &str, params: &Value) -> R<Value> {
+        let to = |v: Result<Value, serde_json::Error>| {
+            v.map_err(|e| RpcError::new(codes::INTERNAL, e.to_string()))
+        };
+        match method {
+            "plugin.describe" => to(serde_json::to_value(Self::describe())),
+            "watch.poll" => {
+                let r = self.poll(params.get("cursor").and_then(Value::as_str))?;
+                to(serde_json::to_value(r))
+            }
+            "effect.execute" => {
+                let req: EffectRequest =
+                    serde_json::from_value(params.get("request").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| RpcError::invalid(format!("request 格式不对：{e}")))?;
+                let r = self.execute(&req)?;
+                to(serde_json::to_value(r))
+            }
+            "effect.observe" => {
+                let r = params
+                    .get("ref")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid("缺少 ref"))?;
+                let o = self.observe(r)?;
+                to(serde_json::to_value(o))
+            }
+            other => Err(RpcError::new(
+                codes::METHOD_NOT_FOUND,
+                format!("不支持的方法 {other}"),
+            )),
+        }
+    }
+
+    // ---------- HTTP ----------
+
+    fn send(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        etag: Option<&str>,
+    ) -> R<Response> {
+        let token = self.config.token.clone().ok_or_else(|| {
+            RpcError::new(
+                codes::UNAUTHORIZED,
+                format!("没有凭据：内核应通过环境变量 {TOKEN_ENV} 传入令牌"),
+            )
+        })?;
+        let mut req = Request {
+            method: method.into(),
+            path: path.into(),
+            headers: Default::default(),
+            body,
+        };
+        req.headers
+            .insert("Accept".into(), "application/vnd.github+json".into());
+        req.headers
+            .insert("Authorization".into(), format!("Bearer {token}"));
+        req.headers
+            .insert("X-GitHub-Api-Version".into(), "2022-11-28".into());
+        req.headers
+            .insert("User-Agent".into(), "cadre-plugin-github".into());
+        if let Some(e) = etag {
+            req.headers.insert("If-None-Match".into(), e.into());
+        }
+        let resp = self
+            .transport
+            .send(&self.config.api, &req)
+            .map_err(|e| RpcError::new(codes::TRANSPORT, e))?;
+        if resp.status == 304 || (200..300).contains(&resp.status) {
+            return Ok(resp);
+        }
+        Err(api_error(method, path, &resp))
+    }
+
+    /// 翻页 GET。`keep_going` 看一页的内容决定还要不要翻下一页。
+    fn get_pages(
+        &mut self,
+        path: &str,
+        mut keep_going: impl FnMut(&[Value]) -> bool,
+    ) -> R<Vec<Value>> {
+        let mut out = Vec::new();
+        let mut next = Some(path.to_string());
+        let mut pages = 0;
+        while let Some(p) = next.take() {
+            let resp = self.send("GET", &p, None, None)?;
+            let items = page_items(&resp.body);
+            let more = keep_going(&items);
+            out.extend(items);
+            pages += 1;
+            if more && pages < MAX_PAGES {
+                next = next_link(resp.header("link")).map(|u| self.strip_base(&u));
+            }
+        }
+        Ok(out)
+    }
+
+    fn strip_base(&self, url: &str) -> String {
+        url.strip_prefix(&self.config.api)
+            .unwrap_or(url)
+            .to_string()
+    }
+
+    fn repo_path(&self, rest: &str) -> String {
+        format!("/repos/{}{rest}", self.config.repo)
+    }
+
+    // ---------- watch.poll ----------
+
+    pub fn poll(&mut self, cursor: Option<&str>) -> R<PollResult> {
+        let mut cur = Cursor::parse(cursor)?;
+        let mut events = Vec::new();
+
+        // 1. 仓库事件：变更请求、评审、议题、评论、推送。
+        let first = self.repo_path("/events?per_page=100");
+        let resp = self.send("GET", &first, None, cur.etag.as_deref())?;
+        if resp.status != 304 {
+            let new_etag = resp.header("etag").map(str::to_string);
+            let last = cur.event_id.clone();
+            let older = |items: &[Value]| {
+                items.iter().any(|e| match (s(e, "/id"), &last) {
+                    (Some(id), Some(l)) => !id_newer(id, l),
+                    _ => false,
+                })
+            };
+            let mut raw = page_items(&resp.body);
+            let mut next = if older(&raw) {
+                None
+            } else {
+                next_link(resp.header("link")).map(|u| self.strip_base(&u))
+            };
+            if let Some(n) = next.take() {
+                raw.extend(self.get_pages(&n, |items| !older(items))?);
+            }
+            let mut fresh: Vec<&Value> = raw
+                .iter()
+                .filter(|e| match (s(e, "/id"), &last) {
+                    (Some(id), Some(l)) => id_newer(id, l),
+                    (Some(_), None) => true,
+                    _ => false,
+                })
+                .collect();
+            fresh.sort_by(|a, b| {
+                let (a, b) = (s(a, "/id").unwrap_or(""), s(b, "/id").unwrap_or(""));
+                (a.len(), a).cmp(&(b.len(), b))
+            });
+            for e in &fresh {
+                track_heads(&mut cur.heads, e);
+                events.extend(map_repo_event(e, &self.config.principals));
+            }
+            if let Some(max) = fresh.last().and_then(|e| s(e, "/id")) {
+                cur.event_id = Some(max.to_string());
+            }
+            cur.etag = new_etag;
+        }
+
+        // 2. 开着的变更请求 head 上的 check run（含 Actions 的 job，也含第三方检查）。
+        for sha in cur.heads.clone() {
+            let path = self.repo_path(&format!("/commits/{sha}/check-runs?per_page=100"));
+            let resp = self.send("GET", &path, None, None)?;
+            for run in resp
+                .body
+                .get("check_runs")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if s(run, "/status") == Some("completed") {
+                    events.push(map_check_run(run, &self.config.principals));
+                }
+            }
+        }
+
+        // 3. Actions 工作流运行（覆盖不在变更请求上的运行，例如推到默认分支）。
+        let since = cur.runs_since.clone();
+        let runs = self.get_pages(
+            &self.repo_path("/actions/runs?status=completed&per_page=100"),
+            |items| match &since {
+                // 首次只看第一页。
+                None => false,
+                Some(t) => items
+                    .iter()
+                    .all(|r| s(r, "/updated_at").is_some_and(|u| u > t.as_str())),
+            },
+        )?;
+        let mut newest = since.clone();
+        for run in runs.iter().rev() {
+            let Some(u) = s(run, "/updated_at") else {
+                continue;
+            };
+            if since.as_deref().is_some_and(|t| u <= t) {
+                continue;
+            }
+            if newest.as_deref().is_none_or(|n| u > n) {
+                newest = Some(u.to_string());
+            }
+            events.push(map_workflow_run(run, &self.config.principals));
+        }
+        cur.runs_since = newest;
+
+        let cursor = serde_json::to_string(&cur)
+            .map_err(|e| RpcError::new(codes::INTERNAL, e.to_string()))?;
+        Ok(PollResult {
+            events,
+            cursor: Some(cursor),
+        })
+    }
+
+    // ---------- effect.execute ----------
+
+    pub fn execute(&mut self, req: &EffectRequest) -> R<EffectOutcome> {
+        if req.plugin != PLUGIN_ID {
+            return Err(RpcError::invalid(format!(
+                "副作用指定插件 {}，这里是 {PLUGIN_ID}",
+                req.plugin
+            )));
+        }
+        let p = &req.params;
+        let html = format!("https://github.com/{}", self.config.repo);
+        match req.kind {
+            EffectKind::ChangeOpen => {
+                let head = str_param(p, "head")?;
+                let base = str_param(p, "base")?;
+                let title = str_param(p, "title")?;
+                let body = json!({
+                    "head": head, "base": base, "title": title,
+                    "body": p.get("body").and_then(Value::as_str).unwrap_or(""),
+                    "draft": p.get("draft").and_then(Value::as_bool).unwrap_or(false),
+                });
+                let r = self.send("POST", &self.repo_path("/pulls"), Some(body), None)?;
+                let n = r.body.get("number").and_then(Value::as_u64).unwrap_or(0);
+                Ok(EffectOutcome {
+                    external_ref: Some(
+                        s(&r.body, "/html_url")
+                            .map(str::to_string)
+                            .unwrap_or(format!("{html}/pull/{n}")),
+                    ),
+                    detail: json!({ "number": n }),
+                })
+            }
+            EffectKind::ChangeComment | EffectKind::IssueComment => {
+                let n = self.target_number(req.target.as_deref())?;
+                let body = str_param(p, "body")?;
+                let r = self.send(
+                    "POST",
+                    &self.repo_path(&format!("/issues/{n}/comments")),
+                    Some(json!({ "body": body })),
+                    None,
+                )?;
+                let id = r.body.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let kind = if req.kind == EffectKind::ChangeComment {
+                    "pull"
+                } else {
+                    "issues"
+                };
+                Ok(EffectOutcome {
+                    external_ref: Some(
+                        s(&r.body, "/html_url")
+                            .map(str::to_string)
+                            .unwrap_or(format!("{html}/{kind}/{n}#issuecomment-{id}")),
+                    ),
+                    detail: json!({ "number": n, "comment_id": id }),
+                })
+            }
+            EffectKind::ChangeLabel => {
+                let n = self.target_number(req.target.as_deref())?;
+                let labels = str_list(p, "labels");
+                let reviewers = str_list(p, "reviewers");
+                if labels.is_empty() && reviewers.is_empty() {
+                    return Err(RpcError::invalid("labels 和 reviewers 至少给一个"));
+                }
+                if !labels.is_empty() {
+                    self.send(
+                        "POST",
+                        &self.repo_path(&format!("/issues/{n}/labels")),
+                        Some(json!({ "labels": labels })),
+                        None,
+                    )?;
+                }
+                if !reviewers.is_empty() {
+                    self.send(
+                        "POST",
+                        &self.repo_path(&format!("/pulls/{n}/requested_reviewers")),
+                        Some(json!({ "reviewers": reviewers })),
+                        None,
+                    )?;
+                }
+                Ok(EffectOutcome {
+                    external_ref: Some(format!("{html}/pull/{n}#labels={}", labels.join(","))),
+                    detail: json!({ "number": n, "labels": labels, "reviewers": reviewers }),
+                })
+            }
+            EffectKind::GitMerge => {
+                let n = self.target_number(req.target.as_deref())?;
+                let method = p.get("method").and_then(Value::as_str).unwrap_or("merge");
+                if !["merge", "squash", "rebase"].contains(&method) {
+                    return Err(RpcError::invalid(format!(
+                        "method 只能是 merge/squash/rebase，收到 {method}"
+                    )));
+                }
+                let mut body = json!({ "merge_method": method });
+                if let Some(sha) = p.get("sha").and_then(Value::as_str) {
+                    body["sha"] = json!(sha);
+                }
+                let r = self.send(
+                    "PUT",
+                    &self.repo_path(&format!("/pulls/{n}/merge")),
+                    Some(body),
+                    None,
+                )?;
+                Ok(EffectOutcome {
+                    external_ref: Some(format!("{html}/pull/{n}#merged")),
+                    detail: json!({ "number": n, "sha": r.body.get("sha").cloned().unwrap_or(Value::Null) }),
+                })
+            }
+            EffectKind::NotifySend => Err(RpcError::invalid("github 插件不执行 notify.send")),
+        }
+    }
+
+    /// 作用对象：`7`、`#7` 或本仓库的 `.../pull/7`、`.../issues/7` 链接。
+    fn target_number(&self, target: Option<&str>) -> R<u64> {
+        let t =
+            target.ok_or_else(|| RpcError::invalid("缺少 target（变更请求或议题的编号或链接）"))?;
+        let t = t.trim().trim_start_matches('#');
+        let t = t.split('#').next().unwrap_or(t).trim_end_matches('/');
+        if let Ok(n) = t.parse() {
+            return Ok(n);
+        }
+        let prefix = format!("https://github.com/{}/", self.config.repo);
+        let rest = t.strip_prefix(&prefix).ok_or_else(|| {
+            RpcError::invalid(format!("target {t} 不在仓库 {} 里", self.config.repo))
+        })?;
+        let (kind, n) = rest
+            .split_once('/')
+            .ok_or_else(|| RpcError::invalid(format!("看不懂 target {t}")))?;
+        if kind != "pull" && kind != "issues" {
+            return Err(RpcError::invalid(format!("看不懂 target {t}")));
+        }
+        n.parse()
+            .map_err(|_| RpcError::invalid(format!("看不懂 target {t}")))
+    }
+
+    // ---------- effect.observe ----------
+
+    /// 按 `effect.execute` 返回的引用查是否生效：
+    /// `.../pull/N` 存在即生效；`#merged` 看是否已合并；`#labels=a,b` 看标签都在；
+    /// `#issuecomment-ID` 看评论存在。
+    pub fn observe(&mut self, r: &str) -> R<EffectObservation> {
+        let (base, frag) = r.split_once('#').unwrap_or((r, ""));
+        let n = self.target_number(Some(base))?;
+        if let Some(id) = frag.strip_prefix("issuecomment-") {
+            let id: u64 = id
+                .parse()
+                .map_err(|_| RpcError::invalid(format!("看不懂 ref {r}")))?;
+            return match self.send(
+                "GET",
+                &self.repo_path(&format!("/issues/comments/{id}")),
+                None,
+                None,
+            ) {
+                Ok(_) => Ok(EffectObservation {
+                    effective: true,
+                    detail: json!({ "comment_id": id }),
+                }),
+                Err(e) if e.code == codes::NOT_FOUND => Ok(EffectObservation {
+                    effective: false,
+                    detail: json!({ "reason": "comment_missing" }),
+                }),
+                Err(e) => Err(e),
+            };
+        }
+        if let Some(want) = frag.strip_prefix("labels=") {
+            let labels = self.get_pages(
+                &self.repo_path(&format!("/issues/{n}/labels?per_page=100")),
+                |_| true,
+            )?;
+            let have: BTreeSet<&str> = labels.iter().filter_map(|l| s(l, "/name")).collect();
+            let missing: Vec<&str> = want
+                .split(',')
+                .filter(|w| !w.is_empty() && !have.contains(w))
+                .collect();
+            return Ok(EffectObservation {
+                effective: missing.is_empty(),
+                detail: json!({ "missing": missing }),
+            });
+        }
+        let pr = self.send("GET", &self.repo_path(&format!("/pulls/{n}")), None, None)?;
+        let merged = pr
+            .body
+            .get("merged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let state = s(&pr.body, "/state").unwrap_or("").to_string();
+        Ok(EffectObservation {
+            effective: if frag == "merged" { merged } else { true },
+            detail: json!({ "number": n, "state": state, "merged": merged }),
+        })
+    }
+}
+
+fn page_items(body: &Value) -> Vec<Value> {
+    match body {
+        Value::Array(a) => a.clone(),
+        // 有的列表接口把数组包在对象里，例如 {"workflow_runs": [...]}。
+        Value::Object(o) => o
+            .values()
+            .find_map(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_param<'a>(p: &'a Value, key: &str) -> R<&'a str> {
+    p.get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| RpcError::invalid(format!("params 缺少 {key}")))
+}
+
+fn str_list(p: &Value, key: &str) -> Vec<String> {
+    p.get(key)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 把 HTTP 错误翻成 JSON-RPC 错误。
+pub fn api_error(method: &str, path: &str, resp: &Response) -> RpcError {
+    let msg = s(&resp.body, "/message").unwrap_or("").to_string();
+    let what = format!("{method} {path} 返回 {}：{msg}", resp.status);
+    let remaining_zero = resp.header("x-ratelimit-remaining") == Some("0");
+    let retry_after = resp
+        .header("retry-after")
+        .and_then(|v| v.parse::<u64>().ok());
+    let limited = resp.status == 429
+        || (resp.status == 403
+            && (remaining_zero || retry_after.is_some() || msg.contains("rate limit")));
+    let (code, mut data) = if limited {
+        (
+            codes::RATE_LIMITED,
+            json!({
+                "kind": "rate_limited",
+                "retry_after": retry_after,
+                "reset": resp.header("x-ratelimit-reset").and_then(|v| v.parse::<u64>().ok()),
+            }),
+        )
+    } else {
+        match resp.status {
+            401 => (codes::UNAUTHORIZED, json!({ "kind": "unauthorized" })),
+            403 => (
+                codes::FORBIDDEN,
+                json!({ "kind": "forbidden", "hint": "令牌缺少所需权限，见 docs/plugins/github.md" }),
+            ),
+            // 没权限的私有仓库也返回 404。
+            404 => (
+                codes::NOT_FOUND,
+                json!({ "kind": "not_found", "hint": "对象不存在，或令牌看不到这个仓库" }),
+            ),
+            405 | 409 | 422 => (codes::REJECTED, json!({ "kind": "rejected" })),
+            _ => (codes::INTERNAL, json!({ "kind": "http_error" })),
+        }
+    };
+    data["status"] = json!(resp.status);
+    RpcError {
+        code,
+        message: what,
+        data,
+    }
+}
+
+// ---------- 事件映射 ----------
+
+fn neutral(
+    id: String,
+    kind: ExternalKind,
+    external_ref: &str,
+    account: &str,
+    body: Option<&str>,
+    mut data: Value,
+    principals: &[String],
+) -> WatchEvent {
+    let trusted = principals.iter().any(|p| p == account);
+    if body.is_some() {
+        // 非负责人写的正文一律不可信（AUT-4）；内核落账时还会按账号再判一次。
+        data["body_trusted"] = json!(trusted);
+    }
+    WatchEvent {
+        id,
+        kind,
+        external_ref: external_ref.to_string(),
+        actor: ExternalActor {
+            account: account.to_string(),
+        },
+        body: body.map(str::to_string),
+        data,
+        occurred_at: None,
+    }
+}
+
+/// 负责人的动作额外产出一条 `principal.acted`。
+fn principal_acted(base: &WatchEvent, action: &str, principals: &[String]) -> Option<WatchEvent> {
+    principals
+        .contains(&base.actor.account)
+        .then(|| WatchEvent {
+            id: format!("{}:principal", base.id),
+            kind: ExternalKind::PrincipalActed,
+            external_ref: base.external_ref.clone(),
+            actor: base.actor.clone(),
+            body: None,
+            data: json!({ "action": action, "event": base.id }),
+            occurred_at: None,
+        })
+}
+
+/// 把一条仓库事件（`/repos/{repo}/events` 的元素）映射成中性事件。不关心的事件返回空。
+pub fn map_repo_event(e: &Value, principals: &[String]) -> Vec<WatchEvent> {
+    let Some(eid) = s(e, "/id") else {
+        return Vec::new();
+    };
+    let id = format!("gh-event:{eid}");
+    let actor = s(e, "/actor/login").unwrap_or("");
+    let at = s(e, "/created_at");
+    let p = e.get("payload").cloned().unwrap_or(Value::Null);
+    let action = s(&p, "/action").unwrap_or("");
+    let mut out = Vec::new();
+    let mut push = |ev: WatchEvent, act: &str| {
+        let extra = principal_acted(&ev, act, principals);
+        out.push(ev);
+        out.extend(extra);
+    };
+    match s(e, "/type").unwrap_or("") {
+        "PullRequestEvent" => {
+            let pr = &p["pull_request"];
+            let merged = pr.get("merged").and_then(Value::as_bool).unwrap_or(false)
+                || pr.get("merged_at").is_some_and(|v| !v.is_null());
+            let (kind, act) = match action {
+                "opened" | "reopened" => (ExternalKind::ChangeOpened, "opened_change"),
+                "closed" if merged => (ExternalKind::ChangeMerged, "merged"),
+                "closed" => (ExternalKind::ChangeClosed, "closed_change"),
+                _ => (ExternalKind::ChangeUpdated, "updated_change"),
+            };
+            let body = matches!(action, "opened" | "edited")
+                .then(|| s(pr, "/body"))
+                .flatten();
+            let data = json!({
+                "action": action, "number": p.get("number").or(pr.get("number")),
+                "title": pr.get("title"), "head": s(pr, "/head/ref"), "head_sha": s(pr, "/head/sha"),
+                "base": s(pr, "/base/ref"), "created_at": at,
+            });
+            push(
+                neutral(
+                    id,
+                    kind,
+                    s(pr, "/html_url").unwrap_or(""),
+                    actor,
+                    body,
+                    data,
+                    principals,
+                ),
+                act,
+            );
+        }
+        "PullRequestReviewEvent" => {
+            let r = &p["review"];
+            let verdict = match s(r, "/state").unwrap_or("").to_ascii_lowercase().as_str() {
+                "approved" => "approve",
+                "changes_requested" => "request_changes",
+                _ => "comment",
+            };
+            let data = json!({
+                "verdict": verdict, "number": p["pull_request"].get("number"),
+                "change": s(&p, "/pull_request/html_url"), "created_at": at,
+            });
+            let url = s(r, "/html_url")
+                .or(s(&p, "/pull_request/html_url"))
+                .unwrap_or("");
+            push(
+                neutral(
+                    id,
+                    ExternalKind::ReviewSubmitted,
+                    url,
+                    actor,
+                    s(r, "/body"),
+                    data,
+                    principals,
+                ),
+                "reviewed",
+            );
+        }
+        "PullRequestReviewCommentEvent" if action == "created" => {
+            let c = &p["comment"];
+            let data = json!({
+                "path": c.get("path"), "line": c.get("line"), "number": p["pull_request"].get("number"),
+                "change": s(&p, "/pull_request/html_url"), "created_at": at,
+            });
+            push(
+                neutral(
+                    id,
+                    ExternalKind::ReviewComment,
+                    s(c, "/html_url").unwrap_or(""),
+                    actor,
+                    s(c, "/body"),
+                    data,
+                    principals,
+                ),
+                "replied",
+            );
+        }
+        "IssueCommentEvent" if action == "created" => {
+            let c = &p["comment"];
+            let on_change = p["issue"].get("pull_request").is_some_and(|v| !v.is_null());
+            // 变更请求下的普通讨论算评审意见，没有文件和行号。
+            let kind = if on_change {
+                ExternalKind::ReviewComment
+            } else {
+                ExternalKind::IssueComment
+            };
+            let data = json!({
+                "number": p["issue"].get("number"), "on_change": on_change,
+                "thread": s(&p, "/issue/html_url"), "created_at": at,
+            });
+            push(
+                neutral(
+                    id,
+                    kind,
+                    s(c, "/html_url").unwrap_or(""),
+                    actor,
+                    s(c, "/body"),
+                    data,
+                    principals,
+                ),
+                "replied",
+            );
+        }
+        "IssuesEvent" => {
+            let i = &p["issue"];
+            let (kind, act) = match action {
+                "opened" | "reopened" => (ExternalKind::IssueOpened, "opened_issue"),
+                "closed" => (ExternalKind::IssueClosed, "closed_issue"),
+                _ => return out,
+            };
+            let body = (action == "opened").then(|| s(i, "/body")).flatten();
+            let data = json!({ "action": action, "number": i.get("number"), "title": i.get("title"), "created_at": at });
+            push(
+                neutral(
+                    id,
+                    kind,
+                    s(i, "/html_url").unwrap_or(""),
+                    actor,
+                    body,
+                    data,
+                    principals,
+                ),
+                act,
+            );
+        }
+        "PushEvent" => {
+            // 推送没有中性事件类型，只在负责人推送时记 principal.acted。
+            if principals.iter().any(|p| p == actor) {
+                let r = s(&p, "/ref").unwrap_or("");
+                out.push(WatchEvent {
+                    id: format!("{id}:principal"),
+                    kind: ExternalKind::PrincipalActed,
+                    external_ref: format!("{}#{r}", s(e, "/repo/name").unwrap_or("")),
+                    actor: ExternalActor { account: actor.into() },
+                    body: None,
+                    data: json!({ "action": "pushed", "ref": r, "head_sha": s(&p, "/head"), "created_at": at }),
+                    occurred_at: None,
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn conclusion(c: Option<&str>) -> &'static str {
+    match c.unwrap_or("") {
+        "success" => "success",
+        "cancelled" => "cancelled",
+        "skipped" | "neutral" => "neutral",
+        _ => "failure",
+    }
+}
+
+/// check run → `check.completed`。执行者记为检查所属的应用。
+pub fn map_check_run(run: &Value, principals: &[String]) -> WatchEvent {
+    let id = run.get("id").map(|v| v.to_string()).unwrap_or_default();
+    let app = s(run, "/app/slug").unwrap_or("unknown");
+    neutral(
+        format!("gh-check-run:{id}"),
+        ExternalKind::CheckCompleted,
+        s(run, "/html_url").unwrap_or(""),
+        &format!("app/{app}"),
+        None,
+        json!({
+            "source_kind": "check_run", "name": run.get("name"),
+            "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
+            "head_sha": run.get("head_sha"), "completed_at": run.get("completed_at"),
+        }),
+        principals,
+    )
+}
+
+/// Actions 工作流运行 → `check.completed`。同一运行重跑算新事件（ID 带 attempt）。
+pub fn map_workflow_run(run: &Value, principals: &[String]) -> WatchEvent {
+    let id = run.get("id").map(|v| v.to_string()).unwrap_or_default();
+    let attempt = run.get("run_attempt").and_then(Value::as_u64).unwrap_or(1);
+    let actor = s(run, "/triggering_actor/login")
+        .or(s(run, "/actor/login"))
+        .unwrap_or("");
+    neutral(
+        format!("gh-workflow-run:{id}:{attempt}"),
+        ExternalKind::CheckCompleted,
+        s(run, "/html_url").unwrap_or(""),
+        actor,
+        None,
+        json!({
+            "source_kind": "workflow_run", "name": run.get("name"),
+            "conclusion": conclusion(s(run, "/conclusion")), "raw_conclusion": run.get("conclusion"),
+            "head_sha": run.get("head_sha"), "branch": run.get("head_branch"),
+            "event": run.get("event"), "updated_at": run.get("updated_at"),
+        }),
+        principals,
+    )
+}
+
+/// 维护游标里的 head 列表：变更请求打开或推了新提交就加，关了就去掉旧的。
+fn track_heads(heads: &mut Vec<String>, e: &Value) {
+    if s(e, "/type") != Some("PullRequestEvent") {
+        return;
+    }
+    let Some(sha) = s(e, "/payload/pull_request/head/sha") else {
+        return;
+    };
+    let action = s(e, "/payload/action").unwrap_or("");
+    heads.retain(|h| h != sha);
+    if action != "closed" {
+        heads.push(sha.to_string());
+        if heads.len() > MAX_HEADS {
+            heads.remove(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

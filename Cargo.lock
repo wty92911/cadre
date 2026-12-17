@@ -159,6 +159,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadre-plugin-github"
+version = "0.0.1"
+dependencies = [
+ "cadre-kernel",
+ "cadre-plugin",
+ "cadre-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "cadre-runner"
 version = "0.0.1"
 dependencies = [

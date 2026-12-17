@@ -1,0 +1,4 @@
+[
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/events?per_page=100"},
+   "response": {"status": 429, "headers": {"retry-after": "60"}, "body": {"message": "You have exceeded a secondary rate limit."}}}
+]
