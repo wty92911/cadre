@@ -305,7 +305,7 @@ LOG_LEVEL = "info"
 
 `cadre serve` 每一轮先跑插件，再派工。对每个插件依次：
 
-1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时，按 head 找变更。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
+1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时（只有提交级结果），只在未关闭未合并的变更里按 head 找，`data.branch` 有值还要等于承诺分支；候选不唯一或分支不符就不路由，不重开、不作废（审计 004 B1）。旧格式开单（执行结果只有 `external_ref`、没有 `change`）另认事件 `data.change_link`：与同插件 `change.open` 执行结果的 `external_ref` 逐字相等才算同一变更；带 `change` 却对不上任何承诺的事件，暂停（作废）旧开单上已批准、未执行的合并，重新过闸门后再申请（审计 004 A2）。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；`change.opened` / `change.updated` 的 `head_sha` 不等于承诺最近一次验收的提交时，按下文「验收漂移即重开」处理；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
 3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数见下文「中性副作用」：`branch` 是承诺分支，内核不传 `base`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求，`params.sha` 是最近一次过闸门的声明里的提交）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
 4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次（依据失效的转待拍板或被拒），再由内核做执行前核对（`Kernel::preflight_effect`，见下文「合并绑定验收提交」）；两次都过了才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`，否则不调用插件。插件返回 JSON-RPC 错误时，`error.data.kind` 是中性的失败类别，宿主原样记进 `effect.failed` 的 `kind`。`rejected` 表示平台明确拒绝了这次请求（head 不符、不可合并等），原样重试不会成功；其他类别（例如 `rate_limited`、传输失败）和没有类别的都算可重试。`git.merge` 失败且类别是 `rejected` 时，按下文「验收漂移即重开」处理。
@@ -322,7 +322,7 @@ LOG_LEVEL = "info"
 
 **验收漂移即重开（VER-10，答复 M-13）。** 验收的是某个提交；变更请求的 head 离开了它，"已验收"就不再成立。触发有两种，都只对处在 `verified` 的承诺生效：
 
-- 观察到 `change.opened` / `change.updated`，`head_sha` 不等于承诺最近一次验收的提交。已关闭、已合并的变更请求（`change.closed` / `change.merged`）不触发。
+- 观察到 `change.opened` / `change.updated`，`head_sha` 不等于承诺最近一次验收的提交。已关闭、已合并的变更请求（`change.closed` / `change.merged`）不触发。按每个变更本批的最终 head 判断：同一批里先变后又变回验收提交，不触发。插件给了 `occurred_at` 时，外部发生时间早于已落账 `change.*` 的迟到事件不触发，也不改变当前 head（审计 004 B2）。
 - 承诺上的 `git.merge` 执行失败、插件归为 `rejected`，且这条合并绑定的 `params.sha` 正是当前的验收提交。平台不告诉内核现在的 head 是什么，内核取已知的最新 head（没观察到新的就是验收提交本身）。
 
 触发后承诺重开为 `active`：`commitment.updated` 带 `reason`（说明 head 变成了什么、或哪条合并被拒）和 `drift_head`（那个 head），发 actionable 消息，承诺重新可派工；它上面还没执行的合并申请按「合并绑定验收提交」作废。

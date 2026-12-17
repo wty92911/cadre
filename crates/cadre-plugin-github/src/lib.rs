@@ -884,7 +884,8 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
             };
             let data = json!({
                 "verdict": verdict, "number": p["pull_request"].get("number"),
-                "change": s(&p, "/pull_request/html_url"), "created_at": at,
+                "change": s(&p, "/pull_request/html_url"),
+                "change_link": s(&p, "/pull_request/html_url"), "created_at": at,
             });
             let url = s(r, "/html_url")
                 .or(s(&p, "/pull_request/html_url"))
@@ -910,7 +911,8 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
             let c = &p["comment"];
             let data = json!({
                 "path": c.get("path"), "line": c.get("line"), "number": p["pull_request"].get("number"),
-                "change": s(&p, "/pull_request/html_url"), "created_at": at,
+                "change": s(&p, "/pull_request/html_url"),
+                "change_link": s(&p, "/pull_request/html_url"), "created_at": at,
             });
             push(
                 neutral(
