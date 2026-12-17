@@ -215,7 +215,6 @@ fn injector() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BUG: source 中的反引号使 Markdown 开围栏失效，正文变成普通标题"]
 fn injector_backtick_in_source() -> Result<()> {
     let (k, _, c) = fixture()?;
     let (s, _) = join(&k, &c.id)?;
@@ -232,7 +231,6 @@ fn injector_backtick_in_source() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BUG: 截在消息头部时补了孤立的收尾围栏，反而开启未闭合代码块"]
 fn truncation_before_opener_must_not_add_a_closer() -> Result<()> {
     let (k, _, c) = fixture()?;
     let (s, _) = join(&k, &c.id)?;
