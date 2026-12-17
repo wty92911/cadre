@@ -1,18 +1,10 @@
-//! 对 `git` 命令行的薄封装。
+//! 对 `git` 命令行的薄封装：在当前目录执行，环境和钩子由 [`cadre_kernel::git`] 统一净化。
 
-use std::process::Command;
+use std::path::Path;
 
 /// 在当前目录执行 git，成功返回 stdout（去掉末尾空白）。
 pub fn git(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
-        .args(args)
-        .output()
-        .map_err(|e| format!("无法执行 git：{e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    cadre_kernel::git::output(Path::new("."), args)
 }
 
 pub fn head_sha() -> Option<String> {

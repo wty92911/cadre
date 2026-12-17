@@ -1848,3 +1848,60 @@ fn audit10_process_executor_checks_ancestry() {
     assert!(ex.is_ancestor(dir.path(), &foreign, &b).is_err());
     assert!(ex.is_ancestor(dir.path(), "--help", &b).is_err());
 }
+
+// 审计 002 N3：调用方环境里的 GIT_DIR 指向别的仓库时，祖先核对仍以项目仓库为准。
+// 改环境变量会影响同进程里并行的测试，所以在子进程里重跑本测试来做核对。
+#[test]
+fn audit_n3_git_env_does_not_redirect_ancestry() {
+    const CHILD: &str = "CADRE_TEST_N3_CHILD";
+    if let Ok(args) = std::env::var(CHILD) {
+        let [dir, a, b, foreign, foreign_child]: [&str; 5] =
+            args.split('\n').collect::<Vec<_>>().try_into().unwrap();
+        let ex = ProcessExecutor;
+        let dir = Path::new(dir);
+        assert_eq!(ex.is_ancestor(dir, a, b), Ok(true));
+        assert!(
+            ex.is_ancestor(dir, foreign, foreign_child).is_err(),
+            "反证基线按 GIT_DIR 指向的仓库核对了"
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let git = |d: &Path, args: &[&str]| -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let mut shas = vec![];
+    for (d, m) in [(dir.path(), "project"), (other.path(), "foreign")] {
+        git(d, &["init", "-q"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", m]);
+        shas.push(git(d, &["rev-parse", "HEAD"]));
+        git(d, &["commit", "-q", "--allow-empty", "-m", "2"]);
+        shas.push(git(d, &["rev-parse", "HEAD"]));
+    }
+    let payload = format!("{}\n{}", dir.path().display(), shas.join("\n"));
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tests::audit_n3_git_env_does_not_redirect_ancestry",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, payload)
+        .env("GIT_DIR", other.path().join(".git"))
+        .env("GIT_WORK_TREE", other.path())
+        .output()
+        .unwrap();
+    let text =
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "子进程没有跑到本测试：{text}");
+}

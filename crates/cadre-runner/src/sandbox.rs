@@ -1,7 +1,7 @@
 //! 一次性沙箱（M0：git worktree，受信模式）。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 
 use anyhow::{Context, Result, ensure};
 
@@ -15,11 +15,8 @@ pub struct Sandbox {
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+    cadre_kernel::git::command(repo)
         .args(args)
-        .current_dir(repo)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
         .output()
         .with_context(|| format!("无法在 {} 执行 git {}", repo.display(), args[0]))
 }
@@ -221,15 +218,9 @@ fn sensitive(path: &str) -> bool {
         || suffixes.iter().any(|s| name.ends_with(s))
 }
 
-/// 抢救用的 git：禁用全部钩子和签名，路径按字面解释。
+/// 抢救用的 git：禁用签名，路径按字面解释（钩子已由 [`run_git`] 统一禁用）。
 fn rescue_git(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut full = vec![
-        "--literal-pathspecs",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "commit.gpgsign=false",
-    ];
+    let mut full = vec!["--literal-pathspecs", "-c", "commit.gpgsign=false"];
     full.extend_from_slice(args);
     git(dir, &full)
 }

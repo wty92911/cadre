@@ -624,3 +624,35 @@ fn token_config_replaces_stale_file_with_private_one() {
             .is_symlink()
     );
 }
+
+// 审计 002 N6：释放分支（以及建树）不执行任何 git 钩子，即使仓库配置了 reference-transaction。
+#[test]
+fn audit_n6_release_branch_runs_no_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let Project {
+        ref repo, ref root, ..
+    } = Project::new();
+    let hooks = root.with_file_name("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let marker = root.with_file_name("hook-ran");
+    let hook = hooks.join("reference-transaction");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"$1\" >> '{}'\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    git(repo, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    // 先确认钩子在普通 git 调用下真的会跑，测试才有意义。
+    git(repo, &["update-ref", "refs/heads/probe", "HEAD"]);
+    assert!(marker.exists(), "探测钩子没有生效");
+    fs::remove_file(&marker).unwrap();
+
+    let tree = provision_worktree(repo, root, "cadre/n6", "HEAD").unwrap();
+    sandbox::release_branch(&tree).unwrap();
+    assert!(
+        !marker.exists(),
+        "钩子被执行：{}",
+        fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
