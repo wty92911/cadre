@@ -303,17 +303,31 @@ LOG_LEVEL = "info"
 
 ### 接线（M1 闭环）
 
-`cadre serve` 每一轮先跑插件，再派工。对每个插件依次：
+`cadre serve` 每一轮先跑插件，再派工；轮与轮之间隔约 5 秒。`cadre serve --no-dispatch`（只轮询模式）只跑插件这一段，不构造运行器、不开任何会话，启动时先打印一行以 `!` 开头的醒目提示（`! 只轮询模式：…`），说明不派任何会话、工作和验收由你手工完成；第一次真实试运行用它（[试运行手册](../plugins/github-trial.md)）。对每个插件依次：
 
-1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时（只有提交级结果），只在未关闭未合并的变更里按 head 找，`data.branch` 有值还要等于承诺分支；候选不唯一或分支不符就不路由，不重开、不作废（审计 004 B1）。旧格式开单（执行结果只有 `external_ref`、没有 `change`）另认事件 `data.change_link`：与同插件 `change.open` 执行结果的 `external_ref` 逐字相等才算同一变更；带 `change` 却对不上任何承诺的事件，暂停（作废）旧开单上已批准、未执行的合并，重新过闸门后再申请（审计 004 A2）。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
+1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时（只有提交级结果），只在未关闭未合并的变更里按 head 找，`data.branch` 有值还要等于承诺分支；候选不唯一或分支不符就不路由，不重开、不作废（审计 004 B1）。旧格式开单（执行结果只有 `external_ref`、没有 `change`）另认事件 `data.change_link`：与同插件 `change.open` 执行结果的 `external_ref` 逐字相等才算同一变更（不去空格；空串或只有空白的链接不认）；同插件有不止一条旧开单的 `external_ref` 等于这条链接时算冲突，谁也不归，记为未路由。这条规则信任插件填的链接，所以插件只在能核验仓库和编号时才填 `change_link`（GitHub 插件的做法见[插件说明](../plugins/github.md#事件映射)）。带 `change` 却对不上任何承诺的事件，暂停（作废）旧开单上已批准、未执行的合并，重新过闸门后再申请（审计 004 A2）。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落成 `external.observed`、不唤醒承诺；其中没有归属、候选不唯一、旧开单别名冲突的记一条未路由（见下文「未路由记录」）。整批在同一事务里处理完才推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；`change.opened` / `change.updated` 的 `head_sha` 不等于承诺最近一次验收的提交时，按下文「验收漂移即重开」处理；带的 `data.base` 和未执行合并申请绑定的基线不同时，按下文「合并绑定目标基线」作废；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
 
    **评审绑定提交（审计 004 B3）。** `review.submitted` 的 `head_sha` 是被评审的提交（GitHub 的 `commit_id`）。带了提交、且不是变更请求当前的 head（第 1 步的算法），就是针对旧提交的评审：approve 和 request_changes 都只发 fyi 消息说明，不重开承诺、不作废也不产生合并申请。第 3 步只认针对最近一次验收提交的 approve。没带提交的评审标为未知，照旧处理，消息里写明"针对哪一版未知"。
 3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数见下文「中性副作用」：`branch` 是承诺分支，内核不传 `base`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求，`params.sha` 是最近一次过闸门的声明里的提交，`params.base` 是变更请求当前的目标基线）。同一次过闸门只申请一次；例外是上一条因限流、确认没生效失败，或因基线改投作废的，按当前状态重新申请，每次过闸门最多 3 条。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
 4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次（依据失效的转待拍板或被拒），再由内核做执行前核对（`Kernel::preflight_effect`，见下文「合并绑定验收提交」）；两次都过了才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`，否则不调用插件。插件返回 JSON-RPC 错误时，`error.data.kind` 是中性的失败类别，宿主记进 `effect.failed` 的 `kind`；插件没给类别（进程退出、协议出错）的记为 `unknown`。类别 `rate_limited` 时宿主先退避（`error.data.retry_after` 秒，没给就用默认，有上限）再重试同一申请，重试前把执行前重新核验和执行前核对再走一遍；次数用完才记失败。`git.merge` 的失败按下文「合并失败分层」处理。
-5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`。
+5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`；调用出错记一条未路由（`stage = observe`），下一轮再查。
 
-出错只记日志，下一轮重试。
+其余出错（轮询失败等）只记日志，下一轮重试。
+
+**重新申请的时机。** 第 3 步每轮都跑，"重新申请"都发生在第 3 步，不一定是下一轮：
+
+- 第 1、2 步里因观察到的事件作废的合并（例如基线改投），同一轮的第 3 步就按当前状态重新申请。
+- 第 4 步执行失败（限流、确认没生效）或执行前核对作废的，本轮第 3 步已经跑过，最早在下一轮第 3 步重新申请。
+- 负责人在两轮之间批准的，下一轮第 4 步执行。
+
+**未路由记录（审计 005 E3）。** 进不了承诺的外部事件和观察出错不再只是瞬时计数，内核把它们记进账本，供值守人复核：
+
+- 记什么：第 1 步没有归属、候选不唯一、旧开单别名冲突的事件，以及第 5 步 `effect.observe` 出错。事件种类 `external.unrouted`，流是 `plugin:<插件ID>`。
+- payload：`source`（插件 ID）、`event_id`（观察出错时是副作用 ID）、`type`（中性事件类型，观察出错时是 `effect.observe`）、`external_ref`、`change`、`head_sha`、`stage`（`route` | `observe`）、`reason`（中文原因）、`candidates`（候选承诺 ID 列表，可以为空）、`occurred_at`。
+- 去重：同一 `source` + `event_id` + `reason` 只记一次。
+- 只是记录：游标照常推进；这条记录不唤醒、不重开任何承诺。
+- 怎么看：都用"需要你"的 `!`，不另加记号。`cadre status` 在 N > 0 时多一行摘要 `! 未路由 N 条，最近：<原因>（cadre report 看明细）`；`cadre report` 有一节「未路由」，逐条列出时间窗里的记录；`cadre serve` 每轮把新增的逐条打印：路由不上的是 `! 插件 <ID> 的 <类型> <事件ID> <引用> 没有处理：<原因>；候选 C-1、C-2`，观察出错的是 `! E-n 查询是否生效出错（下一轮重试）：…`。
 
 **合并绑定验收提交（审计 003 H4）。** 合并的是"验收过的那一版"，不是"分支现在的样子"：
 
@@ -326,7 +340,7 @@ LOG_LEVEL = "info"
 
 - `change.open` 的执行结果在 `detail` 里记下仓库（`repo`）、变更编号（`number`）、源分支（`branch`）、目标基线（`base`），`change` 是稳定引用。
 - `git.merge` 申请带 `params.base`：变更请求当前的目标基线，取最近落账的 `change.opened` / `change.updated` 的 `data.base`，没有就取开单结果里的 `base`。`cadre status` 的待拍板行和 `cadre show E-n` 都展示验收提交和目标基线。
-- 观察到基线改投（`change.opened` / `change.updated` 带的 `data.base` 和申请绑定的不同），承诺上待拍板或已批准未执行的合并申请作废（`effect.rejected`，`voided = true`、`retargeted = true`），给目标发 actionable 消息；承诺不动。下一轮内核按新基线重新申请，负责人复核后再批。批准时、执行前也按内核已知的当前基线核对一次。
+- 观察到基线改投（`change.opened` / `change.updated` 带的 `data.base` 和申请绑定的不同），承诺上待拍板或已批准未执行的合并申请作废（`effect.rejected`，`voided = true`、`retargeted = true`），给目标发 actionable 消息；承诺不动。内核在第 3 步按新基线重新申请（作废发生在第 1、2 步时就是同一轮，见上文「重新申请的时机」），负责人复核后再批。批准时、执行前也按内核已知的当前基线核对一次。
 - **插件契约：** 执行 `git.merge` 前，插件先读取变更请求的当前状态；head 不等于 `params.sha` 就报 `head_mismatch`，给了 `params.base` 而基线不同就报 `base_mismatch`，两种都不发合并请求。内核的核对只看得到已落账的事件，读平台这一步只有插件能做。
 
 **合并失败分层（审计 004 B5）。** `git.merge` 执行失败，内核按 `effect.failed` 的 `kind` 处理：
@@ -334,7 +348,7 @@ LOG_LEVEL = "info"
 | 类别 | 含义 | 内核怎么做 |
 |---|---|---|
 | `head_mismatch` | 平台明确说变更请求的 head 不是申请的提交（GitHub 409，或插件执行前读到 head 不符） | 绑定的是当前验收提交时，按「验收漂移即重开」处理 |
-| `rate_limited` | 宿主退避重试后仍限流 | 承诺不动；给目标发 actionable；下一轮按当前验收提交和基线重新申请，等负责人批准 |
+| `rate_limited` | 宿主退避重试后仍限流 | 承诺不动；给目标发 actionable；最早下一轮第 3 步按当前验收提交和基线重新申请，等负责人批准 |
 | `not_applied` | 结果不明（超时、连接断、5xx），插件随后读平台确认没合并 | 同上 |
 | `unknown` | 结果不明，平台状态也读不到；或插件没给类别 | 承诺不动、不重新申请；给目标发 actionable，请负责人先在平台上看是否已合并 |
 | `rejected`、`base_mismatch` 等其余 | 平台拒绝（如 405 不可合并、422 校验不过）或基线不符 | 不自动返工；给目标发 actionable，请负责人核对后决定 |
@@ -352,7 +366,7 @@ LOG_LEVEL = "info"
 
 不触发的：head 等于验收提交的 `change.*` 事件；`head_mismatch` 以外的执行失败（见「合并失败分层」）；范围是目标的合并。负责人随时可以手动处理（拒绝合并申请、要求返工）。
 
-**负责人拍板。** 待拍板的副作用在 `cadre status` 末尾以 `!` 开头列出；`cadre show E-n` 给出门级、目标、参数，以及批准和拒绝两个选项和推荐。`cadre approve E-n [--note]` 落 `effect.approved`，下一轮 serve 执行；`cadre reject E-n [--reason]` 落 `effect.rejected`，不执行。两条命令只接受负责人：带会话令牌调用直接拒绝。只有处在待拍板的副作用能批准或拒绝。
+**负责人拍板。** 待拍板的副作用在 `cadre status` 末尾以 `!` 开头列出；`cadre show E-n` 给出门级、目标、参数，以及批准和拒绝两个选项和推荐。`cadre approve E-n [--note]` 落 `effect.approved`，serve 下一轮第 4 步执行；`cadre reject E-n [--reason]` 落 `effect.rejected`，不执行。两条命令只接受负责人：带会话令牌调用直接拒绝。只有处在待拍板的副作用能批准或拒绝。
 
 **信任边界（审计 004 A1）。** "只接受负责人"靠的是"没带会话令牌"，不是独立的身份证明。本机 `cadre approve` / `cadre reject` 的信任边界是操作系统用户：谁能以这个用户读写账本、运行 CLI，谁就能批准。会话进程和负责人是同一个系统用户时，会话只要不带令牌调用 CLI 或直接写账本，内核就无法区分它和负责人。现阶段这一点没有在内核里解决，如实当作前提：
 

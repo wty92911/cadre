@@ -41,6 +41,9 @@ impl Wiring {
 fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> Result<()> {
     let id = host.id().to_string();
     let polled = host.poll_routed(kernel)?;
+    for u in &polled.unrouted_records {
+        logs.push(unrouted_line(u));
+    }
     for w in &polled.wakes {
         if w.reopened {
             logs.push(format!(
@@ -136,11 +139,40 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
         .filter(|e| e.record.request.plugin == id && e.status == EffectStatus::Executed)
         .filter(|e| e.outcome.as_ref().is_some_and(|o| o.external_ref.is_some()))
     {
-        if let Ok(o) = host.observe(kernel, &st.record.id)
-            && o.status == EffectStatus::Observed
-        {
-            logs.push(format!("{} 已确认生效", st.record.id));
+        match host.observe(kernel, &st.record.id) {
+            Ok(o) if o.status == EffectStatus::Observed => {
+                logs.push(format!("{} 已确认生效", st.record.id));
+            }
+            Ok(_) => {}
+            // 观察出错落账可查（审计 005 E3）；同一副作用同一原因只记一次、只打印一次。
+            Err(e) => {
+                if kernel.record_observe_error(&id, &st.record.id, &e.message)? {
+                    logs.push(format!(
+                        "! {} 查询是否生效出错（下一轮重试）：{}",
+                        st.record.id, e.message
+                    ));
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// 一条未路由记录给值守人看的一行（审计 005 E3）。
+pub fn unrouted_line(u: &UnroutedRecord) -> String {
+    let what = u
+        .change
+        .as_deref()
+        .or(u.external_ref.as_deref())
+        .map(|r| format!(" {r}"))
+        .unwrap_or_default();
+    let candidates = if u.candidates.is_empty() {
+        String::new()
+    } else {
+        format!("；候选 {}", u.candidates.join("、"))
+    };
+    format!(
+        "! 插件 {} 的 {} {}{} 没有处理：{}{}",
+        u.source, u.kind, u.event_id, what, u.reason, candidates
+    )
 }

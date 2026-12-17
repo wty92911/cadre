@@ -40,7 +40,23 @@ pub struct Report {
     pub rejected: Vec<Rejected>,
     pub loops: Vec<LoopItem>,
     pub salvages: Vec<Salvage>,
+    /// 窗口内落账的未路由、有歧义、观察出错的外部事件（审计 005 E3）。
+    pub unrouted: Vec<Unrouted>,
     pub spend: Spend,
+}
+
+/// 一条没处理的外部事件（`external.unrouted`）。
+#[derive(Debug, Clone, Serialize)]
+pub struct Unrouted {
+    pub source: String,
+    pub event_id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub stage: String,
+    pub reason: String,
+    pub candidates: Vec<String>,
+    pub external_ref: Option<String>,
+    pub at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -232,6 +248,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     let mut rejected = Vec::new();
     let mut loops = Vec::new();
     let mut salvages = Vec::new();
+    let mut unrouted = Vec::new();
     let mut usage: BTreeMap<String, (Usage, Option<u64>)> = BTreeMap::new();
 
     for e in &upto {
@@ -326,6 +343,21 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
                     (a, b) => a.or(b),
                 };
             }
+            kinds::EXTERNAL_UNROUTED if inside => unrouted.push(Unrouted {
+                source: s(p, "source"),
+                event_id: s(p, "event_id"),
+                kind: s(p, "type"),
+                stage: s(p, "stage"),
+                reason: s(p, "reason"),
+                candidates: p["candidates"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c.as_str().map(str::to_string))
+                    .collect(),
+                external_ref: p["external_ref"].as_str().map(str::to_string),
+                at: e.at,
+            }),
             kinds::EFFECT_REQUESTED if p["gate"] == "ask" => effects.push(e),
             kinds::EFFECT_REQUESTED => {
                 auto.insert(s(p, "id"), e);
@@ -489,6 +521,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         rejected,
         loops,
         salvages,
+        unrouted,
         spend,
     }
 }
@@ -756,6 +789,32 @@ pub fn render(r: &Report, st: &Style) -> String {
             );
         }
         more(&mut h, st, r.salvages.len(), &json_cmd);
+    }
+
+    if !r.unrouted.is_empty() {
+        let _ = writeln!(h, "\n## 未路由\n");
+        let idw = crate::style::max_width(r.unrouted.iter().map(|u| u.event_id.as_str()));
+        for u in r.unrouted.iter().take(LIST_CAP) {
+            let right = format!("{} · {}前", u.source, before(u.at, until));
+            let title = format!("{}：{}", u.kind, u.reason);
+            let _ = writeln!(
+                h,
+                "{}",
+                marked(st, Mark::Attention, &u.event_id, idw, &title, &right)
+            );
+            let mut extra = Vec::new();
+            if let Some(r) = &u.external_ref {
+                extra.push(r.clone());
+            }
+            if !u.candidates.is_empty() {
+                extra.push(format!("候选 {}", u.candidates.join("、")));
+            }
+            if !extra.is_empty() {
+                let line = crate::style::truncate(&extra.join(" · "), max_w.saturating_sub(2));
+                let _ = writeln!(h, "  {}", st.dim(&line));
+            }
+        }
+        more(&mut h, st, r.unrouted.len(), &json_cmd);
     }
 
     // 一个会话都没有用量记录时，第二行已经说了拿不到，不再逐个列。
@@ -1126,6 +1185,40 @@ mod tests {
     }
 
     /// 审计 003 M3：批准、拒绝各一条后，待拍板只剩没答复的；批准未执行的单独列出，执行完的不出现。
+    #[test]
+    fn unrouted_events_in_window_are_listed() {
+        // 审计 005 E3：未路由记录在简报里逐条列出，窗口外的不列。
+        let mut l = ledger();
+        for (n, at) in [("old", 50), ("gh-event:1", 3_000)] {
+            let i = l.len();
+            l.push(ev(
+                i,
+                "plugin:github",
+                kinds::EXTERNAL_UNROUTED,
+                at,
+                json!({"source":"github","event_id":n,"type":"review.submitted","stage":"route",
+                       "reason":"旧开单链接命中多个承诺，归属有冲突，不认","candidates":["C-1","C-2"],
+                       "external_ref":"https://example.invalid/r/1"}),
+            ));
+        }
+        let r = build(
+            &l,
+            Window {
+                since: 100,
+                until: 10_000,
+            },
+            iso,
+        );
+        assert_eq!(r.unrouted.len(), 1);
+        assert_eq!(r.unrouted[0].event_id, "gh-event:1");
+        assert_eq!(r.unrouted[0].candidates, vec!["C-1", "C-2"]);
+        let out = render(&r, &Style::plain(120));
+        assert!(out.contains("## 未路由"), "{out}");
+        assert!(out.contains("gh-event:1"), "{out}");
+        assert!(out.contains("候选 C-1、C-2"), "{out}");
+        assert!(!out.contains("old"), "{out}");
+    }
+
     #[test]
     fn answered_effects_leave_pending_and_approved_is_listed_separately() {
         let mut l = ledger();

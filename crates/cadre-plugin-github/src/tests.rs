@@ -456,6 +456,34 @@ fn closed_and_merged_changes_map_and_untrack_heads() {
 }
 
 #[test]
+fn change_link_only_when_repo_and_number_agree() {
+    // 审计 005 F1：旧开单别名只在仓库和编号都核对得上时给出。
+    let review = |repo: &str, number: Value, url: &str| {
+        json!({"id": "r1", "type": "PullRequestReviewEvent", "actor": {"login": "x"},
+            "repo": {"name": repo},
+            "payload": {"action": "created",
+                "review": {"state": "approved", "commit_id": "aaa111", "html_url": "r"},
+                "pull_request": {"number": number, "html_url": url}}})
+    };
+    let link = |e: &Value| map_repo_event(e, "acme/widgets", &[])[0].data["change_link"].clone();
+    let good = "https://github.com/acme/widgets/pull/7";
+    assert_eq!(link(&review("acme/widgets", json!(7), good)), json!(good));
+    // 编号和链接冲突、仓库不符、链接不是这个仓库的、缺编号：都不给。
+    assert!(link(&review("acme/widgets", json!(8), good)).is_null());
+    assert!(link(&review("evil/widgets", json!(7), good)).is_null());
+    assert!(
+        link(&review(
+            "acme/widgets",
+            json!(7),
+            "https://github.com/evil/widgets/pull/7"
+        ))
+        .is_null()
+    );
+    assert!(link(&review("acme/widgets", Value::Null, good)).is_null());
+    assert!(link(&review("acme/widgets", json!(7), &format!(" {good}"))).is_null());
+}
+
+#[test]
 fn link_header_parsing() {
     assert_eq!(
         next_link(Some(

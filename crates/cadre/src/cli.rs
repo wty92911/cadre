@@ -331,6 +331,9 @@ pub struct ServeArgs {
     /// 插件配置文件；默认账本旁的 plugins.toml，不存在就不启插件
     #[arg(long, value_name = "文件")]
     pub plugins: Option<PathBuf>,
+    /// 只轮询模式：只跑插件（轮询、开变更请求、执行已批准的副作用、观察），不派任何会话、不启动运行器
+    #[arg(long)]
+    pub no_dispatch: bool,
 }
 
 #[derive(Args, Debug)]

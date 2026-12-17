@@ -1019,6 +1019,68 @@ fn serve_dispatches_a_script_session_that_drives_the_cli_to_verified() {
     assert_eq!(env.p(&["verify"]).json()["ok"], json!(true));
 }
 
+#[test]
+fn serve_no_dispatch_never_starts_a_runner() {
+    let env = Env::new();
+    let (_g, c) = env.goal_and_commitment(&["test -f ok.txt"]);
+    let marker = env._dir.path().join("runner-started");
+    let work = env._dir.path().join("work");
+    // 运行器名字故意写错：只轮询模式根本不构造运行器，所以不报 RUNNER_UNAVAILABLE。
+    for runner in ["script", "没有这个运行器"] {
+        let out = env
+            .command(None, &env.repo)
+            .env("CADRE_SCRIPT", format!("touch {}", marker.display()))
+            .args([
+                "serve",
+                "--once",
+                "--no-dispatch",
+                "--runner",
+                runner,
+                "--work-root",
+            ])
+            .arg(&work)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("只轮询模式"), "启动要有醒目提示：{stdout}");
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!marker.exists(), "只轮询模式不能启动运行器");
+    assert!(!work.exists(), "只轮询模式不能建 worktree");
+    let s = env.p(&["status"]).json();
+    let row = &s["data"]["goals"][0]["commitments"][0];
+    assert_eq!(row["commitment"]["id"], json!(c));
+    assert_eq!(row["commitment"]["status"], json!("open"), "{row}");
+    assert!(row["lease"].is_null(), "{row}");
+    let shown = env.p(&["show", &c, "--events"]).stdout;
+    assert!(!shown.contains("session.started"), "{shown}");
+    assert!(!shown.contains("lease.acquired"), "{shown}");
+
+    // 对照：不加 --no-dispatch，同样的配置会派会话。
+    let out = env
+        .command(None, &env.repo)
+        .env("CADRE_SCRIPT", format!("touch {}", marker.display()))
+        .args(["serve", "--once", "--runner", "script", "--work-root"])
+        .arg(&work)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut started = false;
+    for _ in 0..50 {
+        if marker.exists() {
+            started = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(started, "对照组应当启动运行器");
+}
+
 // ------------------------------------------------------------------ MCP
 
 struct McpClient {

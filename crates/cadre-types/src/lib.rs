@@ -132,6 +132,9 @@ pub mod kinds {
     pub const LOOP_DETECTED: &str = "loop.detected";
     /// 插件观察到的外部事件（协议 §8）；中性类型在 payload 的 `type` 里。
     pub const EXTERNAL_OBSERVED: &str = "external.observed";
+    /// 对不上承诺（无主、有歧义）或观察阶段出错的外部事件（[`UnroutedRecord`]），落在
+    /// `plugin:<插件ID>` 流上，只供值守人复核，不唤醒、不重开任何承诺（审计 005 E3）。
+    pub const EXTERNAL_UNROUTED: &str = "external.unrouted";
     pub const EFFECT_REQUESTED: &str = "effect.requested";
     pub const EFFECT_EXECUTED: &str = "effect.executed";
     pub const EFFECT_FAILED: &str = "effect.failed";

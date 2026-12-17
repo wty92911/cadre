@@ -96,6 +96,7 @@ fn real_main() -> i32 {
                     work_root: a.work_root,
                     once: a.once,
                     plugins: a.plugins,
+                    no_dispatch: a.no_dispatch,
                 },
                 json,
             ),

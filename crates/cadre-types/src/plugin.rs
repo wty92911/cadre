@@ -160,6 +160,39 @@ pub struct ObservedEvent {
     pub observed_at: Timestamp,
 }
 
+/// 没能处理的外部事件（`external.unrouted` 的 payload，审计 005 E3）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UnroutedRecord {
+    /// 来源插件 ID。
+    pub source: String,
+    /// 插件给的事件 ID；观察阶段出错时是副作用 ID。
+    pub event_id: String,
+    /// 中性事件类型；观察阶段出错时是 `effect.observe`。
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// 出在哪一步：[`UNROUTED_STAGE_ROUTE`] 或 [`UNROUTED_STAGE_OBSERVE`]。
+    pub stage: String,
+    /// 为什么没处理（内核写的中文原因，插件给的错误文本只作附带）。
+    pub reason: String,
+    /// 可能的归属承诺；空表示一个都对不上。
+    #[serde(default)]
+    pub candidates: Vec<Id>,
+    /// 外部发生时间（插件给的，仅供参考）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<Timestamp>,
+}
+
+/// 路由时对不上。
+pub const UNROUTED_STAGE_ROUTE: &str = "route";
+/// 观察（`effect.observe`）出错。
+pub const UNROUTED_STAGE_OBSERVE: &str = "observe";
+
 /// 中性副作用类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EffectKind {

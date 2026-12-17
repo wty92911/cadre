@@ -656,7 +656,17 @@ fn overview_data(k: &Kernel) -> CliResult<Value> {
     }
     let sessions = k.running_sessions()?;
     let awaiting = k.awaiting_effects()?;
-    Ok(json!({"goals": goals, "sessions": sessions, "awaiting": awaiting}))
+    // 未路由、有歧义、观察出错的外部事件（审计 005 E3）：一行汇总，明细看 cadre report。
+    let unrouted = k.unrouted(None)?;
+    let latest = unrouted
+        .last()
+        .map(|(e, r)| json!({"at": e.at, "record": r}));
+    Ok(json!({
+        "goals": goals,
+        "sessions": sessions,
+        "awaiting": awaiting,
+        "unrouted": {"count": unrouted.len(), "latest": latest},
+    }))
 }
 
 /// 承诺状态对应的记号。
@@ -839,6 +849,17 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
             str_of(&e["record"]["request"]["kind"]),
             e["record"]["request"]["target"].as_str().unwrap_or("无目标"),
             merge_binding_text(&e["record"]["request"]),
+        )));
+    }
+    let unrouted = data["unrouted"]["count"].as_u64().unwrap_or(0);
+    if unrouted > 0 {
+        let r = &data["unrouted"]["latest"]["record"];
+        tail.push(st.attention(&format!(
+            "未路由 {unrouted} 条，最近：{} {} {}（{}）· cadre report 看明细",
+            str_of(&r["source"]),
+            str_of(&r["type"]),
+            str_of(&r["event_id"]),
+            str_of(&r["reason"]),
         )));
     }
     if !tail.is_empty() {
@@ -2092,6 +2113,28 @@ mod tests {
         assert!(h.contains("cadre goal list --all"), "{h}");
         let all = overview_human(&st, &data, false, true);
         assert!(all.contains("G-11"), "{all}");
+    }
+
+    #[test]
+    fn status_summarises_unrouted_in_one_line() {
+        // 审计 005 E3：有未路由记录时 status 末尾一行汇总，没有时不出现。
+        let mut data = json!({
+            "goals": [{"goal": {"id": "G-1", "title": "目标", "status": "open"}, "lease": null,
+                       "commitments": []}],
+            "sessions": [],
+            "unrouted": {"count": 0, "latest": null},
+        });
+        let st = Style::plain(160);
+        assert!(!overview_human(&st, &data, true, false).contains("未路由"));
+        data["unrouted"] = json!({"count": 2, "latest": {"at": 1, "record": {
+            "source": "github", "type": "check.completed", "event_id": "gh-check-run:1",
+            "stage": "route", "reason": "多个活动变更都对得上", "candidates": ["C-1", "C-2"]}}});
+        let h = overview_human(&st, &data, true, false);
+        let lines: Vec<&str> = h.lines().filter(|l| l.contains("未路由")).collect();
+        assert_eq!(lines.len(), 1, "{h}");
+        assert!(lines[0].starts_with("! 未路由 2 条"), "{h}");
+        assert!(lines[0].contains("gh-check-run:1"), "{h}");
+        assert!(lines[0].contains("cadre report"), "{h}");
     }
 
     #[test]

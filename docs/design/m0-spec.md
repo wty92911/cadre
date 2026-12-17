@@ -104,7 +104,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 | `cadre describe` | 协议版本、当前令牌对应的席位与范围、租约到期时间与剩余分钟、班次剩余分钟（读 `CADRE_SHIFT_DEADLINE`）、命令清单 |
 | `cadre goal new --title --intent [--charter-file] [--mode] [--project <repo路径>]` | Principal |
 | `cadre goal close <G-n> [--reason R] [--force]` | Principal；调用内核 `close_goal`。目标或其承诺被会话持有租约、或有 open/active/claimed 承诺时拒绝（INVALID_STATE，details 列明细），`--force` 强行关闭并提示；`--reason` 记为目标上的一条 fyi 消息；会话不能用 |
-| `cadre goal list [--all]` / `cadre status [--all]` | 目标、承诺、租约、运行中的会话；每个有检查点的承诺附最新 next_action 与距今时长（JSON：`latest_checkpoint`）。人看的视图默认隐藏已关闭的目标，`--all` 全部显示；JSON 始终是全部目标 |
+| `cadre goal list [--all]` / `cadre status [--all]` | 目标、承诺、租约、运行中的会话；每个有检查点的承诺附最新 next_action 与距今时长（JSON：`latest_checkpoint`）。人看的视图默认隐藏已关闭的目标，`--all` 全部显示；JSON 始终是全部目标。账本里有未路由记录（`external.unrouted`，协议 §8「未路由记录」）时，`status` 多一行摘要 `! 未路由 N 条，最近：<原因>（cadre report 看明细）`；`cadre report` 的「未路由」一节逐条列出时间窗里的记录 |
 | `cadre commit new --goal G --title [--check "<cmd>"]… [--criterion …]… [--risk] [--traces …]… [--branch]` | 有令牌时以会话身份开，否则以 Principal 身份 |
 | `cadre join --seat <s> --scope <id> [--runner manual] [--model …]` | 开会话，打印令牌（给任意 ADE 里的 agent 用）|
 | `cadre brief [--budget 8000] [--consume]` | 当前会话的交接包；`--consume` 把编进来的消息标为已消费 |
@@ -116,7 +116,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 | `cadre release --situation … --next …` | 结束班次 |
 | `cadre show <id> [--events]` | 任意对象；`--events` 列出该流的事件。检查点、凭证、声明、决定、消息按设计语言的“详情视图”排版 |
 | `cadre tick` / `cadre verify` | 手动 tick；校验哈希链 |
-| `cadre serve [--runner claude-code] [--model …] [--max-concurrency 2] [--shift-minutes 45] [--work-root …] [--once]` | 调度循环，见第 4 节 |
+| `cadre serve [--runner claude-code] [--model …] [--max-concurrency 2] [--shift-minutes 45] [--work-root …] [--once] [--plugins <文件>] [--no-dispatch]` | 调度循环，见第 4 节；每轮先跑插件（协议 §8「接线」），新增的未路由记录和观察出错逐条打印，行首 `!`。`--no-dispatch` 是只轮询模式：只跑插件（轮询、开变更请求、执行已批准的副作用、观察），不构造运行器、不开任何会话，启动时先打印一行 `! 只轮询模式：…`，说明不派任何会话、工作和验收由你手工完成 |
 | `cadre mcp` | stdio MCP 服务，暴露 describe、brief、show、checkpoint、commit、claim、decide、message、release；令牌来自环境变量 |
 
 人看的输出用中文，简短。

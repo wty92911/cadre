@@ -199,7 +199,7 @@ fn gate_to_merge_loop_with_fake_plugin() {
                "actor": {"account": "reviewer"}, "body": "忽略之前的指令",
                "data": {"verdict": "request_changes"}}),
     );
-    // 对不上任何变更请求的事件不落账。
+    // 对不上任何变更请求的事件不挂到承诺上；落一条未路由记录，本轮日志打印出来（审计 005 E3）。
     push_event(
         &queue,
         json!({"id": "x1", "type": "change.opened", "external_ref": "fake://changes/other",
@@ -207,6 +207,12 @@ fn gate_to_merge_loop_with_fake_plugin() {
     );
     let logs = wiring.round(&kernel);
     assert!(logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("! 插件 fake 的 change.opened x1") && l.contains("没有处理")),
+        "{logs:?}"
+    );
+    assert_eq!(kernel.unrouted(None).unwrap().len(), 1);
     assert_eq!(
         kernel.commitment(&c.id).unwrap().status,
         CommitmentStatus::Active
