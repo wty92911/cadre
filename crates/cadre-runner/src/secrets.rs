@@ -33,6 +33,17 @@ fn sensitive_name(name: &str) -> bool {
         ".gpg",
         ".kdbx",
     ];
+    // 环境模板（`.env.example` 等）照例进仓库，文件名不算；内容照样要过 by_content。
+    let env_templates = [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.dist",
+        ".env.defaults",
+    ];
+    if env_templates.contains(&name.as_str()) {
+        return false;
+    }
     exact.contains(&name.as_str())
         || prefixes.iter().any(|p| name.starts_with(p))
         || suffixes.iter().any(|s| name.ends_with(s))
@@ -65,25 +76,63 @@ pub(crate) fn by_path(path: &str) -> Option<&'static str> {
 }
 
 /// 按内容判定。返回原因。
+///
+/// 按特征识别，有两头的局限：没见过格式的凭据（短口令、自定义前缀、十六进制密钥）认不出；
+/// 长得像凭据的样例、随机数据、编码过的内容会被留下。所以原因写到具体是哪条特征，方便下一班核对。
 pub(crate) fn by_content(bytes: &[u8]) -> Option<&'static str> {
     if binary_key(bytes) {
         return Some("疑似凭据（二进制密钥）");
     }
     let text = String::from_utf8_lossy(bytes);
     if private_key_block(&text) {
-        return Some("疑似凭据（私钥）");
+        return Some("疑似凭据（私钥块）");
     }
-    if netrc_like(&text) || text.to_ascii_lowercase().contains("aws_secret_access_key") {
-        return Some("疑似凭据（口令配置）");
+    if netrc_like(&text) {
+        return Some("疑似凭据（.netrc 式 password 行）");
+    }
+    if aws_secret_assignment(&text) {
+        return Some("疑似凭据（aws_secret_access_key 配置）");
     }
     let mut high_entropy = false;
-    for token in text.split(|c: char| !token_char(c)) {
-        if known_token(token) {
-            return Some("疑似凭据（令牌）");
+    let mut rest = text.as_ref();
+    let mut prev = "";
+    while let Some(start) = rest.find(token_char) {
+        let gap = &rest[..start];
+        rest = &rest[start..];
+        let end = rest.find(|c: char| !token_char(c)).unwrap_or(rest.len());
+        let token = &rest[..end];
+        rest = &rest[end..];
+        let exempt = checksum(prev, gap, token);
+        for part in token_parts(token) {
+            if let Some(kind) = known_token(part) {
+                return Some(kind);
+            }
+            high_entropy |= !exempt && high_entropy_token(part);
         }
-        high_entropy |= high_entropy_token(token);
+        prev = token;
     }
     high_entropy.then_some("疑似凭据（高熵长串）")
+}
+
+/// 要检查的片段：原串，加上每个 `=` 右边的值（`KEY=value`、`--key=value`）。
+/// 切词时 `=` 留在词里（base64 的填充也是 `=`），只看原串会漏掉赋值写法（审计 003 M2）。
+/// `KEY: value` 和带引号的写法在切词时已经分开，不用另做。
+fn token_parts(token: &str) -> impl Iterator<Item = &str> {
+    let values = token
+        .match_indices('=')
+        .map(move |(i, _)| token[i + 1..].trim_start_matches('='))
+        .filter(|v| !v.is_empty());
+    std::iter::once(token).chain(values)
+}
+
+/// 常见锁文件里的校验和字段（审计 003 L3）：SRI 式 `sha512-<base64>`（npm、yarn、pnpm 的 integrity），
+/// Go 的 `h1:<base64>`。只豁免高熵判定，已知令牌格式照查。
+/// `prev`、`gap` 是前一个词和两词之间的分隔。
+fn checksum(prev: &str, gap: &str, token: &str) -> bool {
+    ["sha1-", "sha256-", "sha384-", "sha512-"]
+        .iter()
+        .any(|p| token.starts_with(p))
+        || (prev == "h1" && gap == ":")
 }
 
 /// DER 编码的私钥、PKCS#12（ASN.1 长 SEQUENCE 开头），或 OpenPGP 私钥包（旧格式标签 5、7，新格式 0xC5、0xC7）。
@@ -99,22 +148,55 @@ fn binary_key(bytes: &[u8]) -> bool {
     }
 }
 
+/// 私钥块的头行：`-----BEGIN <大写字母、数字、空格> PRIVATE KEY-----`（含 `PGP PRIVATE KEY BLOCK`），
+/// 或 PuTTY 私钥文件头。要求头行完整，检测代码、文档里拆开写的样例（审计 003 L3）不算。
 fn private_key_block(text: &str) -> bool {
-    text.contains("PuTTY-User-Key-File-")
-        || text.lines().any(|line| {
-            line.find("-----BEGIN ")
-                .is_some_and(|i| line[i..].contains("PRIVATE KEY"))
-        })
+    text.lines().any(|line| {
+        line.trim_start().starts_with("PuTTY-User-Key-File-")
+            || line.match_indices("-----BEGIN ").any(|(i, m)| {
+                let rest = &line[i + m.len()..];
+                let label_end = rest
+                    .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == ' '))
+                    .unwrap_or(rest.len());
+                let (label, tail) = rest.split_at(label_end);
+                tail.starts_with("-----")
+                    && (label.ends_with("PRIVATE KEY") || label.ends_with("PRIVATE KEY BLOCK"))
+            })
+    })
 }
 
-/// `.netrc` 式：有 `machine` 行，也有 `password` 字段。
+/// `aws_secret_access_key` 后面跟 `=` 或 `:` 再跟非空的值（可带引号）才算；只提到名字不算。
+fn aws_secret_assignment(text: &str) -> bool {
+    const KEY: &str = "aws_secret_access_key";
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices(KEY).any(|(i, _)| {
+        let rest = lower[i + KEY.len()..].trim_start_matches([' ', '\t', '"', '\'']);
+        rest.strip_prefix(['=', ':']).is_some_and(|v| {
+            v.trim_start_matches([' ', '\t', '"', '\''])
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && !"\"'".contains(c))
+        })
+    })
+}
+
+/// `.netrc` 式：有 `machine <主机>` 行，也有 `password <值>` 字段，且字段所在行以 netrc 关键字开头。
+/// 代码里的 `machine |= …`、文档里的 "the password field" 不算。
 fn netrc_like(text: &str) -> bool {
+    let keywords = ["machine", "default", "login", "password", "account"];
+    let host = |w: &str| {
+        w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
+    };
     let mut machine = false;
     let mut password = false;
     for line in text.lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
-        machine |= words.first() == Some(&"machine");
-        password |= words.windows(2).any(|w| w[0] == "password");
+        let Some(first) = words.first() else {
+            continue;
+        };
+        machine |= *first == "machine" && words.get(1).is_some_and(|w| host(w));
+        password |= keywords.contains(first) && words.windows(2).any(|w| w[0] == "password");
     }
     machine && password
 }
@@ -123,8 +205,8 @@ fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "_-+/=.".contains(c)
 }
 
-/// 常见令牌格式。
-fn known_token(t: &str) -> bool {
+/// 常见令牌格式。返回原因。
+fn known_token(t: &str) -> Option<&'static str> {
     let tail_len = |prefix: &str, min: usize, ok: fn(char) -> bool| {
         t.strip_prefix(prefix)
             .is_some_and(|rest| rest.chars().take_while(|c| ok(*c)).count() >= min)
@@ -132,24 +214,39 @@ fn known_token(t: &str) -> bool {
     let alnum = |c: char| c.is_ascii_alphanumeric();
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     let upper_digit = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
-    ["AKIA", "ASIA", "AGPA", "AIDA", "AROA", "ANPA"]
-        .iter()
-        .any(|p| tail_len(p, 16, upper_digit))
-        || ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
-            .iter()
-            .any(|p| tail_len(p, 30, alnum))
-        || tail_len("github_pat_", 20, word)
-        || tail_len("glpat-", 20, word)
-        || ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"]
-            .iter()
-            .any(|p| tail_len(p, 10, word))
-        || tail_len("AIza", 35, word)
-        || ["sk_live_", "rk_live_"]
-            .iter()
-            .any(|p| tail_len(p, 16, alnum))
-        || tail_len("npm_", 36, alnum)
-        || tail_len("sk-", 20, word)
-        || jwt(t)
+    let rules = [
+        (
+            "疑似凭据（AWS 访问密钥 ID）",
+            ["AKIA", "ASIA", "AGPA", "AIDA", "AROA", "ANPA"]
+                .iter()
+                .any(|p| tail_len(p, 16, upper_digit)),
+        ),
+        (
+            "疑似凭据（GitHub 令牌）",
+            ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+                .iter()
+                .any(|p| tail_len(p, 30, alnum))
+                || tail_len("github_pat_", 20, word),
+        ),
+        ("疑似凭据（GitLab 令牌）", tail_len("glpat-", 20, word)),
+        (
+            "疑似凭据（Slack 令牌）",
+            ["xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"]
+                .iter()
+                .any(|p| tail_len(p, 10, word)),
+        ),
+        ("疑似凭据（Google API 密钥）", tail_len("AIza", 35, word)),
+        (
+            "疑似凭据（Stripe 密钥）",
+            ["sk_live_", "rk_live_"]
+                .iter()
+                .any(|p| tail_len(p, 16, alnum)),
+        ),
+        ("疑似凭据（npm 令牌）", tail_len("npm_", 36, alnum)),
+        ("疑似凭据（sk- 开头的 API 密钥）", tail_len("sk-", 20, word)),
+        ("疑似凭据（JWT）", jwt(t)),
+    ];
+    rules.iter().find(|(_, hit)| *hit).map(|(why, _)| *why)
 }
 
 fn jwt(t: &str) -> bool {
@@ -230,16 +327,16 @@ mod tests {
         let begin = fake("-----BEGIN ", "OPENSSH PRIVATE KEY-----");
         let rsa = fake("-----BEGIN ", "RSA PRIVATE KEY-----");
         let pgp = fake("-----BEGIN ", "PGP PRIVATE KEY BLOCK-----");
-        let gh = fake("gh", "p_0123456789abcdefghijABCDEFGHIJklmnop");
+        let gh = ["gh", "p_0123456789abcdefghij", "ABCDEFGHIJklmnop"].concat();
         let aws = fake("AK", "IAABCDEFGHIJKLMNOP");
         let slack = fake("xo", "xb-1234567890-abcdefghij");
-        let google = fake("AI", "zaSyA0123456789abcdefghijklmnopqrstu");
+        let google = ["AI", "zaSyA0123456789", "abcdefghijklmnopqrstu"].concat();
         let sk = fake("sk-", "ant-api03-abcdefghijklmnopqrstuvwxyz");
         let jwt = fake(
             "eyJ",
             "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl",
         );
-        let entropy = "q8Zr2LxW0vNc7TbKe4YmHs1PjGa9DfUo";
+        let entropy = fake("q8Zr2LxW0vNc7TbKe4", "YmHs1PjGa9DfUo");
         let netrc = "machine example.com\n  login me\n  password hunter2\n";
         for body in [
             format!("{begin}\nabc\n"),
@@ -253,7 +350,8 @@ mod tests {
             format!("Authorization: Bearer {jwt}"),
             format!("value: {entropy}"),
             netrc.to_string(),
-            "[default]\naws_secret_access_key = x\n".to_string(),
+            fake("[default]\naws_secret_", "access_key = x\n"),
+            fake("PuTTY-User-Key-File-", "3: ssh-ed25519\n"),
         ] {
             assert!(by_content(body.as_bytes()).is_some(), "{body}");
         }
@@ -281,5 +379,88 @@ mod tests {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend([0u8; 16]);
         assert_eq!(by_content(&png), None);
+    }
+
+    /// 审计 003 M2：同一组合成样例，单独出现能认出，写成赋值后也要认出，而且认成同一种。
+    #[test]
+    fn assignments_are_checked_on_the_value() {
+        let aws = fake("AK", "IAABCDEFGHIJKLMNOP");
+        let jwt = fake(
+            "eyJ",
+            "hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJlLXZhbHVl",
+        );
+        let gh = ["gh", "p_0123456789abcdefghij", "ABCDEFGHIJklmnop"].concat();
+        for (sample, why) in [
+            (&aws, "AWS 访问密钥 ID"),
+            (&jwt, "JWT"),
+            (&gh, "GitHub 令牌"),
+        ] {
+            for body in [
+                sample.to_string(),
+                format!("KEY={sample}"),
+                format!("export KEY={sample}\n"),
+                format!("KEY=\"{sample}\""),
+                format!("KEY='{sample}'"),
+                format!("KEY: {sample}"),
+                format!("key: \"{sample}\""),
+                format!("--token={sample}"),
+                format!("a=b={sample}"),
+                format!("{{\"key\":\"{sample}\"}}"),
+            ] {
+                let got = by_content(body.as_bytes());
+                assert!(got.is_some_and(|g| g.contains(why)), "{body} → {got:?}");
+            }
+        }
+        // 高熵长串写成赋值也一样
+        let entropy = fake("q8Zr2LxW0vNc7TbKe4", "YmHs1PjGa9DfUo");
+        assert_eq!(
+            by_content(format!("SEED={entropy}").as_bytes()),
+            Some("疑似凭据（高熵长串）")
+        );
+    }
+
+    /// 审计 003 L3：锁文件里的校验和字段、环境模板文件名、检测代码自身和文档里拆开写的样例，都不留下。
+    #[test]
+    fn checksums_templates_and_detector_source_pass() {
+        let sri = [
+            "sha512-",
+            "Gd7Xn+0p1Zr5Lq2Wm8Kc3Vt9Yb4Hs6",
+            "Ja0Fe1Ug7Io2Pk3Nl5Mq8Rs9Tu0Vw1",
+            "Xy2Za3Bc4De5Fg6Hi7Jk8Lm9No==",
+        ]
+        .concat();
+        let go = ["h1:", "Zx9Q2wE3rT4yU5iO6pA7s", "D8fG9hJ0kL1zX2cV3bN4mQ="].concat();
+        for body in [
+            // Cargo.lock
+            "[[package]]\nname = \"anyhow\"\nversion = \"1.0.86\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"b3d1d046238990b9cf5bcde22a3fb3584ee5cf65fb2765f454ed428c7a0063da\"\n".to_string(),
+            // package-lock.json
+            format!("    \"node_modules/x\": {{\n      \"version\": \"1.0.0\",\n      \"integrity\": \"{sri}\"\n    }}\n"),
+            // yarn.lock / pnpm-lock.yaml
+            format!("  integrity {sri}\n"),
+            format!("    resolution: {{integrity: {sri}}}\n"),
+            // go.sum
+            format!("github.com/x/y v1.2.3 {go}\n"),
+        ] {
+            assert_eq!(by_content(body.as_bytes()), None, "{body}");
+        }
+        // 校验和豁免只管高熵判定，已知令牌照查
+        let aws = fake("AK", "IAABCDEFGHIJKLMNOP");
+        assert!(by_content(format!("integrity sha512-x {aws}").as_bytes()).is_some());
+        for p in [".env.example", "app/.env.sample", ".env.template"] {
+            assert_eq!(by_path(p), None, "{p}");
+        }
+        assert!(by_path(".env.production").is_some());
+        // 模板的内容照样检查
+        assert!(by_content(format!("AWS_ACCESS_KEY_ID={aws}").as_bytes()).is_some());
+        for (name, body) in [
+            ("secrets.rs", include_str!("secrets.rs")),
+            ("sandbox.rs", include_str!("sandbox.rs")),
+            (
+                "02-ledger-and-continuity.md",
+                include_str!("../../../docs/design/02-ledger-and-continuity.md"),
+            ),
+        ] {
+            assert_eq!(by_content(body.as_bytes()), None, "{name}");
+        }
     }
 }

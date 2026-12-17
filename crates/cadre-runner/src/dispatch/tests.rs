@@ -598,23 +598,37 @@ fn rescue_withholds_renamed_hardlinked_and_dir_credentials() -> Result<()> {
     let project = Project::new();
     // 运行时拼出来，免得测试源码本身被当成泄露的凭据。
     let header = format!("-----BEGIN {}-----", "OPENSSH PRIVATE KEY");
-    let token = format!("{}{}", "gh", "p_0123456789abcdefghijABCDEFGHIJklmnop");
+    let token = ["gh", "p_0123456789abcdefghij", "ABCDEFGHIJklmnop"].concat();
+    let seed = ["q8Zr2LxW0vNc7TbKe4", "YmHs1PjGa9DfUo"].concat();
+    let aws = ["AK", "IAABCDEFGHIJKLMNOP"].concat();
+    let integrity = [
+        "sha512-",
+        "Gd7Xn+0p1Zr5Lq2Wm8Kc3Vt9Yb4Hs6",
+        "Ja0Fe1Ug7Io2Pk3Nl5Mq8Rs9Tu0Vw1",
+        "Xy2Za3Bc4De5Fg6Hi7Jk8Lm9No==",
+    ]
+    .concat();
     let script = format!(
         "echo wip > work.txt; \
          echo e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 > hashes.txt; \
+         echo '{{\"integrity\": \"{integrity}\"}}' > package-lock.json; \
+         echo 'AWS_ACCESS_KEY_ID=example' > .env.example; \
          printf '%s\\nb3BlbnNzaC1rZXktdjEAAAAA\\n' '{header}' > backup.txt; \
          echo hunter2 > ../outside-secret; ln ../outside-secret linked.txt; \
          mkdir -p .ssh deploy; echo 'Host prod' > .ssh/config; \
          echo 'token: {token}' > deploy/vars.yml; \
-         echo 'seed q8Zr2LxW0vNc7TbKe4YmHs1PjGa9DfUo' > data.txt; \
+         echo 'AWS_ACCESS_KEY_ID={aws}' > deploy/app.env; \
+         echo 'seed {seed}' > data.txt; \
          exit 1"
     );
+    // 每个被留下的文件都要在不可信消息里写出是哪条特征（审计 003 L3）。
     let withheld = [
-        "backup.txt",
-        "linked.txt",
-        ".ssh/config",
-        "deploy/vars.yml",
-        "data.txt",
+        ("backup.txt", "私钥块"),
+        ("linked.txt", "拿不准"),
+        (".ssh/config", "凭据目录"),
+        ("deploy/vars.yml", "GitHub 令牌"),
+        ("deploy/app.env", "AWS 访问密钥 ID"),
+        ("data.txt", "高熵长串"),
     ];
     let (mut state, commitment) = fixture(&project, &script)?;
     let branch = commitment.branch.clone().unwrap();
@@ -630,16 +644,26 @@ fn rescue_withholds_renamed_hardlinked_and_dir_credentials() -> Result<()> {
             &format!("refs/heads/{branch}"),
         ],
     );
-    assert_eq!(files, "hashes.txt\nwork.txt", "{logs:?}");
-    for f in withheld {
+    // 校验和字段、环境模板不算凭据，照常提交
+    assert_eq!(
+        files, ".env.example\nhashes.txt\npackage-lock.json\nwork.txt",
+        "{logs:?}"
+    );
+    for (f, _) in withheld {
         assert!(dir.join(f).exists(), "{f} {logs:?}");
     }
     let (trusted, untrusted) = messages(&state, &commitment.id)?;
     assert_eq!(trusted.len(), 1, "{trusted:?}");
-    assert!(trusted[0].contains("5 个文件"), "{trusted:?}");
-    for f in withheld {
+    assert!(trusted[0].contains("6 个文件"), "{trusted:?}");
+    for (f, why) in withheld {
         assert!(!trusted[0].contains(f), "文件名来自现场，不进可信正文");
-        assert!(untrusted[0].contains(f), "{untrusted:?}");
+        let item = untrusted[0]
+            .split(['：', '、'])
+            .find(|item| item.starts_with(&format!("{f}（")));
+        assert!(
+            item.is_some_and(|item| item.contains(why)),
+            "{f} {why} {untrusted:?}"
+        );
     }
     assert!(untrusted[0].contains("linked.txt（拿不准"), "{untrusted:?}");
     Ok(())

@@ -428,10 +428,18 @@ impl Kernel {
             return Err(invalid("承诺标题为空", "用 `--title` 写清这块工作做什么"));
         }
         let id = cx.next_id("C")?;
+        let default = format!("cadre/{}/{id}", g.id);
         let branch = match input.branch {
-            Some(b) if !blank(&b) => b.trim().to_string(),
-            _ => format!("cadre/{}/{id}", g.id),
+            // 显式写出自己的默认名等于省略
+            Some(b) if !blank(&b) && b.trim() != default => {
+                let b = b.trim().to_string();
+                check_reserved_branch(&b)?;
+                b
+            }
+            _ => default,
         };
+        // 审计 003 M1：显式给的和默认生成的分支一样，在同一事务里对最终分支核对重名和路径前缀。
+        check_branch_unique(cx.conn, &branch)?;
         let c = Commitment {
             id,
             goal: g.id,
@@ -747,7 +755,7 @@ impl Kernel {
             }
             Self::fence(cx.conn, &s)?;
             if let Some(b) = input.branch.as_deref().filter(|b| !blank(b)) {
-                check_session_branch(cx.conn, &input.goal, b.trim())?;
+                check_session_branch(&input.goal, b.trim())?;
             }
             let allowed = s.scope == input.goal
                 || matches!(q::find_commitment(cx.conn, &s.scope)?, Some(c) if c.goal == input.goal);
@@ -1307,8 +1315,8 @@ impl ReadModel for Kernel {
 /// 会话自己开承诺时的分支规则（审计 001 第 1 项、审计 002 N4）：抢救和派工都会在承诺分支上写，
 /// 会话不能借此指向 `main`、`release/*`，也不能指向同项目别的目标或别的承诺的分支。
 /// 分支必须在 `cadre/<本目标>/` 下；紧跟目标的一段不能是 `C-<数字>`（留给默认分支）；
-/// 是合法的 git 分支名；在账本里唯一，且不和已有承诺的分支互为路径前缀。
-fn check_session_branch(conn: &rusqlite::Connection, goal: &str, branch: &str) -> Result<()> {
+/// 是合法的 git 分支名。唯一性和路径前缀在 `create_commitment` 里对最终分支统一核对。
+fn check_session_branch(goal: &str, branch: &str) -> Result<()> {
     let reject = |why: &str| {
         Err(invalid(
             format!("会话不能把承诺分支设为 {branch}：{why}"),
@@ -1332,6 +1340,35 @@ fn check_session_branch(conn: &rusqlite::Connection, goal: &str, branch: &str) -
     {
         return reject("cadre/<目标>/C-<数字> 留给承诺的默认分支");
     }
+    Ok(())
+}
+
+/// 显式指定的分支（负责人和会话都算）不能占默认名的地盘（审计 003 M1）：`cadre`、`cadre/<目标>`、
+/// `cadre/<目标>/C-<数字>` 及其下的路径都留给内核生成的默认分支。否则负责人给别的目标指定的
+/// `cadre/G-1/C-2` 会撞上 G-1 以后生成的默认名，而且因为编号在失败时回滚，那个目标就再也开不出承诺。
+/// 这个地盘以外，负责人照旧自由命名。
+fn check_reserved_branch(branch: &str) -> Result<()> {
+    let mut segs = branch.split('/');
+    if segs.next() != Some("cadre") {
+        return Ok(());
+    }
+    let reserved = match (segs.next(), segs.next()) {
+        (None, _) | (Some(_), None) => true,
+        (Some(_), Some(third)) => third
+            .strip_prefix("C-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+    };
+    if reserved {
+        return Err(invalid(
+            format!("不能把承诺分支设为 {branch}：cadre/<目标>/C-<数字> 及其上级路径留给默认分支"),
+            "省略 --branch 用默认名，或换一个不在 cadre/<目标>/C-<数字> 下的名字",
+        ));
+    }
+    Ok(())
+}
+
+/// 最终分支在账本里唯一，且不和已有承诺的分支互为路径前缀（git 里 `a/b` 和 `a/b/c` 不能并存）。
+fn check_branch_unique(conn: &rusqlite::Connection, branch: &str) -> Result<()> {
     for c in q::all_commitments(conn)? {
         let Some(other) = c.branch.as_deref() else {
             continue;
@@ -1344,7 +1381,10 @@ fn check_session_branch(conn: &rusqlite::Connection, goal: &str, branch: &str) -
                 .strip_prefix(other)
                 .is_some_and(|r| r.starts_with('/'));
         if clash {
-            return reject(&format!("和承诺 {} 的分支 {other} 冲突", c.id));
+            return Err(invalid(
+                format!("承诺分支 {branch} 和承诺 {} 的分支 {other} 冲突", c.id),
+                "换一个分支名；默认名冲突说明账本里已有人占了它，请联系负责人改名",
+            ));
         }
     }
     Ok(())

@@ -982,6 +982,73 @@ fn session_branch_is_owned_by_its_goal_unique_and_well_formed() {
         .unwrap();
 }
 
+/// 审计 003 M1：负责人给 G-2 的承诺指定 `cadre/G-1/C-<n>`，G-1 的会话省略分支后，
+/// 默认生成的分支和它同名。显式给的和默认生成的分支在同一事务里统一核对；
+/// 默认名的地盘谁都不能显式占用，地盘以外负责人照旧自由命名。
+#[test]
+fn default_branch_never_collides_across_goals() {
+    let (k, _) = setup();
+    let g1 = goal(&k);
+    let g2 = goal(&k);
+    let (_, steward) = join_as(&k, Seat::Steward, &g1.id).unwrap();
+    let by_principal = |g: &str, branch: Option<String>| {
+        let mut input = new_commit(g, &[]);
+        input.branch = branch;
+        k.open_commitment_by(&Actor::Principal, input, WriteOpts::default())
+    };
+    // 先看下一个默认名是什么：开一条承诺，下一条的编号是它加 1
+    let first = by_principal(&g2.id, None).unwrap();
+    let n: u64 = first.id.trim_start_matches("C-").parse().unwrap();
+    let g1p = format!("cadre/{}", g1.id);
+    let next_default = format!("{g1p}/C-{}", n + 1);
+    for bad in [
+        next_default.clone(),
+        format!("{next_default}/x"),
+        format!("{g1p}/C-999"),
+        g1p.clone(),
+        "cadre".to_string(),
+        // 已有承诺的分支，及与之互为路径前缀的名字：负责人也不行
+        first.branch.clone().unwrap(),
+        format!("{}/x", first.branch.as_deref().unwrap()),
+    ] {
+        assert_eq!(
+            code(by_principal(&g2.id, Some(bad.clone()))),
+            ErrorCode::InvalidInput,
+            "{bad}"
+        );
+    }
+    // 负责人在默认名地盘以外自由命名，跨目标也行
+    let free = by_principal(&g2.id, Some(format!("{g1p}/shared"))).unwrap();
+    assert_eq!(free.branch, Some(format!("{g1p}/shared")));
+    by_principal(&g2.id, Some("feat/x".into())).unwrap();
+    by_principal(&g2.id, Some(format!("cadre/{}/C-x", g1.id))).unwrap();
+    // 会话省略分支拿默认名；之后谁都不能再用它或它的上下级路径
+    let mine = k
+        .open_commitment(&steward, new_commit(&g1.id, &[]), WriteOpts::default())
+        .unwrap();
+    let default = format!("{g1p}/{}", mine.id);
+    assert_eq!(mine.branch.as_deref(), Some(default.as_str()));
+    // 会话也不能抢负责人给别的目标的分支
+    let mut input = new_commit(&g1.id, &[]);
+    input.branch = Some(format!("{g1p}/shared/y"));
+    assert_eq!(
+        code(k.open_commitment(&steward, input, WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+    // 全账本的分支两两不同、互不为路径前缀
+    let all: Vec<String> = [&g1.id, &g2.id]
+        .iter()
+        .flat_map(|g| k.commitments_of(g).unwrap())
+        .filter_map(|c| c.branch)
+        .collect();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a, b);
+            assert!(!a.starts_with(&format!("{b}/")) && !b.starts_with(&format!("{a}/")));
+        }
+    }
+}
+
 /// 内核的分支名判定不比 git 宽：凡是内核接受的，`git check-ref-format --branch` 也接受。
 #[test]
 fn session_branch_rules_are_no_looser_than_git() {
