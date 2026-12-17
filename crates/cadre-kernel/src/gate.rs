@@ -3,10 +3,17 @@
 use cadre_types::*;
 use rusqlite::Connection;
 
+use crate::exec::Executor;
 use crate::query as q;
 
-/// 按 m0-spec 第 1 节的 5 条规则评估一次声明。每条失败都写明哪条、为什么、怎么复现。
-pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> Result<GateResult> {
+/// 按 m0-spec 第 1 节的规则评估一次声明。每条失败都写明哪条、为什么、怎么复现。
+/// `exec` 只用来在目标登记的项目仓库里核对反证基线的祖先关系。
+pub(crate) fn evaluate(
+    conn: &Connection,
+    c: &Commitment,
+    input: &NewClaim,
+    exec: &dyn Executor,
+) -> Result<GateResult> {
     let mut failures = Vec::new();
     let sha = input.sha.trim();
 
@@ -44,26 +51,47 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
         .as_deref()
         .map(str::trim)
         .filter(|b| !b.is_empty());
-    let on_base = |r: &Receipt| base.is_some() && r.sha.as_deref().map(str::trim) == base;
+    // 基线凭证只豁免实际匹配的反证：sha 等于基线、命令与某条 [fails_on_base] 检查一致、
+    // 不是外部证据。其余凭证（哪怕 sha 碰巧等于基线）照常过规则 3。
+    let refute_cmds: Vec<&str> = c
+        .acceptance
+        .checks
+        .iter()
+        .filter(|k| k.fails_on_base)
+        .map(|k| k.run.trim())
+        .collect();
+    let on_base = |r: &Receipt| {
+        base.is_some()
+            && r.sha.as_deref().map(str::trim) == base
+            && r.evidence.is_none()
+            && refute_cmds.contains(&r.cmd.trim())
+    };
 
-    // 规则 3：凭证 sha 与声明一致，且不是 dirty。
-    // 基线上的凭证（反证检查用）和外部证据凭证不在此列：前者本来就跑在别的 sha 上，
-    // 后者是关于外部世界的，不是关于这次提交的；它们也不能拿来满足声明 sha 上的检查。
+    // 规则 3：凭证由 cadre 亲自执行，sha 与声明一致，且不是 dirty。
+    // 基线上的反证凭证不在此列：它本来就跑在别的 sha 上（规则 6 核对）。
+    // 外部证据凭证不受 sha 约束，因为它说的是外部世界而不是这次提交；
+    // 但它要满足检查时，同样须是 cadre 在声明 sha、干净工作区上亲自执行的。
     let mut on_head: Vec<&Receipt> = Vec::new();
     for r in &usable {
         if on_base(r) {
             continue;
         }
         if r.evidence.is_some() {
-            if r.evidence.as_ref().is_some_and(|e| !e.reported)
-                && r.sha.as_deref().map(str::trim) == Some(sha)
-                && !r.dirty
-            {
+            if r.executed && r.sha.as_deref().map(str::trim) == Some(sha) && !r.dirty {
                 on_head.push(r);
             }
             continue;
         }
         let mut ok = true;
+        if !r.executed {
+            ok = false;
+            failures.push(format!(
+                "规则3（执行来源）：凭证 {} 是调用方上报的，不是 cadre 亲自执行的，不能证明检查通过。\
+                 复现：`{}`",
+                r.id,
+                run_command_line(&r.cmd)
+            ));
+        }
         match r.sha.as_deref().map(str::trim) {
             Some(rs) if rs == sha => {}
             Some(rs) => {
@@ -156,9 +184,16 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
                 ));
                 continue;
             }
+            if let Err(why) = base_is_ancestor(conn, c, b, sha, exec)? {
+                failures.push(format!(
+                    "规则6（反证）：基线 {b} 不能作为声明 {sha} 的基线：{why}。复现：在项目仓库里 \
+                     `git merge-base --is-ancestor {b} {sha}` 应成功；基线用改动之前、同一项目里的提交"
+                ));
+                continue;
+            }
             let same: Vec<&Receipt> = usable
                 .iter()
-                .filter(|r| on_base(r) && r.evidence.is_none() && r.cmd.trim() == run)
+                .filter(|r| on_base(r) && r.executed && r.cmd.trim() == run)
                 .collect();
             if !same.iter().any(|r| r.exit_code != 0) {
                 let why = if same.is_empty() {
@@ -185,6 +220,31 @@ pub(crate) fn evaluate(conn: &Connection, c: &Commitment, input: &NewClaim) -> R
         passed: failures.is_empty(),
         failures,
     })
+}
+
+/// 基线必须来自目标登记的项目仓库，且是声明 sha 的祖先。外层 `Err` 是存储错误；
+/// 内层 `Err` 是不满足的原因。
+fn base_is_ancestor(
+    conn: &Connection,
+    c: &Commitment,
+    base: &str,
+    sha: &str,
+    exec: &dyn Executor,
+) -> Result<std::result::Result<(), String>> {
+    let goal = q::goal(conn, &c.goal)?;
+    let Some(project) = goal.project.filter(|p| !p.trim().is_empty()) else {
+        return Ok(Err(format!(
+            "目标 {} 没有登记项目仓库，内核无法核对基线来自同一项目",
+            goal.id
+        )));
+    };
+    Ok(
+        match exec.is_ancestor(std::path::Path::new(&project), base, sha) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(format!("{base} 不是 {sha} 的祖先")),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 /// 一张凭证是否满足一条检查的期望；不满足时给出原因。

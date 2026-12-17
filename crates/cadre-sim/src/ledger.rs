@@ -4,7 +4,8 @@ use rusqlite::Connection;
 fn disk() -> Result<(tempfile::TempDir, Kernel, Connection)> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.db");
-    let k = Kernel::open(&path, config(), Arc::new(ManualClock::default()))?;
+    let k =
+        Kernel::open(&path, config(), Arc::new(ManualClock::default()))?.with_executor(sim_exec());
     let sql = Connection::open(path).unwrap();
     Ok((dir, k, sql))
 }
@@ -15,7 +16,7 @@ fn hash_chain_locates_every_corrupted_payload() -> Result<()> {
     let c = open(&k, &goals(&k)?.id, &[CHECK])?;
     let (_, t) = join(&k, &c.id)?;
     k.checkpoint(&t, checkpoint("最后验收"), WriteOpts::default())?;
-    let r = k.record_receipt(&t, receipt(CHECK, SHA, 0), WriteOpts::default())?;
+    let r = k.record_sim(&t, receipt(CHECK, SHA, 0), WriteOpts::default())?;
     k.claim(&t, claim(&c.id, SHA, vec![r.id]), WriteOpts::default())?;
     k.release(&t, checkpoint("归档"))?;
     let events = k.events(None, None, usize::MAX)?;
@@ -146,7 +147,7 @@ fn seeded_interleavings() -> Result<()> {
                     mode => {
                         let mut input = receipt(CHECK, SHA, clock.now());
                         input.dirty = mode == 6;
-                        let r = k.record_receipt(t, input, WriteOpts::default())?;
+                        let r = k.record_sim(t, input, WriteOpts::default())?;
                         let result =
                             k.claim(t, claim(scope, SHA, vec![r.id]), WriteOpts::default())?;
                         assert_eq!(result.gate.passed, !r.dirty, "seed={seed} step={step}");

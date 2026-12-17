@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use cadre_kernel::{Kernel, KernelConfig, SessionToken};
+use cadre_kernel::{
+    ExecIo, ExecOutcome, ExecRequest, Executor, Kernel, KernelConfig, SessionToken,
+};
 use cadre_packet::{Packet, PacketRequest, compile};
 use cadre_types::*;
 
@@ -40,6 +42,70 @@ impl ManualClock {
     }
 }
 
+thread_local! {
+    /// 下一次"执行"的脚本化结果：仿真不起进程，由脚本决定命令跑出了什么。
+    static NEXT: std::cell::RefCell<Option<ExecOutcome>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 仿真的受信执行器：仿真是自己的组合根，由它决定"执行结果"（治理 §4 的信任边界）。
+struct SimExec;
+
+impl Executor for SimExec {
+    fn run(&self, cmd: &str, _cwd: &std::path::Path, _io: ExecIo) -> Result<ExecOutcome> {
+        NEXT.with(|n| n.borrow_mut().take()).ok_or_else(|| {
+            CadreError::new(
+                ErrorCode::InvalidState,
+                format!("仿真没有为 `{cmd}` 预设执行结果"),
+                "用 record_sim 记录凭证",
+            )
+        })
+    }
+    fn is_ancestor(
+        &self,
+        _repo: &std::path::Path,
+        _base: &str,
+        _head: &str,
+    ) -> std::result::Result<bool, String> {
+        Err("仿真没有 git 仓库".into())
+    }
+}
+
+fn sim_exec() -> Arc<dyn Executor> {
+    Arc::new(SimExec)
+}
+
+/// 经受信执行路径记录一张凭证，执行结果按脚本给出。
+trait RecordSim {
+    fn record_sim(&self, token: &SessionToken, r: NewReceipt, opts: WriteOpts) -> Result<Receipt>;
+}
+
+impl RecordSim for Kernel {
+    fn record_sim(&self, token: &SessionToken, r: NewReceipt, opts: WriteOpts) -> Result<Receipt> {
+        NEXT.with(|n| {
+            *n.borrow_mut() = Some(ExecOutcome {
+                sha: r.sha,
+                dirty: r.dirty,
+                exit_code: r.exit_code,
+                output_hash: r.output_hash,
+                output_tail: r.output_tail,
+                stdout_json: r.stdout_json,
+            })
+        });
+        let out = self.execute(
+            token,
+            ExecRequest {
+                cmd: r.cmd,
+                cwd: r.cwd.into(),
+                evidence: r.evidence,
+            },
+            ExecIo::discard(),
+            opts,
+        );
+        NEXT.with(|n| n.borrow_mut().take());
+        out
+    }
+}
+
 fn config() -> KernelConfig {
     KernelConfig {
         lease_ttl_ms: TTL,
@@ -49,7 +115,10 @@ fn config() -> KernelConfig {
 
 fn memory() -> Result<(Kernel, Arc<ManualClock>)> {
     let clock = Arc::new(ManualClock::default());
-    Ok((Kernel::in_memory(config(), clock.clone())?, clock))
+    Ok((
+        Kernel::in_memory(config(), clock.clone())?.with_executor(sim_exec()),
+        clock,
+    ))
 }
 
 fn goals(k: &Kernel) -> Result<Goal> {
@@ -210,8 +279,7 @@ pub fn drill_chaos(seed: u64) -> Result<DrillReport> {
         let (s, token) = join(&k, &c.id)?;
         let packet = brief(&k, &s, 8000)?;
         if let Some((cmd, sha)) = next_action(&packet).and_then(|a| a.rsplit_once(" @")) {
-            let r =
-                k.record_receipt(&token, receipt(cmd, sha, clock.now()), WriteOpts::default())?;
+            let r = k.record_sim(&token, receipt(cmd, sha, clock.now()), WriteOpts::default())?;
             let result = k.claim(
                 &token,
                 claim(&packet.scope, sha, vec![r.id]),

@@ -52,19 +52,45 @@ impl JsonExpect {
         format!("{} {} {}", self.path, self.op.symbol(), self.value)
     }
 
-    /// 在 `doc` 上判定。`Err` 是没法判定的原因（路径不存在、类型不能比较）。
+    /// 在 `doc` 上判定。`Err` 是没法判定的原因（路径不存在、类型不一致、类型不能比较）。
+    ///
+    /// 规则（治理 §4.1）：
+    /// - 两边都是数字：按数值比较；整数之间精确比较，整数与小数混比也精确，不经 f64 截断；
+    /// - 期望值是 `null`：`==` 问取到的是不是 null，`!=` 问不是 null；
+    /// - 其他情况两边 JSON 类型必须相同，不做隐式转换（字符串 `"0"` 和数字 `0` 无法判定）；
+    ///   字符串、布尔、数组、对象只支持 `==`、`!=`。
     pub fn eval(&self, doc: &Value) -> std::result::Result<bool, String> {
+        use std::cmp::Ordering;
         let got = select(doc, &self.path)?;
         let want = literal(&self.value);
-        if let (Some(a), Some(b)) = (got.as_f64(), want.as_f64()) {
-            return Ok(match self.op {
-                CmpOp::Eq => a == b,
-                CmpOp::Ne => a != b,
-                CmpOp::Ge => a >= b,
-                CmpOp::Le => a <= b,
-                CmpOp::Gt => a > b,
-                CmpOp::Lt => a < b,
-            });
+        let by_ord = |o: Ordering| match self.op {
+            CmpOp::Eq => o == Ordering::Equal,
+            CmpOp::Ne => o != Ordering::Equal,
+            CmpOp::Ge => o != Ordering::Less,
+            CmpOp::Le => o != Ordering::Greater,
+            CmpOp::Gt => o == Ordering::Greater,
+            CmpOp::Lt => o == Ordering::Less,
+        };
+        if let (Value::Number(a), Value::Number(b)) = (got, &want) {
+            return match cmp_numbers(a, b) {
+                Some(o) => Ok(by_ord(o)),
+                None => Err(format!(
+                    "{} 取到 {got}，无法与 {} 比较",
+                    self.path, self.value
+                )),
+            };
+        }
+        if want.is_null() && matches!(self.op, CmpOp::Eq | CmpOp::Ne) {
+            return Ok((self.op == CmpOp::Eq) == got.is_null());
+        }
+        if kind(got) != kind(&want) {
+            return Err(format!(
+                "{} 取到{} {got}，期望值 {} 是{}，类型不一致，不做隐式转换",
+                self.path,
+                kind(got),
+                self.value,
+                kind(&want)
+            ));
         }
         match self.op {
             CmpOp::Eq => Ok(got == &want),
@@ -76,6 +102,53 @@ impl JsonExpect {
                 self.op.symbol()
             )),
         }
+    }
+}
+
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "布尔",
+        Value::Number(_) => "数字",
+        Value::String(_) => "字符串",
+        Value::Array(_) => "数组",
+        Value::Object(_) => "对象",
+    }
+}
+
+/// 精确的数值比较：整数用 i128，整数与小数混比时把小数拆成整数部分和小数部分再比。
+fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> Option<std::cmp::Ordering> {
+    fn int(n: &serde_json::Number) -> Option<i128> {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    }
+    match (int(a), int(b)) {
+        (Some(x), Some(y)) => Some(x.cmp(&y)),
+        (Some(x), None) => cmp_int_float(x, b.as_f64()?),
+        (None, Some(y)) => cmp_int_float(y, a.as_f64()?).map(std::cmp::Ordering::reverse),
+        (None, None) => a.as_f64()?.partial_cmp(&b.as_f64()?),
+    }
+}
+
+fn cmp_int_float(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() {
+        return None;
+    }
+    // 2^127：超出 i128 的小数直接比大小。
+    const LIM: f64 = 170141183460469231731687303715884105728.0;
+    if f >= LIM {
+        return Some(Ordering::Less);
+    }
+    if f < -LIM {
+        return Some(Ordering::Greater);
+    }
+    let t = f.trunc();
+    // 整数值的 f64 在 i128 范围内转换是精确的。
+    match i.cmp(&(t as i128)) {
+        Ordering::Equal => 0.0f64.partial_cmp(&(f - t)),
+        o => Some(o),
     }
 }
 
@@ -201,6 +274,12 @@ impl Check {
                 fails_on_base = true;
                 rest = r.trim_start();
             } else if let Some(r) = rest.strip_prefix("[json ") {
+                if matches!(expect, Expect::Json(_)) {
+                    return Err(format!(
+                        "检查 `{spec}` 有多个 [json …] 标记；一条检查只能有一个数值判定，\
+                         要同时满足多个条件就拆成多条检查"
+                    ));
+                }
                 let end = r
                     .find(']')
                     .ok_or_else(|| "`[json …` 没有闭合的 ]".to_string())?;
@@ -297,5 +376,58 @@ mod tests {
         assert_eq!(e("$[\"k y\"] == 3"), Ok(true));
         assert!(e("$.missing > 1").is_err());
         assert!(e("$.a[0].b > 1").is_err());
+    }
+
+    // 审计 001 第 3 项：重复的 JSON 标记不能互相覆盖。
+    #[test]
+    fn audit3_duplicate_json_tags_rejected() {
+        assert!(Check::parse("[json $.bad == false] [json $.ok == true] c").is_err());
+    }
+
+    fn eval_on(doc: &Value, s: &str) -> std::result::Result<bool, String> {
+        match Check::parse(&format!("[json {s}] c")).unwrap().expect {
+            Expect::Json(j) => j.eval(doc),
+            _ => unreachable!(),
+        }
+    }
+
+    // 审计 001 第 3 项：整数精确比较，不经 f64。
+    #[test]
+    fn audit3_integers_compare_exactly() {
+        let doc = json!({"n": 9007199254740992u64, "m": u64::MAX, "neg": -9007199254740993i64, "f": 9007199254740992.0});
+        assert_eq!(eval_on(&doc, "$.n >= 9007199254740993"), Ok(false));
+        assert_eq!(eval_on(&doc, "$.n < 9007199254740993"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.n == 9007199254740993"), Ok(false));
+        assert_eq!(eval_on(&doc, "$.n != 9007199254740993"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.m > 18446744073709551614"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.neg < -9007199254740992"), Ok(true));
+        // 整数与小数混比也精确：9007199254740993 > 9007199254740992.0。
+        assert_eq!(eval_on(&doc, "$.f < 9007199254740993"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.n == 9007199254740992.0"), Ok(true));
+        assert_eq!(eval_on(&json!({"k": 3}), "$.k < 3.5"), Ok(true));
+    }
+
+    // 审计 001 第 3 项：数值与字符串不做隐式转换，类型不一致无法判定。
+    #[test]
+    fn audit3_number_vs_string_not_converted() {
+        let doc = json!({"s": "0", "n": 0, "t": true, "z": null});
+        assert!(eval_on(&doc, "$.s != 0").is_err());
+        assert!(eval_on(&doc, "$.s == 0").is_err());
+        assert!(eval_on(&doc, "$.n != \"0\"").is_err());
+        assert!(eval_on(&doc, "$.t != 1").is_err());
+        assert_eq!(eval_on(&doc, "$.s == \"0\""), Ok(true));
+        assert_eq!(eval_on(&doc, "$.s != \"1\""), Ok(true));
+        // null 字面量只问"是不是 null"。
+        assert_eq!(eval_on(&doc, "$.z == null"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.n != null"), Ok(true));
+        assert_eq!(eval_on(&doc, "$.n == null"), Ok(false));
+    }
+
+    // 审计 001 低项：根标量可判定。
+    #[test]
+    fn audit_low_root_scalar() {
+        assert_eq!(eval_on(&json!(90), "$ >= 80"), Ok(true));
+        assert_eq!(eval_on(&json!("x"), "$ == x"), Ok(true));
+        assert_eq!(eval_on(&Value::Null, "$ == null"), Ok(true));
     }
 }

@@ -8,6 +8,7 @@
 //! - 投影只由事件决定，[`Kernel::rebuild_projections`] 重放全部事件可得到同样的投影。
 //! - 内核不在内存里缓存状态，多个进程打开同一个库时读写一致。
 
+pub mod exec;
 mod external;
 mod gate;
 mod projection;
@@ -16,7 +17,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ use cadre_types::*;
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::json;
 
+pub use exec::{ExecIo, ExecOutcome, Executor, ProcessExecutor};
 use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
 use query::{self as q, LeaseState, Scope};
 use store::{Draft, Keyed, SqlExt, storage, to_value};
@@ -70,6 +72,17 @@ pub struct Kernel {
     conn: Mutex<Connection>,
     config: KernelConfig,
     clock: Arc<dyn Clock>,
+    /// 受信执行路径（见 [`exec`]）。默认 [`ProcessExecutor`]，由构造内核的一方替换。
+    executor: Arc<dyn Executor>,
+}
+
+/// [`Kernel::execute`] 的请求：在 `cwd` 里执行 `cmd`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecRequest {
+    pub cmd: String,
+    pub cwd: PathBuf,
+    /// 外部证据凭证（`cadre evidence`）才有；`reported` 会被置为 false。
+    pub evidence: Option<Evidence>,
 }
 
 /// 一个写事务里的上下文：同一操作的所有事件共用一个时间。
@@ -171,7 +184,15 @@ impl Kernel {
             conn: Mutex::new(conn),
             config,
             clock,
+            executor: Arc::new(ProcessExecutor),
         })
+    }
+
+    /// 换掉受信执行器。只该由组合根调用（仿真注入脚本化的执行器）；
+    /// 谁能构造内核、谁能写账本文件，谁就在信任边界之内（治理 §4）。
+    pub fn with_executor(mut self, executor: Arc<dyn Executor>) -> Self {
+        self.executor = executor;
+        self
     }
 
     pub fn config(&self) -> &KernelConfig {
@@ -810,10 +831,84 @@ impl Kernel {
         Ok(())
     }
 
+    /// 记录调用方**上报**的凭证（例如 MCP 的 `evidence` 工具）。内核没看到它被执行，
+    /// 所以凭证一律 `executed = false`，外部证据标 `reported = true`；可以作为证据引用，
+    /// 不能满足验收检查。要可验收的执行凭证用 [`Kernel::execute`]。
     pub fn record_receipt(
         &self,
         token: &SessionToken,
+        mut input: NewReceipt,
+        opts: WriteOpts,
+    ) -> Result<Receipt> {
+        if let Some(ev) = &mut input.evidence {
+            ev.reported = true;
+        }
+        self.store_receipt(token, input, false, opts)
+    }
+
+    /// 受信执行路径：内核用自己的 [`Executor`] 执行命令，按执行结果记录凭证（`executed = true`）。
+    /// `cadre run` 和 `cadre evidence` 走这里。
+    pub fn execute(
+        &self,
+        token: &SessionToken,
+        req: ExecRequest,
+        io: ExecIo,
+        opts: WriteOpts,
+    ) -> Result<Receipt> {
+        if blank(&req.cmd) {
+            return Err(invalid(
+                "没有要执行的命令",
+                "用法：cadre run -- <命令…>，例如 cadre run -- cargo test",
+            ));
+        }
+        // 先确认能写，免得跑完一个十分钟的测试才发现会话已经结束。
+        self.read(|conn| {
+            let s = Self::lookup_token(conn, token)?;
+            Self::fence(conn, &s)
+        })?;
+        let started_at = self.clock.now();
+        let out = self.executor.run(&req.cmd, &req.cwd, io)?;
+        let ended_at = self.clock.now();
+        let evidence = req.evidence.map(|e| Evidence {
+            reported: false,
+            ..e
+        });
+        self.store_receipt(
+            token,
+            NewReceipt {
+                cmd: req.cmd,
+                cwd: req.cwd.display().to_string(),
+                sha: out.sha,
+                dirty: out.dirty,
+                exit_code: out.exit_code,
+                output_hash: out.output_hash,
+                output_tail: out.output_tail,
+                started_at,
+                ended_at,
+                stdout_json: out.stdout_json,
+                evidence,
+            },
+            true,
+            opts,
+        )
+    }
+
+    /// 测试用：跳过执行器直接记一张 `executed = true` 的凭证。
+    #[cfg(test)]
+    pub(crate) fn record_executed(
+        &self,
+        token: &SessionToken,
         input: NewReceipt,
+        opts: WriteOpts,
+    ) -> Result<Receipt> {
+        self.store_receipt(token, input, true, opts)
+    }
+
+    fn store_receipt(
+        &self,
+        token: &SessionToken,
+        input: NewReceipt,
+        executed: bool,
         opts: WriteOpts,
     ) -> Result<Receipt> {
         self.write(|cx| {
@@ -852,6 +947,7 @@ impl Kernel {
                 ended_at: input.ended_at,
                 stdout_json: input.stdout_json,
                 evidence: input.evidence,
+                executed,
             };
             cx.emit(
                 Draft::new(
@@ -902,7 +998,7 @@ impl Kernel {
                     "已验收或已放弃的承诺不需要再声明；用 `cadre show` 查看",
                 ));
             }
-            let gate = gate::evaluate(cx.conn, &c, &input)?;
+            let gate = gate::evaluate(cx.conn, &c, &input, self.executor.as_ref())?;
             let id = cx.next_id("L")?;
             let actor = session_actor(&s);
             let submitted = cx.emit(
