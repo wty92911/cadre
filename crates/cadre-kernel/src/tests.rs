@@ -2366,6 +2366,7 @@ fn h1_auto_approval_is_rechecked_against_current_config() {
             &st.record.id,
             EffectOutcome {
                 external_ref: None,
+                change: None,
                 detail: serde_json::Value::Null,
             },
         )

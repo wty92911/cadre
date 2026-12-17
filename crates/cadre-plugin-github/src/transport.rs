@@ -162,6 +162,9 @@ pub struct ReplayTransport {
     script: Vec<Interaction>,
     next: usize,
     pub seen: Arc<Mutex<Vec<Request>>>,
+    /// 设了就把收到的请求（方法、路径、正文，不含请求头）逐行追加到这个文件，
+    /// 供跨进程的测试断言插件实际发了什么。
+    log: Option<std::path::PathBuf>,
 }
 
 impl ReplayTransport {
@@ -170,7 +173,14 @@ impl ReplayTransport {
             script,
             next: 0,
             seen: Arc::default(),
+            log: None,
         }
+    }
+
+    /// 收到的请求追加写到 `path`（一行一条 JSON，不含请求头，所以没有令牌）。
+    pub fn with_log(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.log = Some(path.into());
+        self
     }
 
     pub fn from_file(path: &str) -> Result<Self, String> {
@@ -184,6 +194,16 @@ impl ReplayTransport {
 impl Transport for ReplayTransport {
     fn send(&mut self, _base: &str, req: &Request) -> Result<Response, String> {
         self.seen.lock().unwrap().push(req.clone());
+        if let Some(path) = &self.log {
+            let line =
+                serde_json::json!({ "method": req.method, "path": req.path, "body": req.body });
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("写请求日志 {}：{e}", path.display()))?;
+            writeln!(f, "{line}").map_err(|e| format!("写请求日志：{e}"))?;
+        }
         let Some(i) = self.script.get(self.next) else {
             return Err(format!("回放已用完，多出请求 {} {}", req.method, req.path));
         };

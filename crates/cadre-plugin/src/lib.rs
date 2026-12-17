@@ -380,7 +380,13 @@ impl PluginHost {
         if st.status != EffectStatus::Approved {
             return Ok(st);
         }
+        // 执行前内核核两次：先按当前配置重新核验授权依据（审计 003 H1），
+        // 再核对合并绑定的验收提交仍然有效（审计 003 H4）。任一不过就不执行。
         let st = kernel.authorize_effect(&st.record.id)?;
+        if st.status != EffectStatus::Approved {
+            return Ok(st);
+        }
+        let st = kernel.preflight_effect(&st.record.id)?;
         if st.status != EffectStatus::Approved {
             return Ok(st);
         }

@@ -13,7 +13,7 @@
 ## 启动
 
 ```sh
-GITHUB_TOKEN=… cadre-plugin-github --repo owner/name --principal <负责人账号> [--principal …] [--api https://ghe.example/api/v3]
+GITHUB_TOKEN=… cadre-plugin-github --repo owner/name --principal <负责人账号> [--principal …] [--api https://ghe.example/api/v3] [--base main]
 ```
 
 | 参数 | 说明 |
@@ -21,8 +21,9 @@ GITHUB_TOKEN=… cadre-plugin-github --repo owner/name --principal <负责人账
 | `--repo` | 必填，`owner/name` |
 | `--principal` | 负责人的 GitHub 账号，可重复。只用来产出 `principal.acted` 和标注正文可信度；最终判定在内核，按内核配置的账号再判一次 |
 | `--api` | API 根，默认 `https://api.github.com`；GitHub Enterprise Server 填 `https://<host>/api/v3` |
+| `--base` | `change.open` 的目标基线，例如 `main`。申请参数里没给 `base` 时用它；不配就取仓库的默认分支（多一次 `GET /repos/{repo}`）。这是协议 §8 里目标基线的配置来源 |
 
-环境变量 `CADRE_GITHUB_REPLAY=<文件>` 让插件不走网络，按顺序回放录制的响应，仅供测试。
+环境变量 `CADRE_GITHUB_REPLAY=<文件>` 让插件不走网络，按顺序回放录制的响应，仅供测试；同时设 `CADRE_GITHUB_REPLAY_LOG=<文件>` 会把收到的请求（方法、路径、正文，不含请求头）逐行记下，跨进程的测试用它断言插件实际发了什么。
 
 realm 配置：写进账本旁的 `plugins.toml`，格式见[协议 §8「插件配置」](../design/04-protocol.md#插件配置)。插件进程只拿到这里发的环境变量；`id` 由配置固定，插件自报的不算。GitHub 事件的作者来自 API 认证，可以配置为可证明账号，负责人账号的事件因此可信；不配就一律不可信（协议 §8）。
 
@@ -30,7 +31,7 @@ realm 配置：写进账本旁的 `plugins.toml`，格式见[协议 §8「插件
 [[plugins]]
 id = "github"
 command = "cadre-plugin-github"
-args = ["--repo", "owner/name", "--principal", "my-login"]
+args = ["--repo", "owner/name", "--principal", "my-login", "--base", "main"]
 credentials = ["GITHUB_TOKEN"]
 principals = ["my-login"]
 attests_principal = true
@@ -99,10 +100,10 @@ attests_principal = true
 
 | 中性副作用 | 参数 | REST 调用 | 返回的 `external_ref` | `effect.observe` 判定 |
 |---|---|---|---|---|
-| `change.open` | `params.head`、`base`、`title`，可选 `body`、`draft` | `POST /repos/{repo}/pulls` | PR 链接 | PR 存在 |
+| `change.open` | `params.branch`（源分支，填进 PR 的 `head`）、`title`，可选 `base`、`body`、`draft` | 基线没给时先取 `--base`，再取 `GET /repos/{repo}` 的 `default_branch`；然后 `POST /repos/{repo}/pulls` | PR 链接 | PR 存在 |
 | `change.comment` | `target` PR，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 `…#issuecomment-<ID>` | 评论存在 |
 | `change.label` | `target` PR，`params.labels`、`params.reviewers`（至少一个）| `POST …/issues/{n}/labels`、`POST …/pulls/{n}/requested_reviewers` | `…/pull/<n>#labels=a,b` | 标签都在 |
-| `git.merge` | `target` PR，可选 `params.method`（`merge` / `squash` / `rebase`）、`params.sha` | `PUT /repos/{repo}/pulls/{n}/merge` | `…/pull/<n>#merged` | 已合并 |
+| `git.merge` | `target` PR，`params.sha`（必填，验收时的提交），可选 `params.method`（`merge` / `squash` / `rebase`）| `PUT /repos/{repo}/pulls/{n}/merge`，请求体带 `sha`：PR 的 head 不是它，GitHub 返回 409，插件报 `rejected` | `…/pull/<n>#merged` | 已合并 |
 | `issue.comment` | `target` Issue，`params.body` | `POST /repos/{repo}/issues/{n}/comments` | 评论链接 | 评论存在 |
 
 `target` 可以是编号（`7`、`#7`）或本仓库的 PR / Issue 链接；别的仓库的链接拒收。目标种类必须和副作用类型一致（审计 002 N1）：`change.*` 和 `git.merge` 只作用于 PR，`issue.comment` 只作用于 Issue。链接写明了种类（`…/pull/n`、`…/issues/n`）就当场核对，不一致直接拒绝、不发请求；`change.comment`、`change.label`、`issue.comment` 执行前再向平台确认（`GET …/pulls/{n}` 要存在；`GET …/issues/{n}` 不能带 `pull_request`），不对就不执行。门级由内核按协议 §8 的默认表决定，插件只执行已经过门的请求。`notify.send` 不归这个插件。

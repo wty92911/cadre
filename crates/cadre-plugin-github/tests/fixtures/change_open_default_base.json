@@ -1,0 +1,6 @@
+[
+  {"request": {"method": "GET", "path": "/repos/acme/widgets"},
+   "response": {"status": 200, "headers": {}, "body": {"full_name": "acme/widgets", "default_branch": "trunk"}}},
+  {"request": {"method": "POST", "path": "/repos/acme/widgets/pulls"},
+   "response": {"status": 201, "headers": {}, "body": {"number": 8, "html_url": "https://github.com/acme/widgets/pull/8"}}}
+]

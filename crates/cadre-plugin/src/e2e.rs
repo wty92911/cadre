@@ -312,6 +312,8 @@ fn h1_legacy_auto_approved_comment_is_rechecked_before_execution() {
                 id: "legacy-1".into(),
                 kind: ExternalKind::ChangeOpened,
                 external_ref: target.into(),
+                change: None,
+                head_sha: None,
                 actor: ExternalActor {
                     account: "owner".into(),
                 },

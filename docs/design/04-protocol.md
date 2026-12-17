@@ -307,11 +307,18 @@ LOG_LEVEL = "info"
 
 1. **轮询并路由。** `watch.poll` 拿到的事件按所属变更请求找承诺（审计 003 H3）：事件的 `change` 等于某个承诺上由该插件执行的 `change.open` 结果里的 `change`，就落到那个承诺上。事件自身的链接（`external_ref`，例如一条评审、一次运行的地址）不参与路由。旧插件没写 `change` 时，两边都退回用 `external_ref` 比对。`check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近落账的 `change.*` 事件的 `head_sha` 与最近一次声明的 sha 中较新的那个）；检查没带 `change` 时，按 head 找变更。没有 `head_sha` 的检查、旧 head 上的检查、无关分支上的运行都不挂到承诺上。对不上的不落账；整批在同一事务里处理完才推进游标。
 2. **唤醒。** 落账的每条事件都给承诺发一条消息，下一班的交接包里能看到。`review.submitted` 且 `data.verdict = request_changes`、或 `check.completed` 且 `data.conclusion = failure` 时，已验收的承诺重开为 `active`（`commitment.updated`，带 `reason`），发 actionable 消息，承诺重新可派工；其余事件发 fyi 消息。消息正文由内核生成，不抄外部正文。
-3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数带 `commitment`、`goal`、`branch`、`title`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
-4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次，仍可执行的才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`；依据失效的转待拍板或被拒，不调用插件。
+3. **过闸门后申请副作用。** 已验收、有分支的承诺：还没有变更请求就申请 `change.open`（参数见下文「中性副作用」：`branch` 是承诺分支，内核不传 `base`），执行结果的 `external_ref` 用 `commitment.updated` 的 `change_ref` 记在承诺上（`cadre show C-n` 显示）；已有变更请求时，承诺在变更请求开出之后又过了一次闸门，或最近一次过闸门之后收到 `review.submitted(approve)`，就申请 `git.merge`（目标是变更请求，`params.sha` 是最近一次过闸门的声明里的提交）。同一次过闸门只申请一次。门级都按上面的静态表：`change.open` 直接执行，`git.merge` 进待拍板。
+4. **执行。** 已过守门或已获批准、还没执行的副作用，先按上文「执行前重新核验」核一次（依据失效的转待拍板或被拒），再由内核做执行前核对（`Kernel::preflight_effect`，见下文「合并绑定验收提交」）；两次都过了才调 `effect.execute`，结果落 `effect.executed` / `effect.failed`，否则不调用插件。
 5. **观察。** 已执行且有外部引用的副作用调 `effect.observe`，生效了落 `effect.observed`。
 
 出错只记日志，下一轮重试。
+
+**合并绑定验收提交（审计 003 H4）。** 合并的是"验收过的那一版"，不是"分支现在的样子"：
+
+- `git.merge` 申请的 `params.sha` 是承诺最近一次过闸门时声明的提交。没有 `sha` 的合并申请不能批准，也不会执行。
+- 承诺因返工离开已验收状态（第 2 步重开为 `active`）时，它上面还没执行的 `git.merge`（待拍板或已批准未执行）一律作废：内核落 `effect.rejected`，写入者 `kernel(wiring)`，payload 带 `voided = true` 和原因，状态即 `rejected`，不会执行。重新过闸门后按新的提交重新申请。
+- 负责人批准时、插件执行前各核对一次：承诺仍是 `verified`，且 `params.sha` 等于最近一次验收的提交。批准时对不上就拒绝批准并说明原因；执行前对不上就作废（同上）并报错，不调 `effect.execute`。对已作废的申请再批准，返回作废原因。范围是目标（不是承诺）的合并只要求带 `sha`。
+- 插件把 `sha` 交给平台，由平台核对变更请求的 head 仍是这个提交（GitHub 的合并接口带 `sha`，head 变了就拒绝）。分支在验收之后又有新提交、但没重新过闸门时，内核那边 SHA 仍相同，靠平台这一道拦下。
 
 **负责人拍板。** 待拍板的副作用在 `cadre status` 末尾以 `!` 开头列出；`cadre show E-n` 给出门级、目标、参数，以及批准和拒绝两个选项和推荐。`cadre approve E-n [--note]` 落 `effect.approved`，下一轮 serve 执行；`cadre reject E-n [--reason]` 落 `effect.rejected`，不执行。两条命令只接受负责人：带会话令牌调用直接拒绝。只有处在待拍板的副作用能批准或拒绝。
 
@@ -345,6 +352,15 @@ LOG_LEVEL = "info"
 | `git.merge` | 合并变更请求 | ask（M1 期间一律）|
 | `issue.comment` | 在议题上评论 | ask |
 | `notify.send` | 发通知给负责人 | act（受注意力预算约束）|
+
+参数约定（内核和插件按同一份契约，审计 003 H2）：
+
+| 副作用 | 参数 | 说明 |
+|---|---|---|
+| `change.open` | `branch`（必填）、`title`（必填）；可选 `base`、`body`、`draft`、`commitment`、`goal` | `branch` 是源分支，即承诺的工作分支；`base` 是目标基线。内核自动申请时只传 `commitment`、`goal`、`branch`、`title`，**不传 `base`**：目标基线是仓库侧的配置，由插件按 realm 配置决定（`plugins.toml` 里该插件的启动参数，例如 GitHub 插件的 `--base`；没配就取仓库默认分支）。会话或负责人手动申请时可以显式给 `base` 覆盖 |
+| `change.comment` / `issue.comment` | `target`，`params.body` | |
+| `change.label` | `target`，`params.labels`、`params.reviewers` 至少一个 | |
+| `git.merge` | `target`（变更请求），`params.sha`（必填）；可选 `method`（`merge` / `squash` / `rebase`）| `sha` 是要合并的提交，见上文「合并绑定验收提交」|
 
 门级是默认值，最终由策略判定（[治理 §2](05-governance.md)）。副作用的生命周期是 `requested →（ask 时 approved | rejected；自动放行的执行前可能 rechecked → 待拍板或被拒）→ executed → observed → verified | rolled_back`：执行完成不等于生效，需要观察的副作用由契约声明观察窗口和护栏查询（AUT-8）。
 
