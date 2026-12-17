@@ -85,13 +85,22 @@ impl Kernel {
         self.write(|cx| {
             let plugin = trust.plugin.clone();
             let mut unrouted = 0;
+            let mut orphans = 0;
             let recorded = observe_batch(cx, trust, expected_cursor, poll, &mut |conn, ev| {
                 let owner = route_owner(conn, &plugin, ev)?;
                 if owner.is_none() {
                     unrouted += 1;
+                    if ev.kind != ExternalKind::CheckCompleted
+                        && nonempty(ev.change.as_deref()).is_some()
+                    {
+                        orphans += 1;
+                    }
                 }
                 Ok(owner)
             })?;
+            if orphans > 0 {
+                pause_legacy_merges(cx, &plugin, orphans)?;
+            }
             // VER-10 按每个变更本批的最终 head 判断（审计 004 B2）：同批里先变后变回验收提交不重开。
             let mut final_head: std::collections::HashMap<&str, &str> = Default::default();
             for (ev, event) in &recorded {
@@ -744,6 +753,47 @@ fn change_owner(conn: &Connection, plugin: &str, r: &str) -> Result<Option<Id>> 
         }
     }
     Ok(None)
+}
+
+/// 有带变更关联、却对不上任何承诺的事件时，旧格式开单（执行结果没有 `change`）的归属
+/// 就不能确认：作废这些承诺上已批准、未执行的合并（审计 004 A2），作废记录写明原因，
+/// 承诺重新过闸门才会再申请。新格式开单不受影响。
+fn pause_legacy_merges(cx: &Ctx<'_>, plugin: &str, orphans: usize) -> Result<()> {
+    let mut stmt = cx
+        .conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.id') FROM events
+             WHERE kind = ?1 AND json_extract(payload, '$.outcome.change') IS NULL
+             ORDER BY pos",
+        )
+        .st()?;
+    let ids = stmt
+        .query_map([kinds::EFFECT_EXECUTED], |row| row.get::<_, String>(0))
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let mut scopes: Vec<String> = Vec::new();
+    for id in ids {
+        let st = effect_state(cx.conn, &id)?;
+        if st.record.request.plugin == plugin
+            && st.record.request.kind == EffectKind::ChangeOpen
+            && !scopes.contains(&st.record.scope)
+        {
+            scopes.push(st.record.scope);
+        }
+    }
+    for scope in scopes {
+        for (_, st) in effects_on(cx.conn, &scope, plugin)? {
+            if st.record.request.kind == EffectKind::GitMerge && st.status == EffectStatus::Approved
+            {
+                let why = format!(
+                    "插件 {plugin} 报了 {orphans} 条对不上任何承诺的变更事件，这个承诺的变更请求是旧格式开单、归属未确认，暂停合并；核对后重新过闸门"
+                );
+                void_effect(cx, &st, &why, None)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 旧格式开单的别名：同插件、`outcome.change` 为空、`outcome.external_ref` 恰为 `link` 的
@@ -1482,6 +1532,77 @@ mod tests {
         stray.change = Some("repo#10".into());
         stray.data = json!({ "verdict": "request_changes", "change_link": "plat://changes/10" });
         assert_eq!(poll(&k, vec![stray]).unrouted, 1);
+    }
+
+    #[test]
+    fn orphan_change_event_pauses_legacy_merges_only() {
+        // 审计 004 A2：旧格式开单且插件没给 change_link，评审对不上：暂停旧开单上已批准的合并。
+        let (k, g) = kernel_and_goal();
+        let fresh = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
+        let fresh_merge = approved_merge(&k, "sha1");
+        let legacy = k
+            .open_commitment_by(
+                &Actor::Principal,
+                NewCommitment {
+                    goal: g.clone(),
+                    title: "旧开单".into(),
+                    traces_to: vec![],
+                    acceptance: Acceptance {
+                        checks: vec![],
+                        criteria: vec![],
+                    },
+                    risk: Risk::Low,
+                    branch: None,
+                },
+                WriteOpts::default(),
+            )
+            .unwrap();
+        gate(&k, &legacy.id, "sha9");
+        let open = k
+            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
+            .unwrap();
+        let open = open.iter().find(|e| e.record.scope == legacy.id).unwrap();
+        k.record_effect_executed(
+            &open.record.id,
+            EffectOutcome {
+                external_ref: Some("plat://changes/9".into()),
+                change: None,
+                detail: Value::Null,
+            },
+        )
+        .unwrap();
+        // 旧插件的批准：不带 change，按链接对上。
+        let mut ok = change_event("r0", ExternalKind::ReviewSubmitted, "sha9");
+        ok.change = None;
+        ok.external_ref = "plat://changes/9".into();
+        ok.data = json!({ "verdict": "approve" });
+        assert_eq!(poll(&k, vec![ok]).unrouted, 0);
+        let m = k
+            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
+            .unwrap();
+        let merge = m.iter().find(|e| e.record.scope == legacy.id).unwrap();
+        k.approve_effect(&merge.record.id, None).unwrap();
+
+        let mut rc = change_event("r1", ExternalKind::ReviewSubmitted, "sha9");
+        rc.change = Some("repo#9".into());
+        rc.data = json!({ "verdict": "request_changes" });
+        assert_eq!(poll(&k, vec![rc]).unrouted, 1);
+        assert_eq!(
+            k.effect(&merge.record.id).unwrap().status,
+            EffectStatus::Rejected
+        );
+        let voided = k
+            .events(Some(&legacy.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .any(|e| e.kind == kinds::EFFECT_REJECTED && e.payload["voided"] == true);
+        assert!(voided);
+        // 新格式开单上的合并不动。
+        assert_eq!(
+            k.effect(&fresh_merge).unwrap().status,
+            EffectStatus::Approved
+        );
+        assert!(updates(&k, &fresh.id).is_empty());
     }
 
     #[test]
