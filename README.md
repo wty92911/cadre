@@ -112,7 +112,7 @@ M0（连续性骨架）已经能用，并且已经在开发它自己。
 
 插件：[GitHub 插件](docs/plugins/github.md) · [GitHub 试运行手册](docs/plugins/github-trial.md)
 
-计划与记录：[路线图](docs/roadmap.md) · [自用记录](docs/dogfood/001-first-run.md) · 审计记录 [001](docs/audits/001-m1-guard.md) · [002](docs/audits/002-m1-guard-recheck.md) · [003](docs/audits/003-m1-guard-recheck-2.md) · [004](docs/audits/004-m1-loop-recheck.md) · [005](docs/audits/005-m1-trial-readiness.md)
+计划与记录：[路线图](docs/roadmap.md) · [自用记录](docs/dogfood/001-first-run.md) · 审计记录 [001](docs/audits/001-m1-guard.md) · [002](docs/audits/002-m1-guard-recheck.md) · [003](docs/audits/003-m1-guard-recheck-2.md) · [004](docs/audits/004-m1-loop-recheck.md) · [005](docs/audits/005-m1-trial-readiness.md) · [006](docs/audits/006-m1-trial-dry-run.md)
 
 默认配置：[宪法](defaults/constitution.md) · [席位](defaults/seats.toml) · [授权策略](defaults/policies/base.cedar) · [默认偏好包](profiles/default/profile.toml) · [契约模板](templates/charter.md)
 
