@@ -233,9 +233,7 @@ impl Kernel {
                 };
                 // 有效状态（审计 005 E1）：变更请求已关闭或合并、已知 head 不是验收提交，都不申请。
                 let fold = fold_change(cx.conn, &c.id, plugin)?;
-                if !fold.active
-                    || current_head(cx.conn, &c.id, plugin)?.is_some_and(|h| h != sha)
-                {
+                if !fold.active || current_head(cx.conn, &c.id, plugin)?.is_some_and(|h| h != sha) {
                     continue;
                 }
                 let regated = verified_at > opened_at;
@@ -328,7 +326,11 @@ impl Kernel {
 
     /// 负责人核对平台后解除承诺上的"归属待核对"（审计 005 D2）：冻结的合并恢复，
     /// 下一轮 serve 照常申请、批准和执行。没有待核对标志时报错。
-    pub fn clear_ownership_hold(&self, commitment: &str, note: Option<&str>) -> Result<Vec<String>> {
+    pub fn clear_ownership_hold(
+        &self,
+        commitment: &str,
+        note: Option<&str>,
+    ) -> Result<Vec<String>> {
         self.write(|cx| {
             let c = q::commitment(cx.conn, commitment)?;
             let holds = active_holds(cx.conn, &c.id)?;
@@ -370,7 +372,9 @@ impl Kernel {
             let Err(why) = merge_binding(cx.conn, &st)? else {
                 return Ok((st, None));
             };
-            void_effect(cx, &st, &why, None)?;
+            // 缺基线的旧申请作废后可以按当前基线重新申请（审计 005 D1）。
+            let rebind = st.record.request.kind == EffectKind::GitMerge && bound_base(&st).is_none();
+            void_effect_with(cx, &st, &why, None, json!({ "rebind": rebind }))?;
             st.status = EffectStatus::Rejected;
             Ok((st, Some(why)))
         })?;
@@ -524,7 +528,9 @@ fn wake_group(
         || items.iter().any(|(_, ev, _)| {
             matches!(
                 ev.kind,
-                ExternalKind::ReviewSubmitted | ExternalKind::ChangeClosed | ExternalKind::ChangeMerged
+                ExternalKind::ReviewSubmitted
+                    | ExternalKind::ChangeClosed
+                    | ExternalKind::ChangeMerged
             )
         });
     if stateful || unclear.is_some() {
@@ -1186,7 +1192,9 @@ fn hold_orphans(cx: &Ctx<'_>, plugin: &str, orphans: &[Orphan]) -> Result<()> {
         let Some(c) = q::find_commitment(cx.conn, &scope)? else {
             continue;
         };
-        if matches!(c.status, CommitmentStatus::Abandoned) || !change_active(cx.conn, &c.id, plugin)? {
+        if matches!(c.status, CommitmentStatus::Abandoned)
+            || !change_active(cx.conn, &c.id, plugin)?
+        {
             continue;
         }
         let known = learned_change(cx.conn, &c.id, plugin)?;
@@ -1917,7 +1925,7 @@ mod tests {
                     kind: EffectKind::GitMerge,
                     plugin: "plat".into(),
                     target: Some("plat://changes/1".into()),
-                    params: json!({}),
+                    params: json!({ "base": "main" }),
                 },
             )
             .unwrap();
@@ -2244,6 +2252,19 @@ mod tests {
         );
         assert!(updates(&k, &c.id).is_empty());
         assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+        // 审计 005 E1：两条都缺外部时间、内容不同，先后不可信：合并冻结（不作废），请回查。
+        assert_eq!(actionable_to(&k, &c.goal), 1);
+        let e = k.preflight_effect(&merge).unwrap_err();
+        assert!(e.to_string().contains("冻结"), "{e}");
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+        // 下一轮先后可信，恢复。
+        let mut ev = change_event("b3", ExternalKind::ChangeUpdated, "sha1");
+        ev.occurred_at = Some(300);
+        poll(&k, vec![ev]);
+        assert_eq!(
+            k.preflight_effect(&merge).unwrap().status,
+            EffectStatus::Approved
+        );
     }
 
     #[test]
@@ -2370,7 +2391,7 @@ mod tests {
             EffectOutcome {
                 external_ref: Some("plat://changes/9".into()),
                 change: None,
-                detail: Value::Null,
+                detail: json!({ "base": "main" }),
             },
         )
         .unwrap();
@@ -2405,17 +2426,13 @@ mod tests {
         assert_eq!(poll(&k, vec![stray]).unrouted, 1);
     }
 
-    #[test]
-    fn orphan_change_event_pauses_legacy_merges_only() {
-        // 审计 004 A2：旧格式开单且插件没给 change_link，评审对不上：暂停旧开单上已批准的合并。
-        let (k, g) = kernel_and_goal();
-        let fresh = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
-        let fresh_merge = approved_merge(&k, "sha1");
-        let legacy = k
+    /// 旧格式开单：执行结果只有链接 `plat://changes/<n>`，没有稳定引用。
+    fn legacy(k: &Kernel, g: &str, sha: &str, n: u64, base: Option<&str>) -> Commitment {
+        let c = k
             .open_commitment_by(
                 &Actor::Principal,
                 NewCommitment {
-                    goal: g.clone(),
+                    goal: g.into(),
                     title: "旧开单".into(),
                     traces_to: vec![],
                     acceptance: Acceptance {
@@ -2428,52 +2445,353 @@ mod tests {
                 WriteOpts::default(),
             )
             .unwrap();
-        gate(&k, &legacy.id, "sha9");
-        let open = k
-            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
-            .unwrap();
-        let open = open.iter().find(|e| e.record.scope == legacy.id).unwrap();
+        gate(k, &c.id, sha);
+        let open = followups(k);
+        let open = open.iter().find(|e| e.record.scope == c.id).unwrap();
         k.record_effect_executed(
             &open.record.id,
             EffectOutcome {
-                external_ref: Some("plat://changes/9".into()),
+                external_ref: Some(format!("plat://changes/{n}")),
                 change: None,
-                detail: Value::Null,
+                detail: base.map_or(Value::Null, |b| json!({ "base": b })),
             },
         )
         .unwrap();
-        // 旧插件的批准：不带 change，按链接对上。
-        let mut ok = change_event("r0", ExternalKind::ReviewSubmitted, "sha9");
-        ok.change = None;
-        ok.external_ref = "plat://changes/9".into();
-        ok.data = json!({ "verdict": "approve" });
-        assert_eq!(poll(&k, vec![ok]).unrouted, 0);
-        let m = k
-            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen, EffectKind::GitMerge])
-            .unwrap();
-        let merge = m.iter().find(|e| e.record.scope == legacy.id).unwrap();
-        k.approve_effect(&merge.record.id, None).unwrap();
+        c
+    }
 
-        let mut rc = change_event("r1", ExternalKind::ReviewSubmitted, "sha9");
+    /// 旧插件的评审：不带 change，按链接对上。
+    fn legacy_review(id: &str, n: u64, sha: &str, verdict: &str) -> WatchEvent {
+        let mut ev = change_event(id, ExternalKind::ReviewSubmitted, sha);
+        ev.change = None;
+        ev.external_ref = format!("plat://changes/{n}");
+        ev.actor.account = "boss".into();
+        ev.data = json!({ "verdict": verdict });
+        ev
+    }
+
+    #[test]
+    fn orphan_event_freezes_merges_on_unconfirmed_change_only() {
+        // 审计 005 D2：先有待批合并，再来一条带稳定引用、无链接的返工评审（孤立评审 + 待批）。
+        let (k, g) = kernel_and_goal();
+        let fresh = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
+        let fresh_merge = approved_merge(&k, "sha1");
+        let a = legacy(&k, &g, "sha9", 9, Some("main"));
+        let b = legacy(&k, &g, "sha8", 8, Some("main"));
+        // B 的稳定引用已经从带 change_link 的事件认出来了（repo#8）。
+        let mut seen = change_event("b-upd", ExternalKind::ChangeUpdated, "sha8");
+        seen.change = Some("repo#8".into());
+        seen.data = json!({ "change_link": "plat://changes/8" });
+        assert_eq!(poll(&k, vec![seen]).unrouted, 0);
+        poll(&k, vec![legacy_review("a-ok", 9, "sha9", "approve")]);
+        poll(&k, vec![legacy_review("b-ok", 8, "sha8", "approve")]);
+        let m = followups(&k);
+        let a_merge = m
+            .iter()
+            .find(|e| e.record.scope == a.id)
+            .unwrap()
+            .record
+            .id
+            .clone();
+        let b_merge = m
+            .iter()
+            .find(|e| e.record.scope == b.id)
+            .unwrap()
+            .record
+            .id
+            .clone();
+        k.approve_effect(&b_merge, None).unwrap();
+
+        let mut rc = change_event("orphan", ExternalKind::ReviewSubmitted, "sha9");
         rc.change = Some("repo#9".into());
         rc.data = json!({ "verdict": "request_changes" });
         assert_eq!(poll(&k, vec![rc]).unrouted, 1);
-        assert_eq!(
-            k.effect(&merge.record.id).unwrap().status,
-            EffectStatus::Rejected
-        );
-        let voided = k
-            .events(Some(&legacy.id), None, 10_000)
+        // A 归属待核对：留最小证据，待批的不能批准、不作废。
+        let hold = k
+            .events(Some(&a.id), None, 10_000)
             .unwrap()
             .into_iter()
-            .any(|e| e.kind == kinds::EFFECT_REJECTED && e.payload["voided"] == true);
-        assert!(voided);
-        // 新格式开单上的合并不动。
+            .find(|e| e.kind == WIRING_HOLD)
+            .unwrap();
+        assert_eq!(hold.payload["event"], "orphan");
+        assert_eq!(hold.payload["source"], PLAT);
+        assert_eq!(hold.payload["change"], "repo#9");
+        assert!(hold.payload["reason"].as_str().is_some());
+        let e = k.approve_effect(&a_merge, None).unwrap_err();
+        assert!(e.to_string().contains("冻结"), "{e}");
         assert_eq!(
-            k.effect(&fresh_merge).unwrap().status,
+            k.effect(&a_merge).unwrap().status,
+            EffectStatus::AwaitingPrincipal
+        );
+        // 按变更作废：认出别的引用的 B、新格式开单都不受影响。
+        assert!(
+            k.events(Some(&b.id), None, 10_000)
+                .unwrap()
+                .iter()
+                .all(|e| e.kind != WIRING_HOLD)
+        );
+        assert_eq!(
+            k.preflight_effect(&b_merge).unwrap().status,
+            EffectStatus::Approved
+        );
+        assert_eq!(
+            k.preflight_effect(&fresh_merge).unwrap().status,
             EffectStatus::Approved
         );
         assert!(updates(&k, &fresh.id).is_empty());
+
+        // 负责人核对后解除：批准恢复。
+        assert_eq!(
+            k.clear_ownership_hold(&a.id, Some("无关")).unwrap(),
+            vec!["orphan".to_string()]
+        );
+        assert!(k.clear_ownership_hold(&a.id, None).is_err());
+        k.approve_effect(&a_merge, None).unwrap();
+
+        // 又来一条孤立事件：已批未执行的冻结（不作废，执行前核对不过）。
+        let mut rc2 = change_event("orphan2", ExternalKind::ReviewSubmitted, "sha9");
+        rc2.change = Some("repo#9".into());
+        rc2.data = json!({ "verdict": "request_changes" });
+        poll(&k, vec![rc2]);
+        let e = k.preflight_effect(&a_merge).unwrap_err();
+        assert!(e.to_string().contains("冻结"), "{e}");
+        assert_eq!(k.effect(&a_merge).unwrap().status, EffectStatus::Approved);
+        // 后续可信事件认出 A 是 repo#7：与待核对的 repo#9 无关，自动解除。
+        let mut upd = change_event("a-upd", ExternalKind::ChangeUpdated, "sha9");
+        upd.change = Some("repo#7".into());
+        upd.data = json!({ "change_link": "plat://changes/9" });
+        assert_eq!(poll(&k, vec![upd]).unrouted, 0);
+        assert_eq!(
+            k.preflight_effect(&a_merge).unwrap().status,
+            EffectStatus::Approved
+        );
+    }
+
+    #[test]
+    fn hold_blocks_new_merge_requests() {
+        let (k, g) = kernel_and_goal();
+        let a = legacy(&k, &g, "sha9", 9, Some("main"));
+        let mut rc = change_event("orphan", ExternalKind::ReviewSubmitted, "sha9");
+        rc.change = Some("repo#9".into());
+        rc.data = json!({ "verdict": "comment" });
+        poll(&k, vec![rc]);
+        poll(&k, vec![legacy_review("a-ok", 9, "sha9", "approve")]);
+        assert!(followups(&k).is_empty());
+        k.clear_ownership_hold(&a.id, None).unwrap();
+        assert_eq!(followups(&k).len(), 1);
+    }
+
+    #[test]
+    fn merge_needs_trusted_base() {
+        // 审计 005 D1：上一版的开单结果（有稳定引用、没有基线）。
+        let (k, g) = kernel_and_goal();
+        let a = legacy(&k, &g, "sha9", 9, None);
+        poll(&k, vec![legacy_review("ok", 9, "sha9", "approve")]);
+        assert!(followups(&k).is_empty(), "拿不到基线不申请");
+        assert!(followups(&k).is_empty());
+        let notes: Vec<String> = k
+            .events(Some(&g), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+            .map(|e| e.payload["body"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(notes.len(), 1, "只提醒一次：{notes:?}");
+        assert!(notes[0].contains("目标基线"), "{notes:?}");
+
+        // 直接用内核接口只传 SHA：拒绝。
+        let e = k
+            .request_effect(
+                &Actor::Principal,
+                &a.id,
+                EffectRequest {
+                    kind: EffectKind::GitMerge,
+                    plugin: PLAT.into(),
+                    target: Some("plat://changes/9".into()),
+                    params: json!({ "sha": "sha9" }),
+                },
+            )
+            .unwrap_err();
+        assert!(e.to_string().contains("params.base"), "{e}");
+
+        // 旧账本里已批准、没绑定基线的申请：执行前作废，不用执行时读到的基线补值。
+        let old = "E-900";
+        k.write(|cx| {
+            let rec = EffectRecord {
+                id: old.into(),
+                scope: a.id.clone(),
+                request: EffectRequest {
+                    kind: EffectKind::GitMerge,
+                    plugin: PLAT.into(),
+                    target: Some("plat://changes/9".into()),
+                    params: json!({ "commitment": a.id, "sha": "sha9" }),
+                },
+                gate: GateLevel::Ask,
+                gate_source: "default-table".into(),
+            };
+            cx.emit(Draft::new(
+                &a.id,
+                kinds::EFFECT_REQUESTED,
+                &wiring_actor(),
+                to_value(&rec)?,
+            ))?;
+            cx.emit(Draft::new(
+                &a.id,
+                kinds::EFFECT_APPROVED,
+                &Actor::Principal,
+                json!({ "id": old }),
+            ))
+        })
+        .unwrap();
+        let e = k.preflight_effect(old).unwrap_err();
+        assert!(e.to_string().contains("params.base"), "{e}");
+        assert_eq!(k.effect(old).unwrap().status, EffectStatus::Rejected);
+        // 插件报出基线后，按新基线重新申请。
+        let mut upd = change_event("base", ExternalKind::ChangeUpdated, "sha9");
+        upd.change = None;
+        upd.external_ref = "plat://changes/9".into();
+        upd.data = json!({ "base": "main" });
+        poll(&k, vec![upd]);
+        let again = followups(&k);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].record.request.params["base"], "main");
+    }
+
+    #[test]
+    fn old_awaiting_merge_without_base_is_voided_with_notice() {
+        let (k, c) = verified_with_change("sha1");
+        let old = "E-901";
+        k.write(|cx| {
+            let rec = EffectRecord {
+                id: old.into(),
+                scope: c.id.clone(),
+                request: EffectRequest {
+                    kind: EffectKind::GitMerge,
+                    plugin: PLAT.into(),
+                    target: Some("plat://changes/1".into()),
+                    params: json!({ "commitment": c.id, "sha": "sha1" }),
+                },
+                gate: GateLevel::Ask,
+                gate_source: "default-table".into(),
+            };
+            cx.emit(Draft::new(
+                &c.id,
+                kinds::EFFECT_REQUESTED,
+                &wiring_actor(),
+                to_value(&rec)?,
+            ))
+        })
+        .unwrap();
+        let e = k.approve_effect(old, None).unwrap_err();
+        assert!(e.to_string().contains("params.base"), "{e}");
+        let mut ok = change_event("ok", ExternalKind::ReviewSubmitted, "sha1");
+        ok.actor.account = "boss".into();
+        ok.data = json!({ "verdict": "approve" });
+        poll(&k, vec![ok]);
+        let again = followups(&k);
+        assert_eq!(k.effect(old).unwrap().status, EffectStatus::Rejected);
+        assert_eq!(actionable_to(&k, &c.goal), 1);
+        // 承诺过闸门后开单，可以按当前基线重新申请。
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].record.request.params["base"], "main");
+    }
+
+    #[test]
+    fn reversed_timestamps_in_batch_follow_external_time() {
+        // 审计 005 E1：批内时间逆序，按外部时间 sha2 是最新 head，重开。
+        let (k, c) = verified_with_change("sha1");
+        let mut new = change_event("n", ExternalKind::ChangeUpdated, "sha2");
+        new.occurred_at = Some(200);
+        let mut old = change_event("o", ExternalKind::ChangeUpdated, "sha1");
+        old.occurred_at = Some(100);
+        let p = poll(&k, vec![new, old]);
+        assert!(p.wakes[0].reopened, "{:?}", p.wakes);
+        assert_eq!(updates(&k, &c.id)[0]["drift_head"], "sha2");
+    }
+
+    #[test]
+    fn same_batch_old_approve_neither_requests_merge_nor_contradicts() {
+        // 审计 005 E1：同批旧提交 approve + 新 head；通知"只作记录"，也不新建合并申请。
+        let (k, c) = verified_with_change("aaa1");
+        poll(
+            &k,
+            vec![change_event("u1", ExternalKind::ChangeUpdated, "bbb2")],
+        );
+        gate(&k, &c.id, "aaa1");
+        let mut ok = change_event("ok", ExternalKind::ReviewSubmitted, "aaa1");
+        ok.actor.account = "boss".into();
+        ok.data = json!({ "verdict": "approve" });
+        ok.occurred_at = Some(100);
+        let mut upd = change_event("u2", ExternalKind::ChangeUpdated, "bbb2");
+        upd.occurred_at = Some(200);
+        let p = poll(&k, vec![ok, upd]);
+        assert!(p.wakes.iter().all(|w| !w.reopened));
+        assert!(followups(&k).is_empty(), "已知 head 不是验收提交");
+        let msgs: Vec<String> = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == kinds::MESSAGE_SENT)
+            .map(|e| e.payload["body"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(msgs.iter().any(|m| m.contains("旧提交 aaa1")), "{msgs:?}");
+    }
+
+    #[test]
+    fn late_old_base_does_not_void_approval() {
+        // 审计 005 E1：迟到的旧基线事件不撤销按新基线的批准。
+        let (k, _c) = verified_with_change("sha1");
+        let mut now = change_event("now", ExternalKind::ChangeUpdated, "sha1");
+        now.data = json!({ "base": "main" });
+        now.occurred_at = Some(200);
+        poll(&k, vec![now]);
+        let merge = approved_merge(&k, "sha1");
+        let mut late = change_event("late", ExternalKind::ChangeUpdated, "sha1");
+        late.data = json!({ "base": "release" });
+        late.occurred_at = Some(100);
+        poll(&k, vec![late]);
+        assert_eq!(
+            k.preflight_effect(&merge).unwrap().status,
+            EffectStatus::Approved
+        );
+    }
+
+    #[test]
+    fn approve_without_commit_only_reminds() {
+        // 审计 005 E6：缺 commit_id 的 approve 不产生合并申请。
+        let (k, c) = verified_with_change("sha1");
+        let mut ev = change_event("ok", ExternalKind::ReviewSubmitted, "sha1");
+        ev.head_sha = None;
+        ev.actor.account = "boss".into();
+        ev.data = json!({ "verdict": "approve" });
+        let p = poll(&k, vec![ev]);
+        assert!(!p.wakes[0].reopened);
+        assert!(followups(&k).is_empty());
+        let body = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == kinds::MESSAGE_SENT)
+            .unwrap()
+            .payload["body"]
+            .clone();
+        assert!(body.as_str().unwrap().contains("只作提醒"), "{body}");
+    }
+
+    #[test]
+    fn merge_request_carries_review_and_check_basis() {
+        // 审计 005 E6：待拍板展示要的评审来源、所指提交和检查状态写在申请里。
+        let (k, _c) = verified_with_change("sha1");
+        let mut ck = change_event("ck", ExternalKind::CheckCompleted, "sha1");
+        ck.data = json!({ "conclusion": "success" });
+        poll(&k, vec![ck]);
+        let merge = approved_merge(&k, "sha1");
+        let basis = &k.effect(&merge).unwrap().record.request.params["basis"];
+        assert_eq!(basis["trigger"], "review");
+        assert_eq!(basis["review"]["source"], PLAT);
+        assert_eq!(basis["review"]["reviewer"], "boss");
+        assert_eq!(basis["review"]["commit"], "sha1");
+        assert_eq!(basis["checks"]["success"], 1);
     }
 
     #[test]
@@ -2569,6 +2887,7 @@ mod tests {
             (None, false),
             (Some(FAILURE_REJECTED), false),
             (Some("base_mismatch"), false),
+            (Some("transport"), false),
         ] {
             let (k, c) = verified_with_change("sha1");
             let merge = approved_merge(&k, "sha1");
@@ -2580,6 +2899,11 @@ mod tests {
                 "{kind:?}"
             );
             assert!(updates(&k, &c.id).is_empty(), "{kind:?}");
+            assert_eq!(
+                actionable_to(&k, &c.id),
+                0,
+                "{kind:?}：承诺本身不收需要处理的消息"
+            );
             assert_eq!(actionable_to(&k, &c.goal), 1, "{kind:?}");
             let again = followups(&k);
             assert_eq!(again.len(), usize::from(re_request), "{kind:?}");
@@ -2715,7 +3039,7 @@ mod tests {
                     kind: EffectKind::GitMerge,
                     plugin: PLAT.into(),
                     target: Some("plat://changes/1".into()),
-                    params: json!({ "sha": "sha1" }),
+                    params: json!({ "sha": "sha1", "base": "main" }),
                 },
             )
             .unwrap();

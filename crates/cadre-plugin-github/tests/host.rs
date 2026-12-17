@@ -108,7 +108,7 @@ fn gated_effect_executes_only_after_gate() {
                 kind: EffectKind::GitMerge,
                 plugin: "github".into(),
                 target: Some("8".into()),
-                params: json!({}),
+                params: json!({ "base": "main" }),
             },
         )
         .unwrap();
@@ -333,7 +333,8 @@ fn rework_voids_pending_merge_and_no_merge_request_is_sent() {
         principals: vec!["owner".into()],
         attests_principal: true,
     };
-    let review = |id: &str, verdict: &str, change: &str| {
+    // 评审带所指提交（审计 005 E6：缺提交的 approve 不产生合并申请）。
+    let review = |id: &str, verdict: &str, change: &str, sha: &str| {
         let cursor = k.watch_cursor("github").unwrap();
         k.record_routed_observations(
             &trust,
@@ -348,7 +349,7 @@ fn rework_voids_pending_merge_and_no_merge_request_is_sent() {
                         "acme/widgets",
                         change.rsplit('/').next().unwrap().parse().unwrap(),
                     )),
-                    head_sha: None,
+                    head_sha: Some(sha.into()),
                     actor: ExternalActor {
                         account: "reviewer".into(),
                     },
@@ -368,7 +369,7 @@ fn rework_voids_pending_merge_and_no_merge_request_is_sent() {
     let change = k.change_ref(&c).unwrap().expect("应开出 PR");
 
     // 2. 评审通过 → 合并进待拍板，绑定这次验收的提交。
-    review("gh-event:review-1", "approve", &change);
+    review("gh-event:review-1", "approve", &change, &sha);
     let logs = wiring.round(&k);
     assert!(logs.iter().any(|l| l.starts_with("! ")), "{logs:?}");
     let pending = k.awaiting_effects().unwrap();
@@ -378,7 +379,7 @@ fn rework_voids_pending_merge_and_no_merge_request_is_sent() {
     assert_eq!(merge.request.params["sha"], sha.as_str());
 
     // 3. 评审要求返工：承诺回到进行中，未执行的合并申请作废。
-    let routed = review("gh-event:review-2", "request_changes", &change);
+    let routed = review("gh-event:review-2", "request_changes", &change, &sha);
     assert!(routed.wakes[0].reopened);
     assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
     assert_eq!(k.effect(&merge.id).unwrap().status, EffectStatus::Rejected);

@@ -84,7 +84,8 @@ pub enum Cmd {
     Verify,
     /// 调度循环：给可派工的承诺开班次
     Serve(ServeArgs),
-    /// 负责人批准一个待拍板的副作用（例如 git.merge），批准后由 serve 执行
+    /// 负责人批准一个待拍板的副作用（例如 git.merge），批准后由 serve 执行；
+    /// 给承诺（C-n）用时解除它的归属待核对，冻结的合并恢复
     Approve(ResolveArgs),
     /// 负责人拒绝一个待拍板的副作用，不执行
     Reject(RejectArgs),
@@ -335,7 +336,7 @@ pub struct ServeArgs {
 
 #[derive(Args, Debug)]
 pub struct ResolveArgs {
-    #[arg(value_name = "E-n")]
+    #[arg(value_name = "E-n|C-n")]
     pub effect: String,
     /// 备注
     #[arg(long)]

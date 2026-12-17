@@ -1722,10 +1722,43 @@ fn merge_binding_text(req: &Value) -> String {
     }
     let p = &req["params"];
     format!(
-        " · 提交 {} · 基线 {}",
+        " · 提交 {} · 基线 {} · {}",
         p["sha"].as_str().unwrap_or("未绑定"),
-        p["base"].as_str().unwrap_or("未知")
+        p["base"].as_str().unwrap_or("未知"),
+        merge_basis(&p["basis"]).join(" · ")
     )
+}
+
+/// git.merge 申请的依据（审计 005 E6）：评审来源和评审人、评审所指的提交、验收提交上的检查状态。
+fn merge_basis(b: &Value) -> Vec<String> {
+    let review = match b["trigger"].as_str() {
+        Some("review") => format!(
+            "评审 {}/{}（{}）",
+            str_of(&b["review"]["source"]),
+            str_of(&b["review"]["reviewer"]),
+            if b["review"]["by_principal"].as_bool() == Some(true) {
+                "负责人"
+            } else {
+                "非负责人"
+            }
+        ),
+        Some("regate") => "重新过闸门（没有评审）".into(),
+        _ => "评审来源未知".into(),
+    };
+    let commit = format!(
+        "评审所指提交 {}",
+        b["review"]["commit"].as_str().unwrap_or("未知")
+    );
+    let checks = match (
+        b["checks"]["success"].as_u64(),
+        b["checks"]["failure"].as_u64(),
+        b["checks"]["other"].as_u64(),
+    ) {
+        (Some(0), Some(0), Some(0)) => "检查 没收到结果".to_string(),
+        (Some(s), Some(f), Some(o)) => format!("检查 成功 {s} · 失败 {f} · 其他 {o}"),
+        _ => "检查 未知".to_string(),
+    };
+    vec![review, commit, checks]
 }
 
 /// 副作用：种类 · 范围 · 状态；门级和来源、目标、验收提交与基线、参数；待拍板时给出选项和推荐。
@@ -1762,6 +1795,10 @@ fn effect_detail(st: &Style, h: &mut String, e: &Value, id: &str) -> Vec<String>
         let p = &r["request"]["params"];
         labeled(h, "验收提交", p["sha"].as_str().unwrap_or("未绑定"));
         labeled(h, "目标基线", p["base"].as_str().unwrap_or("未知"));
+        let basis = merge_basis(&p["basis"]);
+        labeled(h, "评审来源", &basis[0]);
+        labeled(h, "所指提交", &basis[1]);
+        labeled(h, "检查状态", &basis[2]);
     }
     labeled(h, "参数", &r["request"]["params"].to_string());
     if let Some(ext) = e["outcome"]["external_ref"].as_str() {
@@ -1807,6 +1844,19 @@ pub fn effect_resolve(
     }
     let k = ctx.kernel()?;
     let id = id.trim();
+    // 给承诺用：负责人核对平台后解除"归属待核对"（审计 005 D2），冻结的合并恢复。
+    if approve && id.starts_with("C-") {
+        let events = k.clear_ownership_hold(id, note.as_deref())?;
+        let human = format!(
+            "{} {id} 归属待核对已解除（核对过的事件：{}），冻结的合并恢复，下一轮 cadre serve 照常申请和执行",
+            Style::stdout().mark(Mark::Verified),
+            events.join("、")
+        );
+        return Ok(Reply::new(
+            json!({ "commitment": id, "cleared": events }),
+            human,
+        ));
+    }
     let st = if approve {
         k.approve_effect(id, note.as_deref())?
     } else {

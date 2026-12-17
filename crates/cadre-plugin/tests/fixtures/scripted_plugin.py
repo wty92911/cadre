@@ -3,7 +3,7 @@
 
 - FAKE_QUEUE：每行一条 WatchEvent（JSON）。watch.poll 返回游标之后的行，游标是已返回的行数。
 - FAKE_PLUGIN_LOG：执行过的副作用追加写到这里。
-- change.open 返回 fake://changes/<分支>，其他副作用返回 fake://effects/<副作用 ID>。
+- change.open 返回 fake://changes/<分支>（detail 带基线 main），其他副作用返回 fake://effects/<副作用 ID>。
 """
 import json
 import os
@@ -30,7 +30,7 @@ def handle(method, params):
         with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
             f.write(req["kind"] + " " + params["id"] + " " + str(req.get("target")) + "\n")
         if req["kind"] == "change.open":
-            return {"external_ref": "fake://changes/" + req["params"]["branch"], "detail": {}}
+            return {"external_ref": "fake://changes/" + req["params"]["branch"], "detail": {"base": "main"}}
         return {"external_ref": "fake://effects/" + params["id"], "detail": {}}
     if method == "effect.observe":
         return {"effective": True, "detail": {}}
