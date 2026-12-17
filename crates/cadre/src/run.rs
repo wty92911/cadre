@@ -1,10 +1,9 @@
 //! `cadre run -- <cmd…>`：执行命令、透传输出、记录凭证。
 
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::io::Write;
 
+use cadre_kernel::exec::{StdoutCopy, tail_chars};
+use cadre_kernel::{ExecIo, ExecRequest};
 use cadre_types::{Clock, Evidence, NewReceipt, SystemClock};
 use serde_json::json;
 
@@ -13,45 +12,6 @@ use crate::git;
 use crate::ops::shell_quote;
 use crate::output::{CliError, CliResult, Reply};
 use crate::style::{Mark, Style, truncate};
-
-/// 凭证里保留输出的末尾字符数。
-const TAIL_CHARS: usize = 4000;
-/// 内存里保留的末尾字节数上限（超过两倍就裁到这个数）。
-const TAIL_BYTES: usize = 64 * 1024;
-/// 标准输出不超过这么多字节、且整体是 JSON 时，存进凭证供数值判定使用。
-const JSON_MAX_BYTES: usize = 256 * 1024;
-
-/// 标准输出的完整副本（超过上限就放弃）。
-#[derive(Default)]
-struct StdoutCopy {
-    buf: Vec<u8>,
-    overflow: bool,
-}
-
-impl StdoutCopy {
-    fn push(&mut self, chunk: &[u8]) {
-        if self.overflow {
-            return;
-        }
-        if self.buf.len() + chunk.len() > JSON_MAX_BYTES {
-            self.overflow = true;
-            self.buf = Vec::new();
-            return;
-        }
-        self.buf.extend_from_slice(chunk);
-    }
-
-    fn json(&self) -> Option<serde_json::Value> {
-        if self.overflow {
-            return None;
-        }
-        let s = std::str::from_utf8(&self.buf).ok()?.trim();
-        if !(s.starts_with('{') || s.starts_with('[')) {
-            return None;
-        }
-        serde_json::from_str(s).ok()
-    }
-}
 
 /// 只有一个参数时，它本身就是一条 shell 命令，原样使用；多个参数则逐个转义后拼接。
 pub fn join_command(args: &[String]) -> String {
@@ -63,75 +23,6 @@ pub fn join_command(args: &[String]) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     }
-}
-
-struct Collector {
-    hasher: blake3::Hasher,
-    tail: Vec<u8>,
-}
-
-impl Collector {
-    fn push(&mut self, chunk: &[u8]) {
-        self.hasher.update(chunk);
-        self.tail.extend_from_slice(chunk);
-        if self.tail.len() > TAIL_BYTES * 2 {
-            let cut = self.tail.len() - TAIL_BYTES;
-            self.tail.drain(..cut);
-        }
-    }
-}
-
-/// 读管道，一边写到 `sink`，一边送进收集器。
-fn pump<R: Read + Send + 'static>(
-    mut src: R,
-    mut sink: Box<dyn Write + Send>,
-    col: Arc<Mutex<Collector>>,
-    copy: Option<Arc<Mutex<StdoutCopy>>>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; 8192];
-        loop {
-            match src.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let _ = sink.write_all(&buf[..n]);
-                    let _ = sink.flush();
-                    if let Ok(mut c) = col.lock() {
-                        c.push(&buf[..n]);
-                    }
-                    if let Some(cp) = &copy
-                        && let Ok(mut c) = cp.lock()
-                    {
-                        c.push(&buf[..n]);
-                    }
-                }
-            }
-        }
-    })
-}
-
-fn tail_chars(bytes: &[u8]) -> String {
-    let s = String::from_utf8_lossy(bytes);
-    let total = s.chars().count();
-    if total <= TAIL_CHARS {
-        s.into_owned()
-    } else {
-        s.chars().skip(total - TAIL_CHARS).collect()
-    }
-}
-
-fn exit_code_of(status: std::process::ExitStatus) -> i32 {
-    if let Some(c) = status.code() {
-        return c;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return 128 + sig;
-        }
-    }
-    1
 }
 
 /// 返回 `(进程退出码, 要打印的结果)`。命令本身的退出码优先；记录凭证失败时返回错误。
@@ -167,93 +58,36 @@ fn run_inner(
         ));
     }
     let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    // 记录的是"被测试的那个状态"：命令执行之前的 HEAD 和工作区。
-    let sha = git::head_sha();
-    let dirty = sha.is_some() && git::is_dirty();
-
-    let started_at = SystemClock.now();
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(&cmd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            CliError::io(
-                format!("无法启动 sh：{e}"),
-                "确认本机有 /bin/sh，且当前目录可访问",
-            )
-        })?;
-
-    let col = Arc::new(Mutex::new(Collector {
-        hasher: blake3::Hasher::new(),
-        tail: Vec::new(),
-    }));
+        .map_err(|e| CliError::io(format!("读不到当前目录：{e}"), "确认当前目录存在且可访问"))?;
     // --json 时 stdout 只留给 envelope，命令的标准输出改走 stderr。
     let out_sink: Box<dyn Write + Send> = if json {
         Box::new(std::io::stderr())
     } else {
         Box::new(std::io::stdout())
     };
-    let copy = Arc::new(Mutex::new(StdoutCopy::default()));
-    let mut pumps = Vec::new();
-    if let Some(o) = child.stdout.take() {
-        pumps.push(pump(o, out_sink, col.clone(), Some(copy.clone())));
-    }
-    if let Some(e) = child.stderr.take() {
-        pumps.push(pump(e, Box::new(std::io::stderr()), col.clone(), None));
-    }
-    let status = child.wait().map_err(|e| {
-        CliError::io(
-            format!("等待命令结束失败：{e}"),
-            "重试；如果反复出现，检查系统资源",
-        )
-    })?;
-    for p in pumps {
-        let _ = p.join();
-    }
-    let ended_at = SystemClock.now();
-    let exit_code = exit_code_of(status);
-
-    let (output_hash, output_tail) = {
-        let c = col
-            .lock()
-            .map_err(|_| CliError::new("INTERNAL", "输出收集器出错", "重试一次"))?;
-        (
-            c.hasher.finalize().to_hex().to_string(),
-            tail_chars(&c.tail),
-        )
-    };
-
+    // 受信执行路径：命令由内核的执行器执行，凭证内容来自执行结果（治理 §4）。
     let receipt = kernel
-        .record_receipt(
+        .execute(
             &token,
-            NewReceipt {
+            ExecRequest {
                 cmd: cmd.clone(),
                 cwd,
-                sha: sha.clone(),
-                dirty,
-                exit_code,
-                output_hash,
-                output_tail,
-                started_at,
-                ended_at,
-                stdout_json: copy.lock().ok().and_then(|c| c.json()),
                 evidence: evidence.clone(),
+            },
+            ExecIo {
+                stdout: out_sink,
+                stderr: Box::new(std::io::stderr()),
             },
             ctx.opts(),
         )
         .map_err(|e| {
             let mut err = CliError::from(e);
-            err.message = format!(
-                "命令已执行（退出码 {exit_code}），但凭证没能记录：{}",
-                err.message
-            );
+            err.message = format!("命令执行或凭证记录失败：{}", err.message);
             err
         })?;
+    let exit_code = receipt.exit_code;
+    let sha = receipt.sha.clone();
+    let dirty = receipt.dirty;
 
     let st = Style::stderr();
     let sha_short = sha

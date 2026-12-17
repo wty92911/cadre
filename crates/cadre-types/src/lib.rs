@@ -217,7 +217,8 @@ pub struct Evidence {
     #[serde(default)]
     pub window: Option<String>,
     /// 结果由调用方提交（例如经 MCP 跑的查询），不是 cadre 亲自执行的。
-    /// 这种凭证只能作为证据引用，不能满足验收检查。
+    /// 这种凭证只能作为证据引用，不能满足验收检查。闸门实际只认 [`Receipt::executed`]，
+    /// 这里是给人看的说明；内核在 `record_receipt` 时把它置为 true。
     #[serde(default)]
     pub reported: bool,
 }
@@ -341,11 +342,28 @@ pub struct Receipt {
     pub started_at: Timestamp,
     pub ended_at: Timestamp,
     /// 标准输出整体是 JSON（且不超过上限）时保存下来，供数值判定使用。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// 字段缺失表示没有采集；标准输出就是 `null` 时是 `Some(Value::Null)`。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_json"
+    )]
     pub stdout_json: Option<serde_json::Value>,
     /// 外部证据凭证（VER-7）才有。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,
+    /// 执行来源：只有内核经受信执行器（`Kernel::execute`，`cadre run` / `cadre evidence` 走这条路）
+    /// 亲自执行的命令才为 true。经 `record_receipt` 上报的凭证一律为 false，不能满足验收检查。
+    /// 旧账本里没有这个字段的凭证按 false 读（治理 §4.4）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub executed: bool,
+}
+
+/// 字段出现就是 `Some`，哪怕值是 JSON `null`。
+fn present_json<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -464,7 +482,11 @@ pub struct NewReceipt {
     pub output_tail: String,
     pub started_at: Timestamp,
     pub ended_at: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_json"
+    )]
     pub stdout_json: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Evidence>,

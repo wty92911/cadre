@@ -45,7 +45,7 @@ fn crasher() -> Result<()> {
         assert!(cp.contains(&format!("最新检查点 {}", latest.id)));
     }
     assert_eq!(s.epoch, 6);
-    let r = k.record_receipt(
+    let r = k.record_sim(
         &fresh,
         receipt(CHECK, SHA, clock.now()),
         WriteOpts::default(),
@@ -91,7 +91,7 @@ fn amnesiac() -> Result<()> {
     k.end_session(&steward.id, EndReason::Released)?;
     {
         let (_, writer) = join(&k, &c.id)?;
-        let r = k.record_receipt(
+        let r = k.record_sim(
             &writer,
             receipt(CHECK, SHA, clock.now()),
             WriteOpts::default(),

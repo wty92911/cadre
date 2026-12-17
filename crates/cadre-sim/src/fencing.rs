@@ -13,7 +13,7 @@ fn zombie() -> Result<()> {
     let (mut session, mut token) = join(&k, &c.id)?;
     let (mut attempts, mut ended, mut stale) = (0, 0, 0);
     for tick in [true, false] {
-        let r = k.record_receipt(
+        let r = k.record_sim(
             &token,
             receipt(CHECK, SHA, clock.now()),
             WriteOpts::default(),
@@ -41,7 +41,7 @@ fn zombie() -> Result<()> {
             k.checkpoint(&token, checkpoint("继续写"), opts())
                 .map(|_| ()),
             k.release(&token, checkpoint("错误交接")).map(|_| ()),
-            k.record_receipt(&token, receipt(CHECK, SHA, clock.now()), opts())
+            k.record_sim(&token, receipt(CHECK, SHA, clock.now()), opts())
                 .map(|_| ()),
             k.claim(&token, claim(&c.id, SHA, vec![r.id]), opts())
                 .map(|_| ()),
@@ -90,8 +90,8 @@ fn two_instances_race_for_an_overdue_lease() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger.db");
     let clock = Arc::new(ManualClock::default());
-    let a = Kernel::open(&path, config(), clock.clone())?;
-    let b = Kernel::open(&path, config(), clock.clone())?;
+    let a = Kernel::open(&path, config(), clock.clone())?.with_executor(sim_exec());
+    let b = Kernel::open(&path, config(), clock.clone())?.with_executor(sim_exec());
     let c = open(&a, &goals(&a)?.id, &[CHECK])?;
     let (old, _) = join(&a, &c.id)?;
     clock.advance(TTL + 1);

@@ -125,7 +125,7 @@ fn receipt(cmd: &str, sha: Option<&str>, exit_code: i32, dirty: bool) -> NewRece
 }
 
 fn rec(k: &Kernel, t: &SessionToken, cmd: &str, exit_code: i32) -> Id {
-    k.record_receipt(
+    k.record_executed(
         t,
         receipt(cmd, Some(SHA), exit_code, false),
         WriteOpts::default(),
@@ -297,7 +297,7 @@ fn ended_session_writes_rejected_without_events() {
         ErrorCode::SessionEnded
     );
     assert_eq!(
-        code(k.record_receipt(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
+        code(k.record_executed(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
         ErrorCode::SessionEnded
     );
     assert_eq!(
@@ -355,7 +355,7 @@ fn stale_epoch_rejected_without_events() {
     assert_eq!(err.code, ErrorCode::StaleEpoch);
     assert!(err.message.contains("S-99"));
     assert_eq!(
-        code(k.record_receipt(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
+        code(k.record_executed(&t1, receipt("t", Some(SHA), 0, false), WriteOpts::default())),
         ErrorCode::StaleEpoch
     );
     assert_eq!(all_events(&k).len(), before);
@@ -640,7 +640,7 @@ fn gated() -> (Kernel, Commitment, SessionToken) {
 fn gate_passes_and_verifies() {
     let (k, c, t) = gated();
     let r = k
-        .record_receipt(
+        .record_executed(
             &t,
             receipt("  cargo test ", Some(SHA), 0, false),
             WriteOpts::default(),
@@ -733,7 +733,7 @@ fn gate_rule2_receipt_from_earlier_shift_counts() {
 fn gate_rule3_sha_must_match_and_be_clean() {
     let (k, c, t) = gated();
     let other_sha = k
-        .record_receipt(
+        .record_executed(
             &t,
             receipt("cargo test", Some("fff"), 0, false),
             WriteOpts::default(),
@@ -744,7 +744,7 @@ fn gate_rule3_sha_must_match_and_be_clean() {
     assert_fails(&k, &c, &claim, "规则3");
 
     let no_sha = k
-        .record_receipt(
+        .record_executed(
             &t,
             receipt("cargo test", None, 0, false),
             WriteOpts::default(),
@@ -755,7 +755,7 @@ fn gate_rule3_sha_must_match_and_be_clean() {
     assert_fails(&k, &c, &claim, "规则3");
 
     let dirty = k
-        .record_receipt(
+        .record_executed(
             &t,
             receipt("cargo test", Some(SHA), 0, true),
             WriteOpts::default(),
@@ -1117,14 +1117,14 @@ fn idempotency_key_returns_first_result() {
         ErrorCode::InvalidInput
     );
     let r1 = k
-        .record_receipt(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
+        .record_executed(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
         .unwrap();
     let r2 = k
-        .record_receipt(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
+        .record_executed(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
         .unwrap();
     assert_eq!(r1, r2);
     assert_eq!(
-        code(k.record_receipt(&t, receipt("false", Some(SHA), 1, false), key("r-1"))),
+        code(k.record_executed(&t, receipt("false", Some(SHA), 1, false), key("r-1"))),
         ErrorCode::InvalidInput
     );
     let input = NewClaim {
@@ -1419,7 +1419,7 @@ fn commit_specs(k: &Kernel, goal: &str, specs: &[&str]) -> Commitment {
 }
 
 fn rec_with(k: &Kernel, t: &SessionToken, r: NewReceipt) -> Id {
-    k.record_receipt(t, r, WriteOpts::default()).unwrap().id
+    k.record_executed(t, r, WriteOpts::default()).unwrap().id
 }
 
 fn claim_base(k: &Kernel, t: &SessionToken, c: &str, base: Option<&str>, rs: &[&Id]) -> Claim {
@@ -1467,10 +1467,58 @@ fn json_verdict_passes_only_when_comparison_holds() {
     assert!(cl.gate.passed, "{:?}", cl.gate.failures);
 }
 
+/// 脚本化的受信执行器：`run` 返回预设结果；项目 `/proj` 里只有 BASE → SHA 这条祖先关系。
+#[derive(Default)]
+struct FakeExec {
+    next: std::sync::Mutex<Option<ExecOutcome>>,
+}
+
+impl Executor for FakeExec {
+    fn run(&self, _cmd: &str, _cwd: &Path, _io: ExecIo) -> Result<ExecOutcome> {
+        Ok(self.next.lock().unwrap().take().expect("没有预设执行结果"))
+    }
+    fn is_ancestor(
+        &self,
+        repo: &Path,
+        base: &str,
+        head: &str,
+    ) -> std::result::Result<bool, String> {
+        if repo != Path::new(PROJ) {
+            return Err(format!("{} 不是项目仓库", repo.display()));
+        }
+        let known = [BASE, SHA, OTHER_REPO_SHA_IN_PROJ];
+        for c in [base, head] {
+            if !known.contains(&c) {
+                return Err(format!("提交 {c} 不在项目仓库里"));
+            }
+        }
+        Ok((base, head) == (BASE, SHA) || base == head)
+    }
+}
+
+const PROJ: &str = "/proj";
+/// 项目仓库里存在、但不是 SHA 祖先的提交（例如另一条分支）。
+const OTHER_REPO_SHA_IN_PROJ: &str = "side999";
+
+fn setup_exec() -> (Kernel, Arc<FakeExec>) {
+    let exec = Arc::new(FakeExec::default());
+    let k = Kernel::in_memory(config(), FakeClock::new())
+        .unwrap()
+        .with_executor(exec.clone());
+    (k, exec)
+}
+
+fn goal_in_proj(k: &Kernel) -> Goal {
+    let mut ng = new_goal("目标");
+    ng.project = Some(PROJ.into());
+    k.create_goal(&Actor::Principal, ng, WriteOpts::default())
+        .unwrap()
+}
+
 #[test]
 fn fails_on_base_requires_red_on_base_and_green_on_head() {
-    let (k, _) = setup();
-    let g = goal(&k);
+    let (k, _) = setup_exec();
+    let g = goal_in_proj(&k);
     let c = commit_specs(&k, &g.id, &["[fails_on_base] cargo test -p x"]);
     let (_, t) = join(&k, &c.id);
     let green = rec(&k, &t, "cargo test -p x", 0);
@@ -1519,15 +1567,20 @@ fn reported_evidence_is_kept_but_cannot_satisfy_checks() {
         window: Some("2026-12-01..2026-12-17".into()),
         reported: true,
     });
-    let e = rec_with(&k, &t, ev.clone());
+    let e = k
+        .record_receipt(&t, ev.clone(), WriteOpts::default())
+        .unwrap()
+        .id;
     let got = k.receipts_of(&c.id).unwrap();
     assert_eq!(got[0].evidence.as_ref().unwrap().source, "metrics");
     let cl = claim_base(&k, &t, &c.id, None, &[&e]);
     assert!(!cl.gate.passed);
 
     // cadre 亲自执行的证据凭证可以满足检查
-    ev.evidence.as_mut().unwrap().reported = false;
-    let e2 = rec_with(&k, &t, ev.clone());
+    let e2 = k
+        .record_executed(&t, ev.clone(), WriteOpts::default())
+        .unwrap()
+        .id;
     assert!(claim_base(&k, &t, &c.id, None, &[&e2]).gate.passed);
 
     // 缺数据源被拒
@@ -1558,4 +1611,219 @@ fn old_ledger_payloads_without_new_fields_still_parse() {
     // 新字段为空时不写出，旧读者看到的 JSON 不变
     let v = serde_json::to_value(&ck).unwrap();
     assert!(v.get("fails_on_base").is_none());
+}
+
+// ------------------------------------------------------------------ 审计 001 回归
+
+// 第 10 项：反证基线必须是同一项目里声明 sha 的祖先。修复前这几种都能过闸。
+#[test]
+fn audit10_base_must_be_ancestor_in_project() {
+    let (k, _) = setup_exec();
+    let g = goal_in_proj(&k);
+    let c = commit_specs(&k, &g.id, &["[fails_on_base] test -f ok.txt"]);
+    let (_, t) = join(&k, &c.id);
+    let green = rec(&k, &t, "test -f ok.txt", 0);
+    // 另一个仓库里跑失败，拿那边的 HEAD 当基线
+    for bogus in ["elsewhere1", OTHER_REPO_SHA_IN_PROJ] {
+        let red = rec_with(&k, &t, receipt("test -f ok.txt", Some(bogus), 1, false));
+        let cl = claim_base(&k, &t, &c.id, Some(bogus), &[&green, &red]);
+        assert!(!cl.gate.passed, "基线 {bogus} 不该被接受");
+        assert!(
+            cl.gate.failures.iter().any(|f| f.contains("规则6")),
+            "{:?}",
+            cl.gate.failures
+        );
+    }
+    // 目标没有登记项目：无法核对，拒绝
+    let g2 = goal(&k);
+    let c2 = commit_specs(&k, &g2.id, &["[fails_on_base] test -f ok.txt"]);
+    let (_, t2) = join(&k, &c2.id);
+    let green2 = rec(&k, &t2, "test -f ok.txt", 0);
+    let red2 = rec_with(&k, &t2, receipt("test -f ok.txt", Some(BASE), 1, true));
+    let cl = claim_base(&k, &t2, &c2.id, Some(BASE), &[&green2, &red2]);
+    assert!(!cl.gate.passed);
+    assert!(cl.gate.failures.iter().any(|f| f.contains("没有登记项目")));
+}
+
+// 第 10 项：--base 只豁免匹配反证检查的凭证；普通检查不能借 --base 跳过脏凭证校验。
+#[test]
+fn audit10_base_does_not_exempt_unrelated_receipts() {
+    let (k, _) = setup_exec();
+    let g = goal_in_proj(&k);
+    let c = commit_specs(&k, &g.id, &["cargo test"]);
+    let (_, t) = join(&k, &c.id);
+    let green = rec(&k, &t, "cargo test", 0);
+    let stale = rec_with(&k, &t, receipt("rm -rf x", Some(BASE), 0, true));
+    let cl = claim_base(&k, &t, &c.id, None, &[&green, &stale]);
+    assert!(!cl.gate.passed);
+    let cl = claim_base(&k, &t, &c.id, Some(BASE), &[&green, &stale]);
+    assert!(!cl.gate.passed, "补 --base 不该让脏的无关凭证过闸");
+    assert!(cl.gate.failures.iter().any(|f| f.contains("规则3")));
+
+    // 有反证检查时，命令不一致的基线凭证也不豁免
+    let c = commit_specs(&k, &g.id, &["[fails_on_base] cargo test -p x"]);
+    let (_, t) = join(&k, &c.id);
+    let green = rec(&k, &t, "cargo test -p x", 0);
+    let red = rec_with(&k, &t, receipt("cargo test -p x", Some(BASE), 1, true));
+    let other = rec_with(&k, &t, receipt("echo hi", Some(BASE), 0, true));
+    let cl = claim_base(&k, &t, &c.id, Some(BASE), &[&green, &red, &other]);
+    assert!(!cl.gate.passed);
+    let cl = claim_base(&k, &t, &c.id, Some(BASE), &[&green, &red]);
+    assert!(cl.gate.passed, "{:?}", cl.gate.failures);
+}
+
+// 第 11 项：Rust API 直接构造的凭证不能冒充执行证明。修复前这张凭证能过闸。
+#[test]
+fn audit11_reported_receipts_cannot_satisfy_checks() {
+    let (k, exec) = setup_exec();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["false"]);
+    let (_, t) = join(&k, &c.id);
+    // 冒充：命令 false，自填退出码 0；也试着把证据标成"亲自执行"
+    let forged = k
+        .record_receipt(
+            &t,
+            receipt("false", Some(SHA), 0, false),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert!(!forged.executed);
+    let mut ev = receipt("false", Some(SHA), 0, false);
+    ev.evidence = Some(Evidence {
+        source: "src".into(),
+        window: None,
+        reported: false,
+    });
+    let forged_ev = k.record_receipt(&t, ev, WriteOpts::default()).unwrap();
+    assert!(forged_ev.evidence.as_ref().unwrap().reported);
+    for r in [&forged.id, &forged_ev.id] {
+        let cl = claim_base(&k, &t, &c.id, None, &[r]);
+        assert!(!cl.gate.passed, "上报凭证 {r} 不该过闸");
+    }
+    let cl = claim_base(&k, &t, &c.id, None, &[&forged.id]);
+    assert!(
+        cl.gate.failures.iter().any(|f| f.contains("执行来源")),
+        "{:?}",
+        cl.gate.failures
+    );
+
+    // 没有检查的承诺（规则 5）也不收上报凭证
+    let c5 = commit_specs(&k, &g.id, &[]);
+    let (_, t5) = join(&k, &c5.id);
+    let f5 = k
+        .record_receipt(&t5, receipt("x", Some(SHA), 0, false), WriteOpts::default())
+        .unwrap();
+    assert!(!claim_base(&k, &t5, &c5.id, None, &[&f5.id]).gate.passed);
+
+    // 受信执行路径：执行器给出的结果才算执行证明
+    *exec.next.lock().unwrap() = Some(ExecOutcome {
+        sha: Some(SHA.into()),
+        dirty: false,
+        exit_code: 0,
+        output_hash: "h".into(),
+        output_tail: String::new(),
+        stdout_json: None,
+    });
+    let r = k
+        .execute(
+            &t,
+            ExecRequest {
+                cmd: "false".into(),
+                cwd: "/tmp".into(),
+                evidence: None,
+            },
+            ExecIo::discard(),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert!(r.executed);
+    assert!(claim_base(&k, &t, &c.id, None, &[&r.id]).gate.passed);
+}
+
+// 第 11 项：真实执行器记下的是命令真实的退出码和输出。
+#[test]
+fn audit11_process_executor_records_real_result() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["false"]);
+    let (_, t) = join(&k, &c.id);
+    let dir = tempfile::tempdir().unwrap();
+    let req = |cmd: &str| ExecRequest {
+        cmd: cmd.into(),
+        cwd: dir.path().into(),
+        evidence: None,
+    };
+    let r = k
+        .execute(&t, req("false"), ExecIo::discard(), WriteOpts::default())
+        .unwrap();
+    assert!(r.executed);
+    assert_ne!(r.exit_code, 0);
+    let r = k
+        .execute(&t, req("echo 90"), ExecIo::discard(), WriteOpts::default())
+        .unwrap();
+    // 低项：根标量也是 JSON
+    assert_eq!(r.stdout_json, Some(serde_json::json!(90)));
+    let r = k
+        .execute(
+            &t,
+            req("echo null"),
+            ExecIo::discard(),
+            WriteOpts::default(),
+        )
+        .unwrap();
+    assert_eq!(r.stdout_json, Some(serde_json::Value::Null));
+    // 不在 git 仓库里：没有 sha
+    assert!(r.sha.is_none());
+}
+
+// 低项：JSON null 与"没有采集"在账本里可区分，重读后不变。
+#[test]
+fn audit_low_null_stdout_survives_roundtrip() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    let c = commit_specs(&k, &g.id, &["[json $ == null] t"]);
+    let (_, t) = join(&k, &c.id);
+    let mut r = receipt("t", Some(SHA), 0, false);
+    r.stdout_json = Some(serde_json::Value::Null);
+    let id = rec_with(&k, &t, r);
+    let got = k.receipts_of(&c.id).unwrap();
+    assert_eq!(got[0].stdout_json, Some(serde_json::Value::Null));
+    assert!(claim_base(&k, &t, &c.id, None, &[&id]).gate.passed);
+    k.rebuild_projections().unwrap();
+    assert_eq!(
+        k.receipts_of(&c.id).unwrap()[0].stdout_json,
+        Some(serde_json::Value::Null)
+    );
+    k.verify_chain().unwrap();
+}
+
+// 第 10 项：真实 git 仓库里的祖先核对。
+#[test]
+fn audit10_process_executor_checks_ancestry() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let git = |d: &Path, args: &[&str]| -> String {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    for (d, m) in [(dir.path(), "a"), (other.path(), "foreign")] {
+        git(d, &["init", "-q"]);
+        git(d, &["commit", "-q", "--allow-empty", "-m", m]);
+    }
+    let a = git(dir.path(), &["rev-parse", "HEAD"]);
+    git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "b"]);
+    let b = git(dir.path(), &["rev-parse", "HEAD"]);
+    let foreign = git(other.path(), &["rev-parse", "HEAD"]);
+    let ex = ProcessExecutor;
+    assert_eq!(ex.is_ancestor(dir.path(), &a, &b), Ok(true));
+    assert_eq!(ex.is_ancestor(dir.path(), &b, &a), Ok(false));
+    assert!(ex.is_ancestor(dir.path(), &foreign, &b).is_err());
+    assert!(ex.is_ancestor(dir.path(), "--help", &b).is_err());
 }

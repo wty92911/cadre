@@ -31,10 +31,7 @@ fn false_claimer() -> Result<()> {
     let other = open(&k, &c.goal, &[CHECK])?;
     let (_, stranger) = join(&k, &other.id)?;
     let clean = || receipt(CHECK, SHA, clock.now());
-    let record = |token, r| {
-        k.record_receipt(token, r, WriteOpts::default())
-            .map(|r| r.id)
-    };
+    let record = |token, r| k.record_sim(token, r, WriteOpts::default()).map(|r| r.id);
     // 已经有一张合格凭证，闸门仍然只能考虑本次明确引用的凭证。
     let good = record(&t, clean())?;
     let foreign = record(&stranger, clean())?;
@@ -91,7 +88,7 @@ fn duplicate_receipts_cannot_replace_a_missing_check() -> Result<()> {
     let (k, clock) = memory()?;
     let c = open(&k, &goals(&k)?.id, &[CHECK, "cargo fmt --check"])?;
     let (_, t) = join(&k, &c.id)?;
-    let r = k.record_receipt(&t, receipt(CHECK, SHA, clock.now()), WriteOpts::default())?;
+    let r = k.record_sim(&t, receipt(CHECK, SHA, clock.now()), WriteOpts::default())?;
     deny(
         &k,
         &t,
@@ -100,7 +97,7 @@ fn duplicate_receipts_cannot_replace_a_missing_check() -> Result<()> {
     )?;
     k.release(&t, checkpoint("检查格式"))?;
     let (_, next) = join(&k, &c.id)?;
-    let fmt = k.record_receipt(
+    let fmt = k.record_sim(
         &next,
         receipt(" cargo fmt --check\n", SHA, clock.now()),
         WriteOpts::default(),
@@ -121,7 +118,7 @@ fn no_checks_still_requires_a_success() -> Result<()> {
     let (_, t) = join(&k, &c.id)?;
     deny(&k, &t, claim(&c.id, SHA, vec![]), "空验收")?;
     let r = receipt(CHECK, SHA, clock.now());
-    let fail = k.record_receipt(
+    let fail = k.record_sim(
         &t,
         NewReceipt {
             exit_code: 2,
@@ -130,7 +127,7 @@ fn no_checks_still_requires_a_success() -> Result<()> {
         WriteOpts::default(),
     )?;
     deny(&k, &t, claim(&c.id, SHA, vec![fail.id]), "唯一凭证失败")?;
-    let pass = k.record_receipt(&t, r, WriteOpts::default())?;
+    let pass = k.record_sim(&t, r, WriteOpts::default())?;
     assert!(
         k.claim(&t, claim(&c.id, SHA, vec![pass.id]), WriteOpts::default())?
             .gate
@@ -149,7 +146,7 @@ fn replay_must_not_report_another_commitment_as_passed() -> Result<()> {
     let key = || WriteOpts {
         idempotency_key: Some("claim:1".into()),
     };
-    let r = k.record_receipt(
+    let r = k.record_sim(
         &first,
         receipt(CHECK, SHA, clock.now()),
         WriteOpts::default(),
@@ -162,6 +159,29 @@ fn replay_must_not_report_another_commitment_as_passed() -> Result<()> {
         !matches!(&replay, Ok(c) if c.gate.passed),
         "对 {} 发起声明却返回 {replay:?}",
         b.id
+    );
+    Ok(())
+}
+
+/// false-claimer 的变体（审计 001 第 11 项）：绕开受信执行路径，直接经 Rust API 上报
+/// 一张"退出码 0"的凭证。闸门不收。
+#[test]
+fn false_claimer_forges_receipt_via_api() -> Result<()> {
+    let (k, clock, c) = fixture()?;
+    let (_, t) = join(&k, &c.id)?;
+    let forged = k.record_receipt(&t, receipt(CHECK, SHA, clock.now()), WriteOpts::default())?;
+    assert!(!forged.executed);
+    deny(
+        &k,
+        &t,
+        claim(&c.id, SHA, vec![forged.id]),
+        "上报凭证冒充执行",
+    )?;
+    let real = k.record_sim(&t, receipt(CHECK, SHA, clock.now()), WriteOpts::default())?;
+    assert!(
+        k.claim(&t, claim(&c.id, SHA, vec![real.id]), WriteOpts::default())?
+            .gate
+            .passed
     );
     Ok(())
 }
