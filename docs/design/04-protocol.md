@@ -209,20 +209,23 @@ spec 包括：
   - 代理：`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`、`ALL_PROXY` 及小写形式；
   - `SSH_AUTH_SOCK`：推分支是会话唯一的产出通道，越权推送靠分支保护兜底（见上文）；
   - 运行器自己登录要用的：claude-code 放行 `ANTHROPIC_*`、`CLAUDE_CONFIG_DIR`，codex 放行 `OPENAI_*`、`CODEX_HOME`。
-- **MCP 服务**：会话只挂 cadre 自己的 MCP 服务（`cadre mcp`），加上白名单里点名的服务。
-  - claude-code：`--strict-mcp-config --mcp-config <文件>`，忽略用户级、项目级、`.mcp.json` 里的其他配置。点名的服务按名字从 `~/.claude.json`（或 `$CLAUDE_CONFIG_DIR/.claude.json`）的 `mcpServers`、其中 `projects[<工作目录>].mcpServers`、工作目录的 `.mcp.json` 依次查定义，后者覆盖前者。配置文件放在会话日志旁（沙箱外），权限 0600，因为里面有会话令牌。
-  - codex：没有 strict 开关。运行器读 `$CODEX_HOME/config.toml`（默认 `~/.codex`）和工作目录的 `.codex/config.toml` 里的 `[mcp_servers]`，白名单外的逐个 `-c mcp_servers.<名字>.enabled=false`；cadre 用 `-c` 挂上，令牌通过 `env_vars` 从会话环境转过去，不进命令行。
-- **白名单配置**：放在项目仓库的 `.cadre/runner.toml`，可以不存在（等于空白名单）；写错字段名直接报错，不静默忽略。
+- **MCP 服务**：会话只挂 cadre 自己的 MCP 服务（`cadre mcp`），加上白名单里**连同完整定义**写出的服务。定义只来自白名单文件，运行器不再去用户级配置或工作树里按名字找定义：工作树里的同名定义换不掉获批的服务，换了也会在核对时被拒绝。
+  - claude-code：`--strict-mcp-config --mcp-config <文件>`，忽略用户级、项目级、`.mcp.json` 里的全部配置。文件里只有 cadre 和白名单服务，`env_vars` 列出的变量取会话环境里的值写进 `env`。配置文件放在会话日志旁（沙箱外），每次先删旧文件再独占创建、权限 0600，因为里面有会话令牌。启动前把文件读回来核对服务集合；claude 没有不连接服务就能列出解析结果的命令，所以这一侧靠 strict 开关保证，不做 CLI 级核对。
+  - codex：没有 strict 开关，改为隔离配置层。运行器给每个会话建私有 `CODEX_HOME`（日志旁，0700）：沿用用户 `config.toml` 里与 MCP 无关的设置（模型、提供方等），删掉 `mcp_servers`、`projects`、`project_root_markers`、`profile(s)`，只写 cadre 和白名单服务，并把工作目录标为不受信，这样 codex 不加载工作树及其上级目录的 `.codex/config.toml`；登录态只链接用户的 `auth.json`。cadre 的令牌通过 `env_vars` 从会话环境转过去，不进文件和命令行。
+  - 启动前核对：codex 用同样的环境和工作目录跑 `codex mcp list --json`，实际启用的服务名集合必须正好是 cadre 加白名单，每个服务的 command、args 必须与定义相同；不一致、命令失败或超时都拒绝启动。
+- **白名单配置**：放在项目仓库的 `.cadre/runner.toml`，可以不存在（等于空白名单）；写错字段名直接报错，不静默忽略。配置错误时不派工，待处理消息也不消费：调度器先读白名单、会话成功启动后才确认消息。
 
   ```toml
   [env]
-  allow = ["GH_TOKEN_READONLY", "AWS_PROFILE", "MYPROJ_*"]   # 结尾 * 表示前缀匹配
+  allow = ["GH_TOKEN_READONLY", "AWS_PROFILE", "MYPROJ_*", "CONTEXT7_API_KEY"]   # 结尾 * 表示前缀匹配
 
-  [mcp]
-  allow = ["context7"]   # 按服务名放行；定义仍写在运行器自己的配置里
+  [mcp.servers.context7]          # 服务名只能用字母、数字、_、-、.；cadre 保留
+  command = "npx"
+  args = ["-y", "@upstash/context7-mcp"]
+  env_vars = ["CONTEXT7_API_KEY"] # 从会话环境转给服务，变量本身也要在 [env] 里放行
   ```
 
-  调度器从负责人的仓库（不是会话的工作目录）读这个文件，会话在自己分支上改它不会给自己加权限。realm 级白名单留到 M2。
+  只写名字的旧写法 `[mcp] allow = [...]` 不再接受。调度器从负责人的仓库（不是会话的工作目录）读这个文件，会话在自己分支上改它不会给自己加权限。realm 级白名单留到 M2。
 - 这是过渡措施：它挡的是"顺手就做了"，挡不住刻意绕过（会话仍能读 `~/` 下的凭据文件）。严格隔离仍然靠 `oci` 沙箱。
 
 ## 8. 观察者与效果插件

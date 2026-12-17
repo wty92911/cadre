@@ -125,9 +125,26 @@ impl Builtin {
         }
     }
 
-    fn session_env(self, spec: &SessionSpec) -> BTreeMap<String, String> {
+    /// 白名单过滤后的环境，还没换成会话私有的运行器配置目录。
+    fn base_env(self, spec: &SessionSpec) -> BTreeMap<String, String> {
         spec.allow
             .session_env(self.runner_env(), env::vars(), &spec.env)
+    }
+
+    fn session_env(self, spec: &SessionSpec) -> BTreeMap<String, String> {
+        let mut env = self.base_env(spec);
+        if matches!(self, Self::Codex) {
+            env.insert(
+                "CODEX_HOME".into(),
+                Self::codex_home_path(spec).to_string_lossy().into_owned(),
+            );
+        }
+        env
+    }
+
+    /// codex 的会话私有配置目录，放在日志旁（沙箱外），隔离用户级和项目级的配置层。
+    fn codex_home_path(spec: &SessionSpec) -> PathBuf {
+        spec.log_path.with_extension("codex-home")
     }
 
     /// claude-code 的 MCP 配置文件放在日志旁边（沙箱外），里面有会话令牌，只给本人读。
@@ -162,11 +179,6 @@ impl Builtin {
                     "--json",
                     "--dangerously-bypass-approvals-and-sandbox",
                 ]);
-                cmd.args(allow::codex_mcp_args(
-                    &spec.allow,
-                    &session_env,
-                    &spec.workdir,
-                ));
                 if let Some(model) = &spec.model {
                     cmd.args(["-m", model]);
                 }
@@ -184,23 +196,108 @@ impl Builtin {
         Ok(cmd)
     }
 
-    fn write_mcp_config(self, spec: &SessionSpec) -> anyhow::Result<()> {
-        if !matches!(self, Self::Claude) {
-            return Ok(());
+    /// 写好运行器的 MCP 配置，并用运行器自己能给出的解析结果核对服务集合；不一致就拒绝启动。
+    fn prepare_mcp(self, spec: &SessionSpec) -> anyhow::Result<()> {
+        match self {
+            Self::Claude => self.write_mcp_config(spec),
+            Self::Codex => {
+                self.write_codex_home(spec)?;
+                self.check_codex(spec)
+            }
+            Self::Script => Ok(()),
         }
-        let config = allow::claude_mcp_config(&spec.allow, &self.session_env(spec), &spec.workdir);
+    }
+
+    fn write_mcp_config(self, spec: &SessionSpec) -> anyhow::Result<()> {
+        let config = allow::claude_mcp_config(&spec.allow, &self.session_env(spec));
         let path = Self::mcp_config_path(spec);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        write_private(&path, &serde_json::to_vec_pretty(&config)?)
+            .with_context(|| format!("写 MCP 配置 {} 失败", path.display()))?;
+        allow::check_claude_config(&spec.allow, &path)
+    }
+
+    fn write_codex_home(self, spec: &SessionSpec) -> anyhow::Result<()> {
+        let base = self.base_env(spec);
+        let user_home = allow::user_codex_home(&base);
+        let env = self.session_env(spec);
+        let config = allow::codex_config(&spec.allow, &env, user_home.as_deref(), &spec.workdir)?;
+        let home = Self::codex_home_path(spec);
+        remove_stale(&home)?;
+        let mut dir = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            use std::os::unix::fs::DirBuilderExt;
+            dir.mode(0o700);
         }
-        serde_json::to_writer_pretty(opts.open(&path)?, &config)
-            .with_context(|| format!("写 MCP 配置 {} 失败", path.display()))?;
+        dir.create(&home)
+            .with_context(|| format!("建 codex 配置目录 {} 失败", home.display()))?;
+        write_private(&home.join("config.toml"), config.to_string().as_bytes())?;
+        // 登录态沿用用户的：只链接 auth.json，不带其他配置。
+        #[cfg(unix)]
+        if let Some(auth) = user_home
+            .map(|h| h.join("auth.json"))
+            .filter(|a| a.is_file())
+        {
+            std::os::unix::fs::symlink(auth, home.join("auth.json"))?;
+        }
         Ok(())
     }
+
+    fn check_codex(self, spec: &SessionSpec) -> anyhow::Result<()> {
+        let env = self.session_env(spec);
+        let mut child = Command::new(self.program())
+            .args(["mcp", "list", "--json"])
+            .env_clear()
+            .envs(&env)
+            .current_dir(&spec.workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("启动 codex mcp list 失败，无法核对 MCP 服务")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!("codex mcp list 超时，无法核对 MCP 服务，拒绝启动");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let out = child.wait_with_output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "codex mcp list 失败（{}），拒绝启动：{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        allow::check_codex_listing(&spec.allow, &env, &out.stdout)
+    }
+}
+
+/// 删掉同名的旧文件、旧目录或符号链接（不跟随链接）。
+fn remove_stale(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 先清掉旧文件，再独占创建、权限 0600 地写入（里面可能有令牌）。
+fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    use std::io::Write;
+    remove_stale(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(bytes)?;
+    Ok(())
 }
 
 impl Runner for Builtin {
@@ -241,7 +338,7 @@ impl Runner for Builtin {
         if let Some(parent) = spec.log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        self.write_mcp_config(spec)?;
+        self.prepare_mcp(spec)?;
         let log = File::create(&spec.log_path)?;
         #[cfg(unix)]
         {

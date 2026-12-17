@@ -400,22 +400,32 @@ impl DispatchState {
                 session: Some(session.id.clone()),
             },
         )?;
-        self.kernel.consume_messages(&token, &packet.message_ids)?;
+        // 白名单从负责人的仓库读，不从会话分支读：会话改不了自己的白名单。
+        // 先读白名单、成功启动，再确认消息：配置错误或启动失败都不能把待处理消息消费掉。
+        let allow = crate::Allowlist::load(repo)?;
         let mut env = self.env.clone();
-        env.insert("CADRE_SESSION_TOKEN".into(), token.0);
         env.insert(
             "CADRE_SHIFT_DEADLINE".into(),
             shift_deadline(SystemClock.now(), self.config.shift_max).to_string(),
         );
-        self.runner.start(&SessionSpec {
+        let consume_token = SessionToken(token.0.clone());
+        env.insert("CADRE_SESSION_TOKEN".into(), token.0);
+        let mut process = self.runner.start(&SessionSpec {
             workdir: sandbox.workdir.clone(),
             model: self.config.model.clone(),
             prompt: prompt(&packet.markdown, self.config.shift_max),
             env,
-            // 白名单从负责人的仓库读，不从会话分支读：会话改不了自己的白名单。
-            allow: crate::Allowlist::load(repo)?,
+            allow,
             log_path: self.config.work_root.join(format!("{}.log", session.id)),
-        })
+        })?;
+        if let Err(e) = self
+            .kernel
+            .consume_messages(&consume_token, &packet.message_ids)
+        {
+            let _ = process.kill();
+            return Err(e.into());
+        }
+        Ok(process)
     }
 }
 
