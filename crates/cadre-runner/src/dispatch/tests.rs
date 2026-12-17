@@ -651,3 +651,30 @@ fn recovery_leaves_foreign_worktrees_alone() -> Result<()> {
     assert!(logs.iter().any(|l| l.contains("不动它")), "{logs:?}");
     Ok(())
 }
+
+/// 审计 001 第 12 项：白名单写错时不能派工，也不能把待处理消息消费掉。
+#[test]
+fn bad_allowlist_keeps_pending_messages() -> Result<()> {
+    let project = Project::new();
+    let (mut state, commitment) = fixture(&project, "exit 0")?;
+    std::fs::create_dir_all(project.repo.join(".cadre"))?;
+    std::fs::write(
+        project.repo.join(crate::allow::CONFIG_PATH),
+        "[env]\nalow = []\n",
+    )?;
+    state.kernel.send_message(
+        &Actor::Principal,
+        NewMessage {
+            to: commitment.id.clone(),
+            kind: MessageKind::Actionable,
+            body: "别丢".into(),
+            taint: Taint::Trusted,
+        },
+        Default::default(),
+    )?;
+    let logs = run_once(&mut state)?;
+    assert!(state.shifts.is_empty(), "{logs:?}");
+    assert!(logs.iter().any(|l| l.contains("格式不对")), "{logs:?}");
+    assert_eq!(state.kernel.pending_messages(&commitment.id)?.len(), 1);
+    Ok(())
+}

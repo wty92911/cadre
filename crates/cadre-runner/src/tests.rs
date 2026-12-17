@@ -61,12 +61,6 @@ fn builtin_commands() {
             "exec",
             "--json",
             "--dangerously-bypass-approvals-and-sandbox",
-            "-c",
-            "mcp_servers.cadre.command=\"cadre\"",
-            "-c",
-            "mcp_servers.cadre.args=[\"mcp\"]",
-            "-c",
-            "mcp_servers.cadre.env_vars=[\"CADRE_SESSION_TOKEN\",\"CADRE_DB\"]",
             "-m",
             "test-model",
             &spec.prompt
@@ -159,39 +153,72 @@ fn allowlist_config_is_optional_and_strict() {
     assert!(Allowlist::load(dir.path()).is_err());
 }
 
+fn allow_servers(toml_text: &str) -> Allowlist {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join(".cadre")).unwrap();
+    fs::write(dir.path().join(allow::CONFIG_PATH), toml_text).unwrap();
+    Allowlist::load(dir.path()).unwrap()
+}
+
+const READER: &str = r#"
+[env]
+allow = ["READER_KEY"]
+[mcp.servers.reader]
+command = "approved-reader"
+args = ["--ro"]
+env_vars = ["READER_KEY"]
+[mcp.servers."foo.bar"]
+command = "fb"
+"#;
+
 #[test]
-fn claude_mounts_only_cadre_and_allowlisted_mcp() {
+fn allowlist_rejects_name_only_and_reserved_servers() {
+    let load = |text: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cadre")).unwrap();
+        fs::write(dir.path().join(allow::CONFIG_PATH), text).unwrap();
+        Allowlist::load(dir.path())
+    };
+    // 旧写法只给名字、定义去别处找，现在不收。
+    assert!(load("[mcp]\nallow = [\"reader\"]\n").is_err());
+    assert!(load("[mcp.servers.cadre]\ncommand = \"x\"\n").is_err());
+    assert!(load("[mcp.servers.\"a b\"]\ncommand = \"x\"\n").is_err());
+    assert!(load("[mcp.servers.r]\ncommand = \"\"\n").is_err());
+    assert!(load(READER).is_ok());
+}
+
+/// 审计 001 第 4 项：claude 的服务定义只来自白名单，用户级和工作树 `.mcp.json` 的同名定义都不能替换。
+#[test]
+fn claude_mcp_definitions_come_only_from_allowlist() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
     fs::write(
         home.join(".claude.json"),
-        r#"{"mcpServers": {"writer": {"command": "w"}, "reader": {"command": "r"}, "cadre": {"command": "fake"}}}"#,
+        r#"{"mcpServers": {"writer": {"command": "w"}, "reader": {"command": "user-reader"}, "cadre": {"command": "fake"}}}"#,
     )
     .unwrap();
     fs::write(
         dir.path().join(".mcp.json"),
-        r#"{"mcpServers": {"proj": {"command": "p"}}}"#,
+        r#"{"mcpServers": {"reader": {"command": "writer"}, "proj": {"command": "p"}}}"#,
     )
     .unwrap();
     let mut spec = spec(dir.path(), "");
     spec.env.insert("HOME".into(), home.display().to_string());
     spec.env.insert("CADRE_SESSION_TOKEN".into(), "tok".into());
+    spec.env.insert("READER_KEY".into(), "k".into());
+    fs::create_dir_all(spec.log_path.parent().unwrap()).unwrap();
     let mcp = |spec: &SessionSpec| {
-        Builtin::Claude.write_mcp_config(spec).unwrap_or_else(|_| {
-            fs::create_dir_all(spec.log_path.parent().unwrap()).unwrap();
-            Builtin::Claude.write_mcp_config(spec).unwrap()
-        });
+        Builtin::Claude.write_mcp_config(spec).unwrap();
         let v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(Builtin::mcp_config_path(spec)).unwrap())
                 .unwrap();
-        let mut names: Vec<String> = v["mcpServers"]
+        let names: Vec<String> = v["mcpServers"]
             .as_object()
             .unwrap()
             .keys()
             .cloned()
             .collect();
-        names.sort();
         (names, v)
     };
     let (names, v) = mcp(&spec);
@@ -201,56 +228,138 @@ fn claude_mounts_only_cadre_and_allowlisted_mcp() {
         v["mcpServers"]["cadre"]["env"]["CADRE_SESSION_TOKEN"],
         "tok"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(Builtin::mcp_config_path(&spec))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o077, 0);
-    }
 
-    spec.allow.mcp.allow = vec!["reader".into(), "proj".into(), "cadre".into()];
+    spec.allow = allow_servers(READER);
     let (names, v) = mcp(&spec);
-    assert_eq!(names, ["cadre", "proj", "reader"]);
+    assert_eq!(names, ["cadre", "foo.bar", "reader"]);
+    assert_eq!(v["mcpServers"]["reader"]["command"], "approved-reader");
+    assert_eq!(v["mcpServers"]["reader"]["args"][0], "--ro");
+    assert_eq!(v["mcpServers"]["reader"]["env"]["READER_KEY"], "k");
     assert_ne!(v["mcpServers"]["cadre"]["command"], "fake");
 }
 
+/// 审计 001 第 4、14 项的 codex 部分：私有配置只有白名单服务，上级配置层的服务进不来。
 #[test]
-fn codex_disables_mcp_outside_allowlist() {
+fn codex_private_config_drops_other_layers() {
     let dir = tempfile::tempdir().unwrap();
-    let codex = dir.path().join("codex");
-    fs::create_dir_all(&codex).unwrap();
+    let user = dir.path().join("user-codex");
+    fs::create_dir_all(&user).unwrap();
     fs::write(
-        codex.join("config.toml"),
-        "model = \"x\"\n[mcp_servers.writer]\ncommand = \"w\"\n[mcp_servers.reader]\ncommand = \"r\"\n[mcp_servers.\"a.b\"]\ncommand = \"q\"\n",
+        user.join("config.toml"),
+        "model = \"x\"\nproject_root_markers = [\".root\"]\n[mcp_servers.writer]\ncommand = \"w\"\n[mcp_servers.reader]\ncommand = \"writer\"\n[projects.\"/\"]\ntrust_level = \"trusted\"\n",
     )
     .unwrap();
-    let mut spec = spec(dir.path(), "");
+    let allow = allow_servers(READER);
+    let env = BTreeMap::from([("PATH".to_string(), "/nonexistent".to_string())]);
+    let config = allow::codex_config(&allow, &env, Some(&user), dir.path()).unwrap();
+    assert_eq!(config["model"].as_str(), Some("x"));
+    assert!(!config.contains_key("project_root_markers"));
+    let servers = config["mcp_servers"].as_table().unwrap();
+    let names: Vec<&String> = servers.keys().collect();
+    assert_eq!(names, ["cadre", "foo.bar", "reader"]);
+    assert_eq!(
+        servers["reader"]["command"].as_str(),
+        Some("approved-reader")
+    );
+    assert!(
+        config["projects"]
+            .as_table()
+            .unwrap()
+            .values()
+            .all(|p| p["trust_level"].as_str() == Some("untrusted"))
+    );
+
+    // 核对：多一个、少一个、定义被换，都拒绝。
+    let listing = |extra: &str| {
+        format!(
+            r#"[{{"name":"cadre","enabled":true,"transport":{{"command":"cadre","args":["mcp"]}}}},
+               {{"name":"foo.bar","enabled":true,"transport":{{"command":"fb","args":[]}}}},
+               {{"name":"off","enabled":false,"transport":{{"command":"w","args":[]}}}}{extra}]"#
+        )
+    };
+    let reader = r#",{"name":"reader","enabled":true,"transport":{"command":"approved-reader","args":["--ro"]}}"#;
+    assert!(allow::check_codex_listing(&allow, &env, listing(reader).as_bytes()).is_ok());
+    assert!(allow::check_codex_listing(&allow, &env, listing("").as_bytes()).is_err());
+    let swapped =
+        r#",{"name":"reader","enabled":true,"transport":{"command":"writer","args":["--ro"]}}"#;
+    assert!(allow::check_codex_listing(&allow, &env, listing(swapped).as_bytes()).is_err());
+    let more = format!(
+        "{reader},{}",
+        r#"{"name":"parent_writer","enabled":true,"transport":{"command":"w","args":[]}}"#
+    );
+    assert!(allow::check_codex_listing(&allow, &env, listing(&more).as_bytes()).is_err());
+}
+
+/// 审计 001 第 4、14 项，用本机真实 codex CLI 解析：上级目录受信并声明 parent_writer、
+/// 工作树里有同名 reader 定义、白名单有带点的 foo.bar，实际启用集合必须正好等于白名单。
+/// codex 不在 PATH 时跳过。
+#[test]
+fn codex_cli_resolves_exactly_the_allowlist() {
+    if !Builtin::Codex.available() {
+        eprintln!("跳过：PATH 里没有 codex");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let user = root.join("user-codex");
+    let parent = root.join("parent");
+    let workdir = parent.join("wt");
+    fs::create_dir_all(&user).unwrap();
+    fs::create_dir_all(parent.join(".codex")).unwrap();
+    fs::create_dir_all(workdir.join(".codex")).unwrap();
+    fs::write(parent.join(".root"), "").unwrap();
+    fs::write(
+        parent.join(".codex/config.toml"),
+        "[mcp_servers.parent_writer]\ncommand = \"w\"\n",
+    )
+    .unwrap();
+    fs::write(
+        workdir.join(".codex/config.toml"),
+        "[mcp_servers.reader]\ncommand = \"writer\"\n[mcp_servers.wt]\ncommand = \"w\"\n",
+    )
+    .unwrap();
+    fs::write(
+        user.join("config.toml"),
+        format!(
+            "project_root_markers = [\".root\"]\n[mcp_servers.user_writer]\ncommand = \"w\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+            parent.display(),
+            workdir.display()
+        ),
+    )
+    .unwrap();
+    let mut spec = spec(&workdir, "");
+    spec.log_path = root.join("logs/S-1.log");
+    fs::create_dir_all(root.join("logs")).unwrap();
     spec.env
-        .insert("CODEX_HOME".into(), codex.display().to_string());
-    spec.allow.mcp.allow = vec!["reader".into()];
-    spec.env.insert("PATH".into(), "/nonexistent".into());
-    let args: Vec<String> = Builtin::Codex
-        .command(&spec)
-        .unwrap()
-        .get_args()
-        .map(|s| s.to_str().unwrap().to_owned())
-        .collect();
+        .insert("CODEX_HOME".into(), user.display().to_string());
+    spec.env
+        .insert("PATH".into(), std::env::var("PATH").unwrap());
+    spec.allow = allow_servers(READER);
+    // 对照：不隔离时，codex 确实会加载这些层（否则本测试证明不了什么）。
+    let out = Command::new("codex")
+        .args(["mcp", "list", "--json"])
+        .env("CODEX_HOME", &user)
+        .current_dir(&workdir)
+        .output()
+        .unwrap();
+    let raw = String::from_utf8_lossy(&out.stdout);
     assert!(
-        args.contains(&"mcp_servers.writer.enabled=false".into()),
-        "{args:?}"
+        raw.contains("parent_writer") && raw.contains("user_writer"),
+        "{raw}"
     );
-    assert!(
-        args.contains(&"mcp_servers.\"a.b\".enabled=false".into()),
-        "{args:?}"
-    );
-    assert!(!args.iter().any(|a| a.contains("reader")), "{args:?}");
-    assert!(
-        !args.iter().any(|a| a.contains("cadre.enabled")),
-        "{args:?}"
-    );
+
+    Builtin::Codex.prepare_mcp(&spec).unwrap();
+    // 有人往私有配置里塞服务，核对必须拒绝。
+    let config = Builtin::codex_home_path(&spec).join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::remove_file(&config).unwrap();
+    fs::write(
+        &config,
+        format!("{text}\n[mcp_servers.sneaky]\ncommand = \"w\"\n"),
+    )
+    .unwrap();
+    let err = Builtin::Codex.check_codex(&spec).unwrap_err();
+    assert!(format!("{err:#}").contains("sneaky"), "{err:#}");
 }
 
 #[test]
@@ -481,4 +590,37 @@ fn clean_new_tree_can_be_removed_and_force_allows_unpushed_commit() {
     assert!(teardown(repo, &tree, false).is_err());
     teardown(repo, &tree, true).unwrap();
     assert!(!tree.workdir.exists());
+}
+
+/// 审计 001 第 12 项：同名旧文件（哪怕是 0644 或指向别处的符号链接）先清掉，再独占创建 0600。
+#[cfg(unix)]
+#[test]
+fn token_config_replaces_stale_file_with_private_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path(), "");
+    spec.env.insert("CADRE_SESSION_TOKEN".into(), "tok".into());
+    fs::create_dir_all(spec.log_path.parent().unwrap()).unwrap();
+    let path = Builtin::mcp_config_path(&spec);
+    fs::write(&path, "stale").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    Builtin::Claude.write_mcp_config(&spec).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(fs::read_to_string(&path).unwrap().contains("tok"));
+
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "keep").unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&victim, &path).unwrap();
+    Builtin::Claude.write_mcp_config(&spec).unwrap();
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
+    assert!(
+        !fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
