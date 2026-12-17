@@ -25,7 +25,7 @@ use serde_json::json;
 
 use projection::{ClaimSubmitted, GateEvaluated, Ref, SessionEnded, SessionStarted};
 use query::{self as q, LeaseState, Scope};
-use store::{Draft, SqlExt, storage, to_value};
+use store::{Draft, Keyed, SqlExt, storage, to_value};
 
 /// 内核参数。默认值见 m0-spec。
 #[derive(Debug, Clone)]
@@ -262,9 +262,10 @@ impl Kernel {
         Ok(s)
     }
 
-    /// 幂等键已用过 → 返回第一次写入的对象 ID；键被别的写入用过 → INVALID_INPUT。
-    fn replayed_id(conn: &Connection, opts: &WriteOpts, kind: &str) -> Result<Option<Id>> {
-        let Some(key) = opts.idempotency_key.as_deref() else {
+    /// 幂等键已用过 → 返回第一次写入的对象 ID；键被别的写入、别的请求内容用过 → INVALID_INPUT。
+    /// 没有 `request_hash` 的旧事件（指纹机制之前写入）只比较种类。
+    fn replayed_id(conn: &Connection, idem: &Keyed, kind: &str) -> Result<Option<Id>> {
+        let Some(key) = idem.key.as_deref() else {
             return Ok(None);
         };
         let Some((k, payload)) = q::idempotent_event(conn, key)? else {
@@ -274,6 +275,14 @@ impl Kernel {
             return Err(invalid(
                 format!("幂等键 {key} 已经用于另一种写入（{k}）"),
                 "每个写操作用自己的幂等键，例如加上操作名前缀",
+            ));
+        }
+        if let Some(prev) = payload.get(store::REQUEST_HASH).and_then(|v| v.as_str())
+            && prev != idem.fp
+        {
+            return Err(invalid(
+                format!("幂等键 {key} 已经用于内容不同的请求"),
+                "同一个幂等键只能重试同一份请求；内容变了就换一个新键",
             ));
         }
         payload
@@ -287,7 +296,8 @@ impl Kernel {
 
     pub fn create_goal(&self, actor: &Actor, input: NewGoal, opts: WriteOpts) -> Result<Goal> {
         self.write(|cx| {
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::GOAL_CREATED)? {
+            let idem = Keyed::new(&opts, kinds::GOAL_CREATED, "", &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::GOAL_CREATED)? {
                 return q::goal(cx.conn, &id);
             }
             if blank(&input.title) {
@@ -308,8 +318,7 @@ impl Kernel {
                 created_at: cx.now,
             };
             cx.emit(
-                Draft::new(&goal.id, kinds::GOAL_CREATED, actor, to_value(&goal)?)
-                    .key(opts.idempotency_key),
+                Draft::new(&goal.id, kinds::GOAL_CREATED, actor, to_value(&goal)?).keyed(idem),
             )?;
             Ok(goal)
         })
@@ -348,10 +357,11 @@ impl Kernel {
             ));
         }
         self.write(|cx| {
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::COMMITMENT_OPENED)? {
+            let idem = Keyed::new(&opts, kinds::COMMITMENT_OPENED, "", &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::COMMITMENT_OPENED)? {
                 return q::commitment(cx.conn, &id);
             }
-            Self::create_commitment(cx, actor, None, input, opts.idempotency_key)
+            Self::create_commitment(cx, actor, None, input, idem)
         })
     }
 
@@ -360,7 +370,7 @@ impl Kernel {
         actor: &Actor,
         epoch: Option<u64>,
         input: NewCommitment,
-        key: Option<String>,
+        idem: Keyed,
     ) -> Result<Commitment> {
         let g = q::goal(cx.conn, &input.goal)?;
         if g.status != GoalStatus::Open {
@@ -391,7 +401,7 @@ impl Kernel {
         cx.emit(
             Draft::new(&c.id, kinds::COMMITMENT_OPENED, actor, to_value(&c)?)
                 .epoch(epoch)
-                .key(key),
+                .keyed(idem),
         )?;
         Ok(c)
     }
@@ -558,10 +568,11 @@ impl Kernel {
         opts: WriteOpts,
     ) -> Result<Message> {
         self.write(|cx| {
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::MESSAGE_SENT)? {
+            let idem = Keyed::new(&opts, kinds::MESSAGE_SENT, "", &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::MESSAGE_SENT)? {
                 return Self::message_by_id(cx.conn, &id);
             }
-            Self::create_message(cx, from, None, input, opts.idempotency_key)
+            Self::create_message(cx, from, None, input, idem)
         })
     }
 
@@ -574,7 +585,7 @@ impl Kernel {
         from: &Actor,
         epoch: Option<u64>,
         input: NewMessage,
-        key: Option<String>,
+        idem: Keyed,
     ) -> Result<Message> {
         q::scope(cx.conn, &input.to)?;
         if blank(&input.body) {
@@ -593,7 +604,7 @@ impl Kernel {
         cx.emit(
             Draft::new(&m.to, kinds::MESSAGE_SENT, from, to_value(&m)?)
                 .epoch(epoch)
-                .key(key)
+                .keyed(idem)
                 .taint(m.taint.clone()),
         )?;
         Ok(m)
@@ -654,7 +665,8 @@ impl Kernel {
     ) -> Result<Commitment> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::COMMITMENT_OPENED)? {
+            let idem = Keyed::new(&opts, kinds::COMMITMENT_OPENED, &s.scope, &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::COMMITMENT_OPENED)? {
                 return q::commitment(cx.conn, &id);
             }
             Self::fence(cx.conn, &s)?;
@@ -674,7 +686,7 @@ impl Kernel {
                 &session_actor(&s),
                 Some(s.epoch),
                 input,
-                opts.idempotency_key,
+                idem,
             )
         })
     }
@@ -688,12 +700,13 @@ impl Kernel {
     ) -> Result<Checkpoint> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::CHECKPOINT_WRITTEN)? {
+            let idem = Keyed::new(&opts, kinds::CHECKPOINT_WRITTEN, &s.scope, &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::CHECKPOINT_WRITTEN)? {
                 return q::find_checkpoint(cx.conn, &id)?
                     .ok_or_else(|| q::not_found("检查点", &id));
             }
             Self::fence(cx.conn, &s)?;
-            Self::write_checkpoint(cx, &s, input, opts.idempotency_key, true)
+            Self::write_checkpoint(cx, &s, input, idem, true)
         })
     }
 
@@ -701,7 +714,7 @@ impl Kernel {
         cx: &Ctx<'_>,
         s: &Session,
         input: NewCheckpoint,
-        key: Option<String>,
+        idem: Keyed,
         renew: bool,
     ) -> Result<Checkpoint> {
         if blank(&input.situation) {
@@ -736,7 +749,7 @@ impl Kernel {
         let ev = cx.emit(
             Draft::new(&s.scope, kinds::CHECKPOINT_WRITTEN, &actor, to_value(&cp)?)
                 .epoch(Some(s.epoch))
-                .key(key),
+                .keyed(idem),
         )?;
         if renew {
             let lease = Lease {
@@ -796,7 +809,8 @@ impl Kernel {
     ) -> Result<Receipt> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::RECEIPT_RECORDED)? {
+            let idem = Keyed::new(&opts, kinds::RECEIPT_RECORDED, &s.scope, &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::RECEIPT_RECORDED)? {
                 return q::find_receipt(cx.conn, &id)?.ok_or_else(|| q::not_found("凭证", &id));
             }
             Self::fence(cx.conn, &s)?;
@@ -828,7 +842,7 @@ impl Kernel {
                     to_value(&r)?,
                 )
                 .epoch(Some(s.epoch))
-                .key(opts.idempotency_key),
+                .keyed(idem),
             )?;
             Ok(r)
         })
@@ -838,7 +852,8 @@ impl Kernel {
     pub fn claim(&self, token: &SessionToken, input: NewClaim, opts: WriteOpts) -> Result<Claim> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::CLAIM_SUBMITTED)? {
+            let idem = Keyed::new(&opts, kinds::CLAIM_SUBMITTED, &s.scope, &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::CLAIM_SUBMITTED)? {
                 return q::claim(cx.conn, &id);
             }
             Self::fence(cx.conn, &s)?;
@@ -887,7 +902,7 @@ impl Kernel {
                     })?,
                 )
                 .epoch(Some(s.epoch))
-                .key(opts.idempotency_key),
+                .keyed(idem),
             )?;
             let passed = gate.passed;
             cx.emit(
@@ -928,7 +943,8 @@ impl Kernel {
     ) -> Result<Decision> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::DECISION_RECORDED)? {
+            let idem = Keyed::new(&opts, kinds::DECISION_RECORDED, &s.scope, &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::DECISION_RECORDED)? {
                 return q::find_decision(cx.conn, &id)?.ok_or_else(|| q::not_found("决定", &id));
             }
             Self::fence(cx.conn, &s)?;
@@ -958,7 +974,7 @@ impl Kernel {
             cx.emit(
                 Draft::new(&d.scope, kinds::DECISION_RECORDED, &d.by, to_value(&d)?)
                     .epoch(Some(s.epoch))
-                    .key(opts.idempotency_key),
+                    .keyed(idem),
             )?;
             Ok(d)
         })
@@ -972,17 +988,12 @@ impl Kernel {
     ) -> Result<Message> {
         self.write(|cx| {
             let s = Self::lookup_token(cx.conn, token)?;
-            if let Some(id) = Self::replayed_id(cx.conn, &opts, kinds::MESSAGE_SENT)? {
+            let idem = Keyed::new(&opts, kinds::MESSAGE_SENT, "", &input)?;
+            if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::MESSAGE_SENT)? {
                 return Self::message_by_id(cx.conn, &id);
             }
             Self::fence(cx.conn, &s)?;
-            Self::create_message(
-                cx,
-                &session_actor(&s),
-                Some(s.epoch),
-                input,
-                opts.idempotency_key,
-            )
+            Self::create_message(cx, &session_actor(&s), Some(s.epoch), input, idem)
         })
     }
 
@@ -1024,7 +1035,7 @@ impl Kernel {
     ) -> Result<Session> {
         self.write(|cx| {
             let s = Self::session_for_write(cx.conn, token)?;
-            Self::write_checkpoint(cx, &s, final_checkpoint, None, false)?;
+            Self::write_checkpoint(cx, &s, final_checkpoint, Keyed::none(), false)?;
             let actor = session_actor(&s);
             Self::release_lease_of(cx, &s, &actor)?;
             Self::emit_session_end(cx, &s, EndReason::Released, &actor, None)?;

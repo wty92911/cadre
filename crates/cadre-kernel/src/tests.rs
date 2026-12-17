@@ -1077,9 +1077,14 @@ fn idempotency_key_returns_first_result() {
         .unwrap();
     let n = all_events(&k).len();
     let g2 = k
-        .create_goal(&Actor::Principal, new_goal("不同的标题"), key("goal-1"))
+        .create_goal(&Actor::Principal, new_goal("一"), key("goal-1"))
         .unwrap();
     assert_eq!(g1, g2);
+    // 同一个 key 换了请求内容：拒绝，不写事件
+    assert_eq!(
+        code(k.create_goal(&Actor::Principal, new_goal("不同的标题"), key("goal-1"))),
+        ErrorCode::InvalidInput
+    );
     assert_eq!(all_events(&k).len(), n);
     assert_eq!(k.goals().unwrap().len(), 1);
 
@@ -1093,15 +1098,23 @@ fn idempotency_key_returns_first_result() {
 
     let (_, t) = join(&k, &c.id);
     let k1 = k.checkpoint(&t, cp("一"), key("cp-1")).unwrap();
-    let k2 = k.checkpoint(&t, cp("二"), key("cp-1")).unwrap();
+    let k2 = k.checkpoint(&t, cp("一"), key("cp-1")).unwrap();
     assert_eq!(k1, k2);
+    assert_eq!(
+        code(k.checkpoint(&t, cp("二"), key("cp-1"))),
+        ErrorCode::InvalidInput
+    );
     let r1 = k
         .record_receipt(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
         .unwrap();
     let r2 = k
-        .record_receipt(&t, receipt("false", Some(SHA), 1, false), key("r-1"))
+        .record_receipt(&t, receipt("true", Some(SHA), 0, false), key("r-1"))
         .unwrap();
     assert_eq!(r1, r2);
+    assert_eq!(
+        code(k.record_receipt(&t, receipt("false", Some(SHA), 1, false), key("r-1"))),
+        ErrorCode::InvalidInput
+    );
     let input = NewClaim {
         commitment: c.id.clone(),
         sha: SHA.into(),

@@ -180,6 +180,36 @@ fn new_ulid(now: Timestamp) -> Result<String> {
 
 // ------------------------------------------------------------------ 事件
 
+/// payload 里记录请求指纹的字段名。
+pub(crate) const REQUEST_HASH: &str = "request_hash";
+
+/// 一次写入的幂等键和请求指纹。同一个键必须对应同一份请求内容。
+pub(crate) struct Keyed {
+    pub key: Option<String>,
+    pub fp: String,
+}
+
+impl Keyed {
+    pub fn none() -> Self {
+        Self {
+            key: None,
+            fp: String::new(),
+        }
+    }
+
+    /// 指纹 = blake3(kind、范围、请求内容)。范围是会话所在范围（主体直接写入时为空）。
+    pub fn new<T: Serialize>(opts: &WriteOpts, kind: &str, scope: &str, input: &T) -> Result<Self> {
+        let Some(key) = opts.idempotency_key.clone() else {
+            return Ok(Self::none());
+        };
+        let body = to_json(&(kind, scope, input))?;
+        Ok(Self {
+            key: Some(key),
+            fp: blake3::hash(body.as_bytes()).to_hex().to_string(),
+        })
+    }
+}
+
 /// 待追加的事件。`id`、`seq`、`at`、哈希由 [`append`] 填。
 pub(crate) struct Draft {
     pub stream: Id,
@@ -213,8 +243,14 @@ impl Draft {
         self.causation = Some(event.id.clone());
         self
     }
-    pub fn key(mut self, key: Option<String>) -> Self {
-        self.idempotency_key = key;
+    /// 带幂等键写入：键进事件，请求指纹进 payload（`request_hash`，随哈希链保护，重放不丢）。
+    pub fn keyed(mut self, k: Keyed) -> Self {
+        if k.key.is_some()
+            && let Some(obj) = self.payload.as_object_mut()
+        {
+            obj.insert(REQUEST_HASH.into(), Value::String(k.fp));
+        }
+        self.idempotency_key = k.key;
         self
     }
     pub fn taint(mut self, taint: Taint) -> Self {
@@ -369,12 +405,18 @@ pub(crate) fn raw_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEvent> 
 
 impl RawEvent {
     pub fn decode(self) -> Result<Event> {
+        let schema = u16::try_from(self.schema).map_err(|_| {
+            storage(format!(
+                "事件 {} 的 schema {} 超出 u16",
+                self.id, self.schema
+            ))
+        })?;
         Ok(Event {
             id: self.id,
             stream: self.stream,
             seq: self.seq as u64,
             kind: self.kind,
-            schema: self.schema as u16,
+            schema,
             actor: serde_json::from_str(&self.actor).map_err(storage)?,
             epoch: self.epoch.map(|x| x as u64),
             causation: self.causation,

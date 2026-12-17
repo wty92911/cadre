@@ -140,7 +140,14 @@ fn idempotent_retry_after_takeover_does_not_renew_or_rewrite() -> Result<()> {
     k.checkpoint(&fresh, checkpoint("新班次"), WriteOpts::default())?;
     k.rebuild_projections()?;
     let before = k.events(None, None, usize::MAX)?;
-    assert_eq!(k.checkpoint(&t, checkpoint("重试"), key())?, first);
+    // 重试必须是同一份请求；同一个键换了内容属于误用，报 INVALID_INPUT（C-7）。
+    assert_eq!(k.checkpoint(&t, checkpoint("初稿"), key())?, first);
+    assert_eq!(
+        k.checkpoint(&t, checkpoint("重试"), key())
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
     assert_eq!(
         k.checkpoint(&SessionToken("伪造".into()), checkpoint("重试"), key())
             .unwrap_err()
