@@ -14,11 +14,6 @@ use crate::{Ctx, Kernel, invalid, invalid_state, query as q};
 /// meta 表里插件游标的键前缀。
 const CURSOR_PREFIX: &str = "watch_cursor:";
 
-/// 幂等键：同一插件的同一事件只落账一次。
-fn observed_key(plugin: &str, id: &str) -> String {
-    format!("external:{plugin}:{id}")
-}
-
 impl Kernel {
     /// 插件上次 `watch.poll` 返回的游标。
     pub fn watch_cursor(&self, plugin: &str) -> Result<Option<String>> {
@@ -27,28 +22,49 @@ impl Kernel {
 
     /// 把插件返回的一批事件落到 `stream`（目标或承诺）上，并更新游标，同一事务。
     ///
-    /// `principals` 是负责人在该插件平台上的账号；只有这些账号写的事件可信，
-    /// 其余一律标为不可信（AUT-4）。插件自报的 `principal.acted` 若账号不在其中，整批拒收。
+    /// - 身份和信任来自 `trust`（realm 配置），不信插件自报。只有可证明账号的插件
+    ///   （`attests_principal`）报的负责人账号事件才可信；其余一律不可信（AUT-4）。
+    ///   插件自报的 `principal.acted` 若账号不在负责人账号里，整批拒收。
+    /// - 去重按结构化键 `(source, 事件 ID)` 查 `external.observed`，和会话幂等键不在一个空间。
+    ///   同一键类型不同算冲突，整批回滚。
+    /// - `expected_cursor` 是发起轮询时读到的游标；当前游标已经变了就整批回滚（比较后再写）。
+    ///
     /// 返回新落账的事件（重复的事件跳过）。
     pub fn record_observations(
         &self,
-        plugin: &str,
+        trust: &PluginTrust,
         stream: &str,
-        principals: &[String],
+        expected_cursor: Option<&str>,
         poll: PollResult,
     ) -> Result<Vec<Event>> {
+        let plugin = trust.plugin.as_str();
         if plugin.trim().is_empty() {
-            return Err(invalid("插件 ID 为空", "用 plugin.describe 返回的 id"));
+            return Err(invalid("插件 ID 为空", "用 realm 配置里登记的插件 ID"));
         }
         self.write(|cx| {
             q::scope(cx.conn, stream)?;
+            let cursor_key = format!("{CURSOR_PREFIX}{plugin}");
+            let current = store::meta_get(cx.conn, &cursor_key)?;
+            if current.as_deref() != expected_cursor {
+                return Err(invalid_state(
+                    format!(
+                        "插件 {plugin} 的游标已从 {} 变为 {}，这次轮询过时了",
+                        expected_cursor.unwrap_or("（空）"),
+                        current.as_deref().unwrap_or("（空）")
+                    ),
+                    "同一插件的轮询要串行；重新读游标再轮询",
+                ));
+            }
             let actor = Actor::Watcher {
                 plugin: plugin.to_string(),
             };
+            let untrusted = Taint::Untrusted {
+                source: format!("plugin:{plugin}"),
+            };
             let mut out = Vec::new();
             for ev in poll.events {
-                let by_principal = principals.iter().any(|p| p == &ev.actor.account);
-                if ev.kind == ExternalKind::PrincipalActed && !by_principal {
+                let named_principal = trust.principals.iter().any(|p| p == &ev.actor.account);
+                if ev.kind == ExternalKind::PrincipalActed && !named_principal {
                     return Err(invalid(
                         format!(
                             "插件 {plugin} 报告 principal.acted，但账号 {} 不是负责人",
@@ -57,16 +73,24 @@ impl Kernel {
                         "插件只报事实；是不是负责人由内核按配置的账号判定，检查插件映射或负责人账号配置",
                     ));
                 }
-                let key = observed_key(plugin, &ev.id);
-                if q::idempotent_event(cx.conn, &key)?.is_some() {
+                if let Some(prev) = q::observed_external_kind(cx.conn, plugin, &ev.id)? {
+                    if prev != ev.kind.as_str() {
+                        return Err(invalid(
+                            format!(
+                                "插件 {plugin} 的事件 {} 已经以 {prev} 落账，这次报成 {}",
+                                ev.id,
+                                ev.kind.as_str()
+                            ),
+                            "同一事件 ID 只能对应一种事件；检查插件的事件 ID 生成",
+                        ));
+                    }
                     continue;
                 }
+                let by_principal = trust.attests_principal && named_principal;
                 let taint = if by_principal {
                     Taint::Trusted
                 } else {
-                    Taint::Untrusted {
-                        source: format!("plugin:{plugin}"),
-                    }
+                    untrusted.clone()
                 };
                 let observed = ObservedEvent {
                     source: plugin.to_string(),
@@ -74,18 +98,17 @@ impl Kernel {
                     by_principal,
                     observed_at: cx.now,
                 };
-                let mut d = Draft::new(
+                let d = Draft::new(
                     stream,
                     kinds::EXTERNAL_OBSERVED,
                     &actor,
                     to_value(&observed)?,
                 )
                 .taint(taint);
-                d.idempotency_key = Some(key);
                 out.push(cx.emit(d)?);
             }
             if let Some(c) = poll.cursor {
-                store::meta_set(cx.conn, &format!("{CURSOR_PREFIX}{plugin}"), &c)?;
+                store::meta_set(cx.conn, &cursor_key, &c)?;
             }
             Ok(out)
         })
@@ -137,13 +160,22 @@ impl Kernel {
         if request.plugin.trim().is_empty() {
             return Err(invalid("副作用没有指定插件", "填上执行它的插件 ID"));
         }
-        let gate = request.kind.default_gate();
+        let default = request.kind.default_gate();
+        // 带目标的副作用要核对归属：不是 cadre 自己创建、也没在范围内登记过的对象，一律转 ask。
+        let (gate, gate_source) = match (request.target.as_deref(), default) {
+            (Some(target), GateLevel::Act | GateLevel::ActAndLog)
+                if !target_owned(cx.conn, scope, &request.plugin, target)? =>
+            {
+                (GateLevel::Ask, "ownership-unknown")
+            }
+            _ => (default, "default-table"),
+        };
         let record = EffectRecord {
             id: cx.next_id("E")?,
             scope: scope.to_string(),
             request,
             gate,
-            gate_source: "default-table".into(),
+            gate_source: gate_source.into(),
         };
         let requested = cx.emit(
             Draft::new(scope, kinds::EFFECT_REQUESTED, actor, to_value(&record)?).epoch(epoch),
@@ -206,13 +238,24 @@ impl Kernel {
     }
 
     /// 观察到副作用已经生效（AUT-8）。只对已执行的副作用有效。
+    /// `plugin` 是做观察的插件（宿主配置的 ID），必须是执行该副作用的那个。
     pub fn record_effect_observed(
         &self,
         id: &str,
+        plugin: &str,
         observation: EffectObservation,
     ) -> Result<EffectState> {
         self.write(|cx| {
             let mut st = effect_state(cx.conn, id)?;
+            if st.record.request.plugin != plugin {
+                return Err(invalid(
+                    format!(
+                        "副作用 {id} 由插件 {} 执行，插件 {plugin} 不能替它记观察",
+                        st.record.request.plugin
+                    ),
+                    "交给执行它的插件的宿主观察",
+                ));
+            }
             if st.status != EffectStatus::Executed {
                 return Err(invalid_state(
                     format!("副作用 {id} 处于 {:?}，不能记观察结果", st.status),
@@ -223,14 +266,17 @@ impl Kernel {
                 // 还没生效：不改状态，调用方过一会儿再查。
                 return Ok(st);
             }
-            cx.emit(Draft::new(
-                &st.record.scope,
-                kinds::EFFECT_OBSERVED,
-                &Actor::Watcher {
-                    plugin: st.record.request.plugin.clone(),
-                },
-                json!({ "id": id, "observation": observation }),
-            ))?;
+            cx.emit(
+                Draft::new(
+                    &st.record.scope,
+                    kinds::EFFECT_OBSERVED,
+                    &Actor::Watcher {
+                        plugin: st.record.request.plugin.clone(),
+                    },
+                    json!({ "id": id, "observation": observation }),
+                )
+                .taint(plugin_text(&st.record.request.plugin)),
+            )?;
             st.status = EffectStatus::Observed;
             Ok(st)
         })
@@ -255,18 +301,75 @@ impl Kernel {
                 ));
             }
             let p = payload(&mut st);
-            cx.emit(Draft::new(
-                &st.record.scope,
-                kind,
-                &Actor::Watcher {
-                    plugin: st.record.request.plugin.clone(),
-                },
-                p,
-            ))?;
+            cx.emit(
+                Draft::new(
+                    &st.record.scope,
+                    kind,
+                    &Actor::Watcher {
+                        plugin: st.record.request.plugin.clone(),
+                    },
+                    p,
+                )
+                .taint(plugin_text(&st.record.request.plugin)),
+            )?;
             st.status = to;
             Ok(st)
         })
     }
+}
+
+/// payload 里带插件返回的 detail 或错误文本的事件：内容不可信，状态迁移由内核按事件种类推出。
+fn plugin_text(plugin: &str) -> Taint {
+    Taint::Untrusted {
+        source: format!("plugin:{plugin}"),
+    }
+}
+
+/// 目标 `target` 是否归本范围所有：同一插件在本范围或上级目标里执行过的副作用返回的外部引用
+/// （cadre 自己创建的），或同一插件在本范围或上级目标里落过账、由负责人可信地做过的外部事件
+/// 的外部引用（范围内登记过的）。
+fn target_owned(conn: &Connection, scope: &str, plugin: &str, target: &str) -> Result<bool> {
+    if target.trim().is_empty() {
+        return Ok(false);
+    }
+    let chain = q::scope_chain(conn, scope)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.id') FROM events
+             WHERE kind = ?1 AND json_extract(payload, '$.outcome.external_ref') = ?2",
+        )
+        .st()?;
+    let ids = stmt
+        .query_map(rusqlite::params![kinds::EFFECT_EXECUTED, target], |r| {
+            r.get::<_, String>(0)
+        })
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    for id in ids {
+        let st = effect_state(conn, &id)?;
+        if st.record.request.plugin == plugin && chain.contains(&st.record.scope) {
+            return Ok(true);
+        }
+    }
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT stream FROM events
+             WHERE kind = ?1
+               AND json_extract(payload, '$.source') = ?2
+               AND json_extract(payload, '$.external_ref') = ?3
+               AND json_extract(payload, '$.by_principal') = 1",
+        )
+        .st()?;
+    let streams = stmt
+        .query_map(
+            rusqlite::params![kinds::EXTERNAL_OBSERVED, plugin, target],
+            |r| r.get::<_, String>(0),
+        )
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    Ok(streams.iter().any(|s| chain.contains(s)))
 }
 
 /// 从 `effect.*` 事件推出副作用状态。

@@ -16,15 +16,11 @@ struct Setup {
     host: PluginHost,
     goal: Id,
     log: std::path::PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
-fn setup() -> Setup {
-    let dir = tempfile::tempdir().unwrap();
-    let log = dir.path().join("executed.log");
-    std::fs::write(&log, "").unwrap();
-    let kernel = Kernel::in_memory(Default::default(), Arc::new(SystemClock)).unwrap();
-    let goal = kernel
+fn new_goal(kernel: &Kernel) -> Id {
+    kernel
         .create_goal(
             &Actor::Principal,
             NewGoal {
@@ -38,24 +34,76 @@ fn setup() -> Setup {
             WriteOpts::default(),
         )
         .unwrap()
-        .id;
-    let env = vec![
-        ("FAKE_PLUGIN_LOG".to_string(), log.display().to_string()),
-        ("FAKE_TOKEN".to_string(), "t".to_string()),
-    ];
-    let host = PluginHost::start("python3", &[fixture()], &env, vec!["owner".into()])
+        .id
+}
+
+/// 假插件的配置。`attests` 决定它是不是可证明账号的插件；`reported_id` 是插件自报的 ID。
+fn config(log: &std::path::Path, id: &str, reported_id: &str, attests: bool) -> PluginConfig {
+    PluginConfig {
+        program: "python3".into(),
+        args: vec![fixture()],
+        env: vec![
+            // PATH 也是内核按 realm 发的：清空环境后插件自己找解释器要用。
+            (
+                "PATH".to_string(),
+                std::env::var("PATH").unwrap_or_default(),
+            ),
+            ("FAKE_PLUGIN_LOG".to_string(), log.display().to_string()),
+            ("FAKE_TOKEN".to_string(), "t".to_string()),
+            ("FAKE_PLUGIN_ID".to_string(), reported_id.to_string()),
+        ],
+        trust: PluginTrust {
+            plugin: id.into(),
+            principals: vec!["owner".into()],
+            attests_principal: attests,
+        },
+    }
+}
+
+fn setup_with(attests: bool) -> Setup {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("executed.log");
+    std::fs::write(&log, "").unwrap();
+    let kernel = Kernel::in_memory(Default::default(), Arc::new(SystemClock)).unwrap();
+    let goal = new_goal(&kernel);
+    let host = PluginHost::start(config(&log, "fake", "fake", attests))
         .expect("python3 必须可用：假插件用它跑");
     Setup {
         kernel,
         host,
         goal,
         log,
-        _dir: dir,
+        dir,
     }
 }
 
+fn setup() -> Setup {
+    setup_with(true)
+}
+
+/// 插件真正执行过的副作用（不含观察调用）。
 fn executed(s: &Setup) -> String {
-    std::fs::read_to_string(&s.log).unwrap()
+    log_lines(s)
+        .into_iter()
+        .filter(|l| !l.starts_with("observe "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn log_lines(s: &Setup) -> Vec<String> {
+    std::fs::read_to_string(&s.log)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn trust(attests: bool) -> PluginTrust {
+    PluginTrust {
+        plugin: "fake".into(),
+        principals: vec!["owner".into()],
+        attests_principal: attests,
+    }
 }
 
 fn req(kind: EffectKind, target: Option<&str>) -> EffectRequest {
@@ -158,7 +206,7 @@ fn principal_acted_from_non_principal_is_rejected() {
         }],
     };
     let err = k
-        .record_observations("fake", &g.id, &["owner".into()], poll)
+        .record_observations(&trust(true), &g.id, None, poll)
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
     // 整批拒收，游标也不动。
@@ -307,4 +355,340 @@ fn undeclared_effect_or_wrong_plugin_is_rejected() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::InvalidInput);
     assert!(executed(&s).is_empty());
+}
+
+// ------------------------------------------------------------ 审计 001 第 5、6、7、13 项的回归测试
+
+#[test]
+fn plugin_env_is_cleared_except_realm_vars() {
+    // 审计第 5 项：插件读到了父进程的环境变量。cargo 跑测试时父进程一定有 CARGO_* 和 HOME。
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some() || std::env::var_os("HOME").is_some());
+    let mut s = setup();
+    let keys: Vec<String> = s.host.proc.call("debug.env", json!({})).unwrap();
+    for k in ["PATH", "FAKE_PLUGIN_LOG", "FAKE_TOKEN", "FAKE_PLUGIN_ID"] {
+        assert!(keys.contains(&k.to_string()), "缺 {k}：{keys:?}");
+    }
+    let leaked: Vec<&String> = keys
+        .iter()
+        .filter(|k| {
+            k.starts_with("CARGO") || *k == "HOME" || *k == "USER" || *k == "RUST_TEST_THREADS"
+        })
+        .collect();
+    assert!(leaked.is_empty(), "插件拿到了宿主的环境变量：{leaked:?}");
+}
+
+#[test]
+fn plugin_identity_is_fixed_by_config() {
+    let s = setup();
+    // 插件自报 github，配置登记的是 fake：拒绝启动。
+    let err = PluginHost::start(config(&s.log, "fake", "github", true))
+        .err()
+        .expect("自报 ID 和配置不一致必须拒绝");
+    assert!(err.message.contains("github"), "{err:?}");
+    assert_eq!(s.host.id(), "fake");
+}
+
+#[test]
+fn principal_account_from_non_attesting_plugin_is_untrusted() {
+    // 审计第 5 项：普通插件报 actor.account=owner 的 principal.acted，被记成可信。
+    let mut s = setup_with(false);
+    let evs = s.host.poll(&s.kernel, &s.goal).unwrap();
+    assert_eq!(evs.len(), 4);
+    for e in &evs {
+        let o: ObservedEvent = serde_json::from_value(e.payload.clone()).unwrap();
+        assert!(!o.by_principal, "{}", o.event.id);
+        assert_eq!(
+            e.taint,
+            Taint::Untrusted {
+                source: "plugin:fake".into()
+            },
+            "{}",
+            o.event.id
+        );
+    }
+    let acted = evs
+        .iter()
+        .find(|e| e.payload["type"] == "principal.acted")
+        .expect("principal.acted 照样落账，只是不可信");
+    assert!(matches!(acted.taint, Taint::Untrusted { .. }));
+}
+
+#[test]
+fn effect_on_unowned_target_needs_principal() {
+    // 审计第 6 项：对从未由 cadre 创建的对象发 change.comment，插件真的执行了。
+    let mut s = setup_with(false);
+    s.host.poll(&s.kernel, &s.goal).unwrap();
+    let actor = Actor::Kernel {
+        component: "test".into(),
+    };
+    let st = s
+        .host
+        .effect(
+            &s.kernel,
+            &actor,
+            &s.goal,
+            req(EffectKind::ChangeComment, Some("fake://changes/not-ours")),
+        )
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    assert_eq!(st.record.gate, GateLevel::Ask);
+    assert_eq!(st.record.gate_source, "ownership-unknown");
+    // 不可信插件报来的对象（fake://changes/7，账号名是 owner 但插件不可证明）也不算登记过。
+    let st = s
+        .host
+        .effect(
+            &s.kernel,
+            &actor,
+            &s.goal,
+            req(EffectKind::ChangeLabel, Some("fake://changes/7")),
+        )
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    assert!(executed(&s).is_empty(), "{}", executed(&s));
+
+    // 别的范围里 cadre 创建的对象，本范围也不能直接动。
+    let open = s
+        .host
+        .effect(
+            &s.kernel,
+            &actor,
+            &s.goal,
+            req(EffectKind::ChangeOpen, None),
+        )
+        .unwrap();
+    let r = open.outcome.unwrap().external_ref.unwrap();
+    let other = new_goal(&s.kernel);
+    let st = s
+        .host
+        .effect(
+            &s.kernel,
+            &actor,
+            &other,
+            req(EffectKind::ChangeComment, Some(&r)),
+        )
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::AwaitingPrincipal);
+    // 本范围自己创建的可以。
+    let st = s
+        .host
+        .effect(
+            &s.kernel,
+            &actor,
+            &s.goal,
+            req(EffectKind::ChangeComment, Some(&r)),
+        )
+        .unwrap();
+    assert_eq!(st.status, EffectStatus::Executed);
+}
+
+#[test]
+fn target_registered_by_attested_principal_keeps_default_gate() {
+    let mut s = setup();
+    s.host.poll(&s.kernel, &s.goal).unwrap();
+    // fake://changes/7 由可证明账号的插件报为负责人开的变更请求：范围内登记过。
+    let st = s
+        .host
+        .effect(
+            &s.kernel,
+            &Actor::Principal,
+            &s.goal,
+            req(EffectKind::ChangeLabel, Some("fake://changes/7")),
+        )
+        .unwrap();
+    assert_eq!(st.record.gate_source, "default-table");
+    assert_eq!(st.status, EffectStatus::Executed);
+}
+
+#[test]
+fn only_executing_plugin_can_observe_after_execution() {
+    // 审计第 6 项：B 没执行过也能 observe A 的副作用，账本记成 A 的可信观察。
+    let mut s = setup();
+    let open = s
+        .host
+        .effect(
+            &s.kernel,
+            &Actor::Principal,
+            &s.goal,
+            req(EffectKind::ChangeOpen, None),
+        )
+        .unwrap();
+    let id = open.record.id.clone();
+    let blog = s.dir.path().join("other.log");
+    std::fs::write(&blog, "").unwrap();
+    let mut b = PluginHost::start(config(&blog, "other", "other", true)).unwrap();
+    let err = b.observe(&s.kernel, &id).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert!(
+        std::fs::read_to_string(&blog).unwrap().is_empty(),
+        "B 不该收到 A 的外部引用"
+    );
+    // 直接调内核替 A 记观察也不行。
+    let err = s
+        .kernel
+        .record_effect_observed(
+            &id,
+            "other",
+            EffectObservation {
+                effective: true,
+                detail: Value::Null,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert_eq!(s.kernel.effect(&id).unwrap().status, EffectStatus::Executed);
+
+    // 没执行的副作用不调用插件观察。
+    let merge = s
+        .host
+        .effect(
+            &s.kernel,
+            &Actor::Principal,
+            &s.goal,
+            req(EffectKind::GitMerge, Some("fake://effects/E-1")),
+        )
+        .unwrap();
+    let err = s.host.observe(&s.kernel, &merge.record.id).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState);
+    assert!(!log_lines(&s).iter().any(|l| l.starts_with("observe ")));
+
+    // 原插件、执行之后可以；插件返回的内容标为不可信。
+    let st = s.host.observe(&s.kernel, &id).unwrap();
+    assert_eq!(st.status, EffectStatus::Observed);
+    let evs = s.kernel.events(Some(&s.goal), None, 100).unwrap();
+    for kind in [kinds::EFFECT_EXECUTED, kinds::EFFECT_OBSERVED] {
+        let e = evs.iter().find(|e| e.kind == kind).unwrap();
+        assert_eq!(
+            e.taint,
+            Taint::Untrusted {
+                source: "plugin:fake".into()
+            },
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn sessions_cannot_occupy_external_event_keys() {
+    // 审计第 7 项：会话先占用 external:fake:e3，之后轮询 e3 不落账，游标照样前进。
+    let mut s = setup();
+    let (_, token) = s
+        .kernel
+        .start_session(StartSession {
+            seat: Seat::Operator,
+            scope: s.goal.clone(),
+            runner: "manual".into(),
+            model: "test".into(),
+        })
+        .unwrap();
+    let err = s
+        .kernel
+        .checkpoint(
+            &token,
+            NewCheckpoint {
+                situation: "占键".into(),
+                next_action: "看看".into(),
+                ..Default::default()
+            },
+            WriteOpts {
+                idempotency_key: Some("external:fake:e3".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    let evs = s.host.poll(&s.kernel, &s.goal).unwrap();
+    assert!(evs.iter().any(|e| e.payload["id"] == "e3"));
+}
+
+#[test]
+fn conflicting_external_event_rolls_back_batch() {
+    let s = setup();
+    let ev = |id: &str, kind: ExternalKind| WatchEvent {
+        id: id.into(),
+        kind,
+        external_ref: "fake://x".into(),
+        actor: ExternalActor {
+            account: "robot".into(),
+        },
+        body: None,
+        data: Value::Null,
+        occurred_at: None,
+    };
+    let t = trust(true);
+    s.kernel
+        .record_observations(
+            &t,
+            &s.goal,
+            None,
+            PollResult {
+                events: vec![ev("x1", ExternalKind::CheckCompleted)],
+                cursor: Some("k1".into()),
+            },
+        )
+        .unwrap();
+    // 同一个事件 ID 换了类型：冲突，整批回滚（x2 也不落账），游标不动。
+    let err = s
+        .kernel
+        .record_observations(
+            &t,
+            &s.goal,
+            Some("k1"),
+            PollResult {
+                events: vec![
+                    ev("x2", ExternalKind::IssueOpened),
+                    ev("x1", ExternalKind::ChangeMerged),
+                ],
+                cursor: Some("k2".into()),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    assert_eq!(
+        s.kernel.watch_cursor("fake").unwrap().as_deref(),
+        Some("k1")
+    );
+    let n = s
+        .kernel
+        .events(Some(&s.goal), None, 100)
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == kinds::EXTERNAL_OBSERVED)
+        .count();
+    assert_eq!(n, 1);
+}
+
+#[test]
+fn pushed_events_survive_failed_recording() {
+    // 审计第 13 项：推送事件首次落账失败，重试时消失。
+    let mut s = setup();
+    assert!(s.host.poll(&s.kernel, "G-999").is_err());
+    assert_eq!(s.kernel.watch_cursor("fake").unwrap(), None);
+    let evs = s.host.poll(&s.kernel, &s.goal).unwrap();
+    assert!(
+        evs.iter().any(|e| e.payload["id"] == "e0"),
+        "推送的 e0 丢了"
+    );
+    assert!(s.host.proc.pushed().is_empty(), "落账后应确认推送事件");
+}
+
+#[test]
+fn stale_poll_cannot_move_cursor_back() {
+    // 审计第 13 项：两次轮询从同一游标出发，旧的后提交，把游标改回旧值。
+    let s = setup();
+    let t = trust(true);
+    let batch = |c: &str| PollResult {
+        events: vec![],
+        cursor: Some(c.into()),
+    };
+    s.kernel
+        .record_observations(&t, &s.goal, None, batch("new"))
+        .unwrap();
+    let err = s
+        .kernel
+        .record_observations(&t, &s.goal, None, batch("old"))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidState);
+    assert_eq!(
+        s.kernel.watch_cursor("fake").unwrap().as_deref(),
+        Some("new")
+    );
 }

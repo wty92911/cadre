@@ -6,7 +6,10 @@
 //!   来源、可信度和时间落账；`effect` 先由内核守门，过了门才调用 `effect.execute`。
 //!
 //! 插件主动推送的 `watch.event` 通知（没有 `id` 的消息）在等待响应时会被收下，
-//! 下次 [`PluginHost::poll`] 时一并落账。
+//! 下次 [`PluginHost::poll`] 时一并落账；落账事务成功后才从缓冲里移除。
+//!
+//! 插件进程清空继承的环境变量，只拿到内核按 realm 发放的那些；插件 ID 由配置固定，
+//! `plugin.describe` 报的 ID 对不上就拒绝启动（协议 §8）。
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -58,10 +61,11 @@ pub struct PluginProcess {
 }
 
 impl PluginProcess {
-    /// 启动插件。`env` 是内核按 realm 发给它的凭据等环境变量；其余环境变量照常继承。
+    /// 启动插件。`env` 是内核按 realm 发给它的凭据等环境变量；宿主的其他环境变量一概不继承。
     pub fn spawn(program: &str, args: &[String], env: &[(String, String)]) -> PResult<Self> {
         let mut cmd = Command::new(program);
-        cmd.args(args)
+        cmd.env_clear()
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -150,14 +154,20 @@ impl PluginProcess {
         self.call("plugin.describe", json!({}))
     }
 
+    /// `watch.poll` 的响应本身。主动推来的事件在 [`Self::pushed`] 里，不在返回值中。
     pub fn poll(&mut self, cursor: Option<&str>) -> PResult<PollResult> {
-        let mut r: PollResult = self.call("watch.poll", json!({ "cursor": cursor }))?;
-        if !self.pushed.is_empty() {
-            let mut all = std::mem::take(&mut self.pushed);
-            all.append(&mut r.events);
-            r.events = all;
-        }
-        Ok(r)
+        self.call("watch.poll", json!({ "cursor": cursor }))
+    }
+
+    /// 收下但还没确认（落账）的 `watch.event`。
+    pub fn pushed(&self) -> &[WatchEvent] {
+        &self.pushed
+    }
+
+    /// 确认前 `n` 条推送事件已经落账，从缓冲里移除。
+    pub fn ack_pushed(&mut self, n: usize) {
+        let n = n.min(self.pushed.len());
+        self.pushed.drain(..n);
     }
 
     pub fn execute(&mut self, id: &str, request: &EffectRequest) -> PResult<EffectOutcome> {
@@ -177,55 +187,93 @@ impl Drop for PluginProcess {
     }
 }
 
+/// realm 里登记的一个插件：怎么启动、发给它哪些环境变量、身份与信任。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PluginConfig {
+    pub program: String,
+    pub args: Vec<String>,
+    /// 内核按 realm 发放的环境变量。插件只拿到这些。
+    pub env: Vec<(String, String)>,
+    /// 插件 ID、负责人账号、是否可证明账号。
+    pub trust: PluginTrust,
+}
+
 /// 插件宿主：一个插件进程 + 它在本 realm 的配置。
 pub struct PluginHost {
     proc: PluginProcess,
     desc: PluginDescription,
-    /// 负责人在这个平台上的账号。
-    principals: Vec<String>,
+    trust: PluginTrust,
 }
 
 impl PluginHost {
-    /// 启动插件并 `plugin.describe`。
-    pub fn start(
-        program: &str,
-        args: &[String],
-        env: &[(String, String)],
-        principals: Vec<String>,
-    ) -> Result<Self> {
-        let mut proc = PluginProcess::spawn(program, args, env)?;
-        let desc = proc.describe()?;
-        if desc.id.trim().is_empty() {
-            return Err(PluginError("plugin.describe 没有返回 id".into()).into());
+    /// 启动插件并 `plugin.describe`。插件报的 ID 必须和配置的一致。
+    pub fn start(config: PluginConfig) -> Result<Self> {
+        let PluginConfig {
+            program,
+            args,
+            env,
+            trust,
+        } = config;
+        if trust.plugin.trim().is_empty() {
+            return Err(CadreError::new(
+                ErrorCode::InvalidInput,
+                "插件配置没有 ID",
+                "在 realm 配置里给插件登记 ID",
+            ));
         }
-        Ok(Self {
-            proc,
-            desc,
-            principals,
-        })
+        let mut proc = PluginProcess::spawn(&program, &args, &env)?;
+        let desc = proc.describe()?;
+        if desc.id != trust.plugin {
+            return Err(PluginError(format!(
+                "plugin.describe 报的 ID 是 {:?}，配置里登记的是 {}；插件身份以配置为准",
+                desc.id, trust.plugin
+            ))
+            .into());
+        }
+        Ok(Self { proc, desc, trust })
+    }
+
+    /// 内核固定的插件 ID。
+    pub fn id(&self) -> &str {
+        &self.trust.plugin
     }
 
     pub fn description(&self) -> &PluginDescription {
         &self.desc
     }
 
-    /// 从上次的游标拉一次事件，落账到 `stream`。返回新落账的事件。
+    /// 从上次的游标拉一次事件，连同收下的推送事件落账到 `stream`。返回新落账的事件。
+    /// 推送事件在落账成功后才确认；落账失败就留着，下次重试。
     pub fn poll(&mut self, kernel: &Kernel, stream: &str) -> Result<Vec<Event>> {
-        let cursor = kernel.watch_cursor(&self.desc.id)?;
+        let cursor = kernel.watch_cursor(&self.trust.plugin)?;
         let r = self.proc.poll(cursor.as_deref())?;
-        if let Some(bad) = r
-            .events
+        let declared = &self.desc.events;
+        if let Some(bad) = self
+            .proc
+            .pushed()
             .iter()
-            .find(|e| !self.desc.events.contains(&e.kind))
+            .chain(&r.events)
+            .find(|e| !declared.contains(&e.kind))
         {
-            return Err(PluginError(format!(
+            let msg = format!(
                 "插件 {} 返回了没声明过的事件类型 {}",
-                self.desc.id,
+                self.trust.plugin,
                 bad.kind.as_str()
-            ))
-            .into());
+            );
+            // 不合协议的推送事件永远落不了账，丢掉它，免得卡住之后的轮询。
+            self.proc.pushed.retain(|e| declared.contains(&e.kind));
+            return Err(PluginError(msg).into());
         }
-        kernel.record_observations(&self.desc.id, stream, &self.principals, r)
+        let pushed = self.proc.pushed().len();
+        let mut events = self.proc.pushed().to_vec();
+        events.extend(r.events);
+        let batch = PollResult {
+            events,
+            cursor: r.cursor,
+        };
+        let out = kernel.record_observations(&self.trust, stream, cursor.as_deref(), batch)?;
+        self.proc.ack_pushed(pushed);
+        Ok(out)
     }
 
     /// 走一遍副作用：内核守门 → 过了才 `effect.execute` → 记账。
@@ -255,10 +303,13 @@ impl PluginHost {
     }
 
     fn check_request(&self, request: &EffectRequest) -> Result<()> {
-        if request.plugin != self.desc.id {
+        if request.plugin != self.trust.plugin {
             return Err(CadreError::new(
                 ErrorCode::InvalidInput,
-                format!("副作用指定插件 {}，这里是 {}", request.plugin, self.desc.id),
+                format!(
+                    "副作用指定插件 {}，这里是 {}",
+                    request.plugin, self.trust.plugin
+                ),
                 "交给对应插件的宿主执行",
             ));
         }
@@ -267,7 +318,7 @@ impl PluginHost {
                 ErrorCode::InvalidInput,
                 format!(
                     "插件 {} 不支持副作用 {}",
-                    self.desc.id,
+                    self.trust.plugin,
                     request.kind.as_str()
                 ),
                 "看 plugin.describe 返回的 effects",
@@ -290,8 +341,26 @@ impl PluginHost {
     }
 
     /// 查一个已执行的副作用是否生效；生效了就记 `effect.observed`。
+    /// 只能观察本插件执行过、状态为 executed 的副作用；否则不调用插件。
     pub fn observe(&mut self, kernel: &Kernel, effect: &str) -> Result<EffectState> {
         let st = kernel.effect(effect)?;
+        if st.record.request.plugin != self.trust.plugin {
+            return Err(CadreError::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "副作用 {effect} 由插件 {} 执行，这里是 {}",
+                    st.record.request.plugin, self.trust.plugin
+                ),
+                "交给执行它的插件的宿主观察",
+            ));
+        }
+        if st.status != EffectStatus::Executed {
+            return Err(CadreError::new(
+                ErrorCode::InvalidState,
+                format!("副作用 {effect} 处于 {:?}，不能观察", st.status),
+                "只有已执行、还没确认生效的副作用需要观察",
+            ));
+        }
         let Some(r) = st.outcome.as_ref().and_then(|o| o.external_ref.clone()) else {
             return Err(CadreError::new(
                 ErrorCode::InvalidState,
@@ -300,6 +369,6 @@ impl PluginHost {
             ));
         };
         let obs = self.proc.observe(&r)?;
-        kernel.record_effect_observed(effect, obs)
+        kernel.record_effect_observed(effect, &self.trust.plugin, obs)
     }
 }

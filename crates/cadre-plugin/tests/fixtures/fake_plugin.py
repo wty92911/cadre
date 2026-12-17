@@ -25,16 +25,24 @@ def ev(i, kind, account, body=None, data=None):
             "actor": {"account": account}, "body": body, "data": data or {}}
 
 
+PUSHED = False
+
+
 def handle(method, params):
+    global PUSHED
+    if method == "debug.env":
+        return sorted(os.environ.keys())
     if method == "plugin.describe":
-        return {"id": "fake", "version": "0.1", "events": EVENTS,
+        return {"id": os.environ.get("FAKE_PLUGIN_ID", "fake"), "version": "0.1", "events": EVENTS,
                 "effects": EFFECTS, "credentials": ["FAKE_TOKEN"]}
     if method == "watch.poll":
         cursor = params.get("cursor")
         if cursor is None:
-            # 先主动推一条通知，再回响应。
-            send({"jsonrpc": "2.0", "method": "watch.event",
-                  "params": ev("e0", "check.completed", "robot", data={"conclusion": "success"})})
+            # 先主动推一条通知，再回响应。只推一次：没落账就丢了，宿主得自己留着重试。
+            if not PUSHED:
+                PUSHED = True
+                send({"jsonrpc": "2.0", "method": "watch.event",
+                      "params": ev("e0", "check.completed", "robot", data={"conclusion": "success"})})
             return {"cursor": "c1", "events": [
                 ev("e1", "change.opened", "owner", body="加一个功能"),
                 ev("e2", "review.comment", "stranger",
@@ -50,6 +58,8 @@ def handle(method, params):
             f.write(params["request"]["kind"] + " " + params["id"] + "\n")
         return {"external_ref": "fake://effects/" + params["id"], "detail": {"ok": True}}
     if method == "effect.observe":
+        with open(os.environ["FAKE_PLUGIN_LOG"], "a") as f:
+            f.write("observe " + params["ref"] + "\n")
         return {"effective": params["ref"].startswith("fake://effects/"), "detail": {}}
     raise KeyError(method)
 
