@@ -39,6 +39,7 @@
 
 use cadre_types::*;
 use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::external::{effect_state, observe_batch};
@@ -136,6 +137,7 @@ impl Kernel {
                                         .and_then(Value::as_str)
                                         .map(str::to_string),
                                     candidates: candidates.clone(),
+                                    digest: check_digest(ev),
                                 });
                             }
                             misses.push(UnroutedRecord {
@@ -450,11 +452,31 @@ impl Kernel {
                 ));
             }
             let note = note.map(str::trim).filter(|n| !n.is_empty());
+            // 已核对的证据（审计 007 G2）：只记归属不明的检查，键见协议 §8。
+            let mut verified: Vec<Verified> = Vec::new();
+            for h in &holds {
+                let (Some(source), Some(effect), Some(sha), Some(digest)) =
+                    (&h.source, &h.effect, &h.sha, &h.digest)
+                else {
+                    continue;
+                };
+                let v = Verified {
+                    source: source.clone(),
+                    commitment: c.id.clone(),
+                    effect: effect.clone(),
+                    sha: sha.clone(),
+                    event: h.event.clone(),
+                    digest: digest.clone(),
+                };
+                if !verified.contains(&v) {
+                    verified.push(v);
+                }
+            }
             cx.emit(Draft::new(
                 &c.id,
                 WIRING_HOLD_CLEARED,
                 &Actor::Principal,
-                json!({ "commitment": c.id, "by": "principal", "note": note }),
+                json!({ "commitment": c.id, "by": "principal", "note": note, "verified": verified }),
             ))?;
             Ok(holds.into_iter().map(|h| h.event).collect())
         })
@@ -1567,6 +1589,64 @@ struct CheckOrphan {
     conclusion: Option<String>,
     /// 路由给出的候选：承诺 ID，以及插件给的变更引用原文。
     candidates: Vec<String>,
+    /// 检查自身内容的摘要（[`check_digest`]），和负责人已核对的证据比对（审计 007 G2）。
+    digest: String,
+}
+
+/// 检查内容摘要（审计 007 G2）：结论、提交、PR 关联（`change`、`data.change_candidates`）、分支
+/// 的 blake3。这几项任一变了，同一事件 ID 的检查也算没核对过。
+fn check_digest(ev: &WatchEvent) -> String {
+    let field = |k: &str| ev.data.get(k).cloned().unwrap_or(Value::Null);
+    // 数组按位置排列，序列化结果稳定，不依赖对象键的顺序。
+    let body = json!([
+        ev.kind.as_str(),
+        field("conclusion"),
+        ev.head_sha,
+        ev.change,
+        field("change_candidates"),
+        field("branch"),
+    ]);
+    blake3::hash(body.to_string().as_bytes())
+        .to_hex()
+        .to_string()
+}
+
+/// 负责人解除冻结时记下的一条已核对证据（审计 007 G2）。六项都相同才算同一份证据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Verified {
+    source: String,
+    commitment: String,
+    effect: String,
+    sha: String,
+    event: String,
+    digest: String,
+}
+
+/// 承诺上历次负责人解除记下的已核对证据。
+fn verified_evidence(conn: &Connection, commitment: &str) -> Result<Vec<Verified>> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT json_extract(payload, '$.verified') FROM events
+             WHERE stream = ?1 AND kind = ?2 AND json_extract(payload, '$.by') = 'principal'
+               AND json_extract(payload, '$.verified') IS NOT NULL
+             ORDER BY pos",
+        )
+        .st()?;
+    let rows = stmt
+        .query_map(rusqlite::params![commitment, WIRING_HOLD_CLEARED], |r| {
+            r.get::<_, String>(0)
+        })
+        .st()?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .st()?;
+    let mut out = Vec::new();
+    for raw in rows {
+        // 格式不对的记录不算证据：宁可再冻结一次。
+        if let Ok(v) = serde_json::from_str::<Vec<Verified>>(&raw) {
+            out.extend(v);
+        }
+    }
+    Ok(out)
 }
 
 /// 一条归属待核对的记录。
@@ -1576,6 +1656,10 @@ struct Hold {
     change: Option<String>,
     /// 归属不明的检查冻结的是绑定这个提交的合并（审计 006 G2）。
     sha: Option<String>,
+    /// 下面几项只有归属不明的检查有，负责人解除时据此记已核对的证据（审计 007 G2）。
+    source: Option<String>,
+    effect: Option<String>,
+    digest: Option<String>,
 }
 
 /// 承诺上 `plugin` 最近一次开单执行结果里的稳定引用（旧格式开单没有）。
@@ -1622,6 +1706,7 @@ fn hold_ambiguous_checks(cx: &Ctx<'_>, plugin: &str, checks: &[CheckOrphan]) -> 
         .st()?;
     // (承诺, 检查事件) 只记一次；同一承诺上多条待执行合并合在一条里。
     let mut held: Vec<(String, String)> = Vec::new();
+    let mut evidence: Vec<(String, Vec<Verified>)> = Vec::new();
     for id in ids {
         let st = effect_state(cx.conn, &id)?;
         if !matches!(
@@ -1645,6 +1730,24 @@ fn hold_ambiguous_checks(cx: &Ctx<'_>, plugin: &str, checks: &[CheckOrphan]) -> 
             if !hit || held.contains(&(c.id.clone(), o.event.clone())) {
                 continue;
             }
+            // 负责人已核对过同一合并申请、同一条内容未变的检查（审计 007 G2）：不再冻结。
+            if !evidence.iter().any(|(k, _)| *k == c.id) {
+                evidence.push((c.id.clone(), verified_evidence(cx.conn, &c.id)?));
+            }
+            let seen = Verified {
+                source: plugin.to_string(),
+                commitment: c.id.clone(),
+                effect: st.record.id.clone(),
+                sha: sha.to_string(),
+                event: o.event.clone(),
+                digest: o.digest.clone(),
+            };
+            if evidence
+                .iter()
+                .any(|(k, v)| *k == c.id && v.contains(&seen))
+            {
+                continue;
+            }
             held.push((c.id.clone(), o.event.clone()));
             let reason = "归属不明的检查结果，提交或候选对得上这个承诺待执行的合并";
             cx.emit(Draft::new(
@@ -1661,6 +1764,7 @@ fn hold_ambiguous_checks(cx: &Ctx<'_>, plugin: &str, checks: &[CheckOrphan]) -> 
                     "effect": st.record.id,
                     "check_sha": o.sha,
                     "candidates": o.candidates,
+                    "digest": o.digest,
                     "reason": reason,
                 }),
             ))?;
@@ -1818,7 +1922,8 @@ fn active_holds(conn: &Connection, commitment: &str) -> Result<Vec<Hold>> {
     let mut stmt = conn
         .prepare_cached(
             "SELECT json_extract(payload, '$.event'), json_extract(payload, '$.change'),
-                    json_extract(payload, '$.sha')
+                    json_extract(payload, '$.sha'), json_extract(payload, '$.source'),
+                    json_extract(payload, '$.effect'), json_extract(payload, '$.digest')
              FROM events
              WHERE stream = ?1 AND kind = ?2 AND pos > ?3 ORDER BY pos",
         )
@@ -1829,6 +1934,9 @@ fn active_holds(conn: &Connection, commitment: &str) -> Result<Vec<Hold>> {
                 event: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
                 change: r.get::<_, Option<String>>(1)?,
                 sha: r.get::<_, Option<String>>(2)?,
+                source: r.get::<_, Option<String>>(3)?,
+                effect: r.get::<_, Option<String>>(4)?,
+                digest: r.get::<_, Option<String>>(5)?,
             })
         })
         .st()?
@@ -3050,6 +3158,156 @@ mod tests {
         let p = poll(&k, vec![linked]);
         assert!(p.wakes[0].reopened);
         assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
+    }
+
+    fn holds_on(k: &Kernel, c: &str) -> usize {
+        k.events(Some(c), None, 10_000)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == WIRING_HOLD)
+            .count()
+    }
+
+    #[test]
+    fn principal_clear_records_evidence_and_same_check_does_not_refreeze() {
+        // 审计 007 G2：负责人解除时记下已核对的证据；插件下一轮重读到同一条、内容未变的检查，
+        // 不再冻结，合并照常执行前核对通过。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let check = || {
+            ambiguous_check(
+                "k1",
+                "sha1",
+                json!({ "conclusion": "failure", "attribution": "ambiguous", "branch": null }),
+            )
+        };
+        poll(&k, vec![check()]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        assert_eq!(holds_on(&k, &c.id), 1);
+        k.clear_ownership_hold(&c.id, Some("k1 是 main 上的 push 运行"))
+            .unwrap();
+        let cleared = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .rfind(|e| e.kind == WIRING_HOLD_CLEARED)
+            .unwrap()
+            .payload;
+        let v = &cleared["verified"][0];
+        assert_eq!(v["source"], PLAT);
+        assert_eq!(v["commitment"], c.id.as_str());
+        assert_eq!(v["effect"], merge.as_str());
+        assert_eq!(v["sha"], "sha1");
+        assert_eq!(v["event"], "k1");
+        assert_eq!(v["digest"], check_digest(&check()).as_str());
+        // 下两轮重读同一条检查：不新增冻结，执行前核对通过。
+        for _ in 0..2 {
+            let p = poll(&k, vec![check()]);
+            assert_eq!(p.unrouted, 1, "仍记未路由");
+            assert_eq!(holds_on(&k, &c.id), 1);
+            assert!(k.effect_frozen(&merge).unwrap().is_none());
+        }
+        assert_eq!(
+            k.preflight_effect(&merge).unwrap().status,
+            EffectStatus::Approved
+        );
+        // 明确关联到该变更的失败检查仍按原规则返工。
+        let mut linked = bare_failing_check("k1-linked", "sha1", None);
+        linked.change = Some(CHANGE.into());
+        let p = poll(&k, vec![linked]);
+        assert!(p.wakes[0].reopened);
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
+    }
+
+    #[test]
+    fn changed_check_or_new_merge_refreezes_after_clear() {
+        // 审计 007 G2：证据只对同一合并申请、同一份内容成立。结论、提交、PR 关联、分支任一变了，
+        // 换了一条检查，或合并换成新申请，都重新冻结。
+        let (k, c) = verified_with_change("sha1");
+        let mut merge = approved_merge(&k, "sha1");
+        let base = json!({ "conclusion": "failure", "attribution": "ambiguous" });
+        poll(&k, vec![ambiguous_check("k1", "sha1", base.clone())]);
+        k.clear_ownership_hold(&c.id, None).unwrap();
+        poll(&k, vec![ambiguous_check("k1", "sha1", base.clone())]);
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        let variants = [
+            // 结论变了（重跑后成了 cancelled，仍按失败处理）。
+            ambiguous_check(
+                "k1",
+                "sha1",
+                json!({ "conclusion": "cancelled", "attribution": "ambiguous" }),
+            ),
+            // 分支变了。
+            ambiguous_check(
+                "k1",
+                "sha1",
+                json!({ "conclusion": "failure", "attribution": "ambiguous", "branch": "hotfix" }),
+            ),
+            // PR 关联变了。
+            ambiguous_check(
+                "k1",
+                "sha1",
+                json!({ "conclusion": "failure", "change_candidates": ["repo#7", "repo#8"] }),
+            ),
+            // 新的检查。
+            ambiguous_check("k2", "sha1", base.clone()),
+        ];
+        for (i, ev) in variants.into_iter().enumerate() {
+            poll(&k, vec![ev]);
+            assert!(k.effect_frozen(&merge).unwrap().is_some(), "第 {i} 种变化");
+            k.clear_ownership_hold(&c.id, None).unwrap();
+            assert!(k.effect_frozen(&merge).unwrap().is_none());
+        }
+        // 提交变了：同一事件 ID 改报到别的提交，不再对得上绑定的 SHA，也就不冻结（对不上待执行合并）。
+        poll(&k, vec![ambiguous_check("k1", "sha-old", base.clone())]);
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        // 摘要本身随提交变化。
+        assert_ne!(
+            check_digest(&ambiguous_check("k1", "sha1", base.clone())),
+            check_digest(&ambiguous_check("k1", "sha-old", base.clone()))
+        );
+        // 合并换成新申请（限流后重新申请），同一条检查重新判断。
+        k.record_effect_failed_as(&merge, "限流", Some(FAILURE_RATE_LIMITED))
+            .unwrap();
+        let again = followups(&k);
+        assert_eq!(again.len(), 1);
+        merge = again[0].record.id.clone();
+        k.approve_effect(&merge, None).unwrap();
+        poll(&k, vec![ambiguous_check("k1", "sha1", base)]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+    }
+
+    #[test]
+    fn candidates_check_recovers_after_clear_and_new_sha_refreezes() {
+        // 审计 007 G2：候选里有这个变更（#1/#99）的检查，提交和绑定的不同也冻结；
+        // 负责人解除后同一条不再冻结；承诺按新提交重新过闸门、合并绑定新 SHA 后重新判断。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let check = || {
+            ambiguous_check(
+                "k9",
+                "sha9",
+                json!({ "conclusion": "failure", "change_candidates": [CHANGE, "repo#99"] }),
+            )
+        };
+        poll(&k, vec![check()]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        k.clear_ownership_hold(&c.id, None).unwrap();
+        poll(&k, vec![check()]);
+        poll(&k, vec![check()]);
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        assert_eq!(holds_on(&k, &c.id), 1);
+        // 推了 sha2：承诺重开、旧合并作废；重新过闸门到 sha2，合并绑定新 SHA。
+        poll(
+            &k,
+            vec![change_event("u2", ExternalKind::ChangeUpdated, "sha2")],
+        );
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
+        gate(&k, &c.id, "sha2");
+        let m2 = approved_merge(&k, "sha2");
+        assert_ne!(m2, merge);
+        poll(&k, vec![check()]);
+        assert!(k.effect_frozen(&m2).unwrap().is_some());
     }
 
     #[test]
