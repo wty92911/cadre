@@ -1,0 +1,180 @@
+$ cadre brief
+[stderr]
+[31m✕[0m 这个命令要以会话身份执行，但没有找到环境变量 CADRE_SESSION_TOKEN
+  [2m原因 NO_TOKEN[0m
+  怎么办：先用 `cadre join --seat operator --scope <承诺ID>` 取得令牌，再 `export CADRE_SESSION_TOKEN=<令牌>`
+[exit 1]
+
+$ cadre status
+[1;38;5;61mcadre[0m  0 个目标 · 0 个会话运行中
+
+还没有目标。
+
+[2m→[0m cadre goal new --title <标题> --intent <意图>  [2m# 新建目标[0m
+[exit 0]
+
+$ cadre commit new --goal G-2 --title 交接包与闸门给出可直接复制的验收命令 --check test -f ok.txt
+○ [38;5;61mC-1[0m  交接包与闸门给出可直接复制的验收命令                  [2mG-2 · cadre/G-2/C-1[0m
+  [2m·[0m test -f ok.txt
+
+[2m→[0m cadre join --seat operator --scope C-1  [2m# 开工；或 cadre serve 自动派工[0m
+[exit 0]
+
+$ cadre checkpoint --situation 写好了一半 --next 补端到端测试
+[38;5;61mK-1[0m 已记下 [2mC-1 · 租约还剩 20 分钟[0m
+  [2m下一步：补端到端测试[0m
+
+[2m→[0m cadre run -- 'test -f ok.txt'  [2m# 验收检查[0m
+[2m→[0m cadre claim --commitment C-1 --receipt <凭证ID>  [2m# 检查都通过后[0m
+[2m→[0m cadre release --situation <现状> --next <下一步>  [2m# 做完或到时间[0m
+[exit 0]
+
+$ cadre run -- test -f ok.txt
+[stderr]
+[33m![0m test -f ok.txt  [2m·[0m [2m退出码 0 · 0 秒 · <sha> · 工作区有未提交改动 · 凭证 R-1[0m
+[33m![0m 工作区有未提交的改动：先提交（并推送），再重新 `cadre run`，才能作为完成凭证
+[exit 0]
+
+$ cadre claim --commitment C-1 --receipt R-1
+[stderr]
+[31m✕[0m 闸门未通过（2 项）；声明 L-1 已记录，承诺 C-1 保持 active
+  [2m·[0m 规则3（干净）：凭证 R-1 是在有未提交改动时跑的。复现：提交并推送改动后 `cadre run -- 'test -f ok.txt'`
+  [2m·[0m 规则4（检查）：检查 `test -f ok.txt` 没有满足的凭证，没有命令一致的凭证。复现：`cadre run -- 'test -f ok.txt'`
+  [2m原因 GATE_FAILED[0m
+  怎么办：按下面每一项处理（里面写了怎么复现），再用新的凭证重新 claim；觉得验收本身不对就 message 上报，不要改验收
+[exit 2]
+
+$ cadre status
+[1;38;5;61mcadre[0m  1 个目标 · 1 进行中 · 1 待开始 · 1 个会话运行中
+
+G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
+  ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+       [2m下一步：补端到端测试[0m
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
+
+[2m另有 1 个已关闭的目标未显示 · cadre status --all[0m
+[2m→[0m cadre show C-1  [2m# 看进展[0m
+[exit 0]
+
+$ cadre status --all
+[1;38;5;61mcadre[0m  2 个目标 · 1 进行中 · 1 待开始 · 1 个会话运行中
+
+G-1  旧目标                                                               [2mclosed[0m
+
+G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
+  ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+       [2m下一步：补端到端测试[0m
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
+
+[2m→[0m cadre show C-1  [2m# 看进展[0m
+[exit 0]
+
+$ cadre goal list
+[1;38;5;61mcadre[0m  2 个目标 · 1 进行中 · 1 待开始
+
+G-1  旧目标                                                               [2mclosed[0m
+
+G-2  修掉第一次自用暴露的摩擦                                               [2mopen[0m
+  ● C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+       [2m下一步：补端到端测试[0m
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
+
+[2m→[0m cadre show C-1  [2m# 看进展[0m
+[exit 0]
+
+$ cadre run -- test -f ok.txt
+[stderr]
+[32m✓[0m test -f ok.txt  [2m·[0m [2m退出码 0 · 0 秒 · <sha> · 凭证 R-2[0m
+[2m→[0m cadre claim --commitment C-1 --receipt R-2  [2m# 检查都通过后[0m
+[exit 0]
+
+$ cadre claim --commitment C-1 --receipt R-2
+[32m✓[0m 闸门通过 · [38;5;61mC-1[0m 已验收  [2m声明 L-2 · sha <sha> · 1 张凭证[0m
+
+[2m→[0m cadre release --situation <现状> --next <下一步>  [2m# 结束班次[0m
+[exit 0]
+
+$ cadre show C-1
+[32m✓[0m [38;5;61mC-1[0m  交接包与闸门给出可直接复制的验收命令         [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+  [2mG-2 · cadre/G-2/C-1 · 风险 medium[0m
+
+验收
+  [2m·[0m test -f ok.txt
+
+检查点
+  K-1  下一步：补端到端测试                                           [2mS-1 · 刚刚[0m
+
+凭证
+  [32m✓[0m R-1  test -f ok.txt                                          [2m退出码 0 · 刚刚[0m
+  [32m✓[0m R-2  test -f ok.txt                                          [2m退出码 0 · 刚刚[0m
+
+声明
+  [31m✕[0m L-1  闸门未过（2 项）                                  [2msha <sha> · 刚刚[0m
+  [32m✓[0m L-2  闸门通过                                          [2msha <sha> · 刚刚[0m
+
+[2m→[0m cadre show C-1 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show G-2
+[38;5;61mG-2[0m  修掉第一次自用暴露的摩擦                                               [2mopen[0m
+  [2m让新用户十分钟内跑通[0m
+
+  [32m✓[0m C-1  交接包与闸门给出可直接复制的验收命令       [2mS-1 · epoch 1 · 还剩 20 分钟[0m
+  ○ C-2  一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且…  [2m待开始[0m
+
+[2m→[0m cadre show G-2 --json  [2m# 完整字段[0m
+[exit 0]
+
+$ cadre show D-9
+[stderr]
+[31m✕[0m 找不到对象 D-9
+  [2m原因 NOT_FOUND[0m
+  怎么办：用 `cadre status` 看现有对象，或检查 ID 有没有写错
+[exit 1]
+
+$ cadre describe
+[1;38;5;61mcadre[0m  [2m组织协议 v1 · realm personal · <tmp>/ledger.db[0m
+
+[2m没有会话令牌（环境变量 CADRE_SESSION_TOKEN）[0m
+
+命令
+  cadre init
+      [2m建库[0m
+  cadre describe
+      [2m协议版本、当前令牌对应的席位与范围、命令清单[0m
+  cadre goal new --title T --intent I [--charter-file F] [--mode deliver] [--project <repo路径>]
+      [2m新建目标（Principal）[0m
+  cadre goal close <G-n> [--reason R] [--force]
+      [2m关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭[0m
+  cadre goal list | cadre status
+      [2m目标、承诺、租约、运行中的会话[0m
+  cadre commit new --goal G --title T [--check "<cmd>"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]
+      [2m新建承诺；有令牌时以会话身份，否则以 Principal[0m
+  cadre join --seat <席位> --scope <ID> [--runner manual] [--model M]
+      [2m开会话并取得租约，打印令牌[0m
+  cadre brief [--budget 8000] [--consume]
+      [2m当前会话的交接包[0m
+  cadre checkpoint --situation S --next N [--known …]… [--ruled-out …]… [--risk …]… [--question …]… [--artifact branch@sha]… [--confidence low|medium|high] [--cite …]… | --from-json <文件|->
+      [2m写检查点并续租[0m
+  cadre run -- <cmd…>
+      [2m执行命令并记录凭证（claim 要引用）[0m
+  cadre claim --commitment C [--sha SHA] --receipt R-1… [--notes …]
+      [2m提交完成声明并过闸门，不通过时退出码 2[0m
+  cadre decide --question Q --choice C --rationale R --cost X [--one-way]
+      [2m记录授权内的决定[0m
+  cadre message <范围> <正文> [--fyi] [--untrusted <来源>]
+      [2m给目标或承诺发消息[0m
+  cadre release --situation S --next N
+      [2m写最后一个检查点，释放租约，结束班次[0m
+  cadre show <ID> [--events] [--checkpoints]
+      [2m查看任意对象或它的事件[0m
+  cadre tick | cadre verify
+      [2m手动 tick；校验哈希链[0m
+  cadre serve [--runner claude-code] [--once]
+      [2m调度循环[0m
+  cadre mcp
+      [2mstdio MCP 服务[0m
+
+[2m→[0m cadre brief  [2m# 协议全文[0m
+[exit 0]
+

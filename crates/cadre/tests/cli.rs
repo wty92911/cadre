@@ -211,7 +211,7 @@ fn human_output_is_chinese_and_errors_go_to_stderr() {
     assert_eq!(out.code, 1);
     assert!(out.stdout.is_empty());
     assert!(
-        out.stderr.contains("NO_TOKEN") && out.stderr.contains("→ "),
+        out.stderr.contains("NO_TOKEN") && out.stderr.contains("怎么办："),
         "{}",
         out.stderr
     );
@@ -1411,4 +1411,160 @@ fn mcp_evidence_tool_records_reported_evidence() {
         json!({"source": "", "query": "q", "result": ""}),
     );
     assert!(err);
+}
+
+// ------------------------------------------------------------------ 快照：有色与 NO_COLOR
+
+/// 按呈现模式跑一遍各命令，把人看的输出拼成一份记录，和 tests/snapshots/ 下的快照比对。
+/// 更新快照：`UPDATE_SNAPSHOTS=1 cargo test -p cadre --test cli snapshot`。
+fn transcript(color: bool) -> String {
+    let env = Env::new();
+    let mode: &[(&str, &str)] = if color {
+        &[("CLICOLOR_FORCE", "1"), ("COLUMNS", "80")]
+    } else {
+        &[("NO_COLOR", "1"), ("COLUMNS", "80")]
+    };
+    let mut log = String::new();
+    let mut step = |token: Option<&str>, args: &[&str]| -> Out {
+        let mut c = env.command(token, &env.repo);
+        c.env_remove("NO_COLOR").env_remove("CLICOLOR_FORCE");
+        for (k, v) in mode {
+            c.env(k, v);
+        }
+        let o = c.args(args).output().expect("运行 cadre");
+        let out = Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        };
+        log.push_str(&format!("$ cadre {}\n", args.join(" ")));
+        log.push_str(&out.stdout);
+        if !out.stderr.is_empty() {
+            log.push_str("[stderr]\n");
+            log.push_str(&out.stderr);
+        }
+        log.push_str(&format!("[exit {}]\n\n", out.code));
+        out
+    };
+
+    step(None, &["brief"]);
+    step(None, &["status"]);
+    env.p(&["goal", "new", "--title", "旧目标", "--intent", "已经做完"]);
+    env.p(&["goal", "close", "G-1"]);
+    let repo = env.repo.display().to_string();
+    env.p(&[
+        "goal",
+        "new",
+        "--title",
+        "修掉第一次自用暴露的摩擦",
+        "--intent",
+        "让新用户十分钟内跑通",
+        "--project",
+        &repo,
+    ]);
+    step(
+        None,
+        &[
+            "commit",
+            "new",
+            "--goal",
+            "G-2",
+            "--title",
+            "交接包与闸门给出可直接复制的验收命令",
+            "--check",
+            "test -f ok.txt",
+        ],
+    );
+    env.p(&[
+        "commit",
+        "new",
+        "--goal",
+        "G-2",
+        "--title",
+        "一个非常长的承诺标题，用来检查按终端宽度截断时以省略号结尾而且 ID 不被截断",
+        "--check",
+        "true",
+    ]);
+    let token = env.join("C-1");
+    step(
+        Some(&token),
+        &[
+            "checkpoint",
+            "--situation",
+            "写好了一半",
+            "--next",
+            "补端到端测试",
+        ],
+    );
+    std::fs::write(env.repo.join("scratch.txt"), "未提交\n").unwrap();
+    step(Some(&token), &["run", "--", "test -f ok.txt"]);
+    step(
+        Some(&token),
+        &["claim", "--commitment", "C-1", "--receipt", "R-1"],
+    );
+    step(None, &["status"]);
+    step(None, &["status", "--all"]);
+    step(None, &["goal", "list"]);
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-q", "-m", "scratch"]);
+    step(Some(&token), &["run", "--", "test -f ok.txt"]);
+    step(
+        Some(&token),
+        &["claim", "--commitment", "C-1", "--receipt", "R-2"],
+    );
+    step(None, &["show", "C-1"]);
+    step(None, &["show", "G-2"]);
+    step(None, &["show", "D-9"]);
+    step(None, &["describe"]);
+
+    // 每次运行都不同的部分：临时目录、提交 sha。
+    let mut log = log.replace(&env._dir.path().display().to_string(), "<tmp>");
+    for sha in git(&env.repo, &["log", "--format=%H"]).lines() {
+        log = log.replace(&sha[..10], "<sha>");
+    }
+    for n in 1..10 {
+        log = log.replace(&format!("· {n} 秒 ·"), "· 0 秒 ·");
+    }
+    log
+}
+
+fn check_snapshot(name: &str, actual: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/snapshots")
+        .join(name);
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() || !path.exists() {
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        expected == actual,
+        "快照 {name} 不一致；确认新输出正确后用 UPDATE_SNAPSHOTS=1 重新生成。\n--- 新输出 ---\n{actual}"
+    );
+}
+
+#[test]
+fn snapshot_no_color() {
+    let t = transcript(false);
+    assert!(!t.contains('\x1b'), "NO_COLOR 下不能有转义序列");
+    check_snapshot("no_color.txt", &t);
+}
+
+#[test]
+fn snapshot_color() {
+    let t = transcript(true);
+    assert!(t.contains("\x1b[32m✓\x1b[0m"), "有色模式下 ✓ 是绿色");
+    check_snapshot("color.txt", &t);
+}
+
+#[test]
+fn json_output_has_no_color_even_when_forced() {
+    let env = Env::new();
+    let o = env
+        .command(None, &env.repo)
+        .env("CLICOLOR_FORCE", "1")
+        .args(["--json", "status"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&o.stdout).contains('\x1b'));
 }

@@ -180,7 +180,13 @@ pub fn render_error(s: &Style, err: &CliError) -> String {
         lines.push(format!("  {} {d}", s.mark(Mark::Sep)));
     }
     lines.push(format!("  {}", s.dim(&format!("原因 {}", err.code))));
-    lines.push(s.next(&err.fix));
+    // 怎么办：是命令就给可粘贴的 `→`，否则写成明确的动作。
+    let fix = err.fix.trim();
+    if fix.starts_with("cadre ") || crate::style::split_next(fix).1.is_some() {
+        lines.push(s.next(fix));
+    } else {
+        lines.push(format!("  怎么办：{fix}"));
+    }
     lines.join("\n")
 }
 
