@@ -217,6 +217,17 @@ fn remaining(expires_at: Timestamp, now: Timestamp) -> String {
     }
 }
 
+/// 距今多久的中文描述（向下取整，不足一分钟写“刚刚”）。
+fn ago(at: Timestamp, now: Timestamp) -> String {
+    let secs = ((now - at) / 1000).max(0);
+    match secs {
+        0..=59 => "刚刚".to_string(),
+        60..=3599 => format!("{} 分钟前", secs / 60),
+        3600..=86399 => format!("{} 小时前", secs / 3600),
+        _ => format!("{} 天前", secs / 86400),
+    }
+}
+
 /// 给人看的命令里需要引用时，整串用单引号包起来。
 pub fn shell_quote(s: &str) -> String {
     if !s.is_empty()
@@ -435,12 +446,25 @@ pub fn goal_new(ctx: &Ctx, i: GoalNewIn) -> CliResult<Reply> {
 }
 
 fn overview_data(k: &Kernel) -> CliResult<Value> {
+    let t = now();
     let mut goals = Vec::new();
     for g in k.goals()? {
         let mut cs = Vec::new();
         for c in k.commitments_of(&g.id)? {
             let lease = k.lease(&c.id)?;
-            cs.push(json!({"commitment": c, "lease": lease_json(&lease)}));
+            let latest = k.checkpoints(&c.id, 1)?.into_iter().next().map(|cp| {
+                json!({
+                    "id": cp.id,
+                    "next_action": cp.next_action,
+                    "at": cp.at,
+                    "age_ms": (t - cp.at).max(0),
+                })
+            });
+            cs.push(json!({
+                "commitment": c,
+                "lease": lease_json(&lease),
+                "latest_checkpoint": latest,
+            }));
         }
         let lease = k.lease(&g.id)?;
         goals.push(json!({"goal": g, "lease": lease_json(&lease), "commitments": cs}));
@@ -484,6 +508,14 @@ fn overview_human(data: &Value, with_sessions: bool) -> String {
                 cm["title"].as_str().unwrap_or(""),
                 holder
             );
+            if let Some(cp) = c["latest_checkpoint"].as_object() {
+                let _ = writeln!(
+                    h,
+                    "    下一步：{}（{}）",
+                    cp["next_action"].as_str().unwrap_or(""),
+                    ago(cp["at"].as_i64().unwrap_or(0), t)
+                );
+            }
         }
     }
     if with_sessions {
@@ -965,4 +997,21 @@ pub fn verify(ctx: &Ctx) -> CliResult<Reply> {
         json!({"events": n, "intact": true}),
         format!("哈希链完整：{n} 条事件"),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ago;
+
+    #[test]
+    fn ago_formats_elapsed_time() {
+        let now = 10 * 86_400_000;
+        assert_eq!(ago(now, now), "刚刚");
+        assert_eq!(ago(now + 5_000, now), "刚刚", "时钟回拨按刚刚算");
+        assert_eq!(ago(now - 59_999, now), "刚刚");
+        assert_eq!(ago(now - 60_000, now), "1 分钟前");
+        assert_eq!(ago(now - 3_599_000, now), "59 分钟前");
+        assert_eq!(ago(now - 3_600_000, now), "1 小时前");
+        assert_eq!(ago(now - 86_400_000, now), "1 天前");
+    }
 }

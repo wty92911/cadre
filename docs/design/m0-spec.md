@@ -94,7 +94,7 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 | `cadre init` | 建库 |
 | `cadre describe` | 协议版本、当前令牌对应的席位与范围、命令清单 |
 | `cadre goal new --title --intent [--charter-file] [--mode] [--project <repo路径>]` | Principal |
-| `cadre goal list` / `cadre status` | 目标、承诺、租约、运行中的会话 |
+| `cadre goal list` / `cadre status` | 目标、承诺、租约、运行中的会话；每个有检查点的承诺附最新 next_action 与距今时长（JSON：`latest_checkpoint`） |
 | `cadre commit new --goal G --title [--check "<cmd>"]… [--criterion …]… [--risk] [--traces …]… [--branch]` | 有令牌时以会话身份开，否则以 Principal 身份 |
 | `cadre join --seat <s> --scope <id> [--runner manual] [--model …]` | 开会话，打印令牌（给任意 ADE 里的 agent 用）|
 | `cadre brief [--budget 8000] [--consume]` | 当前会话的交接包；`--consume` 把编进来的消息标为已消费 |
