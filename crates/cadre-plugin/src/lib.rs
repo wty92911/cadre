@@ -25,7 +25,7 @@ pub mod config;
 mod wiring;
 
 pub use config::{PluginsFile, load_plugins};
-pub use wiring::Wiring;
+pub use wiring::{Wiring, unrouted_line};
 
 #[cfg(test)]
 mod e2e;

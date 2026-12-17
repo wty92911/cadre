@@ -530,6 +530,15 @@ fn h3_review_and_check_route_by_change_and_head() {
     );
     // 无关的：议题评论、推到 main 的负责人推送、main 上的工作流运行（head 不同）。
     assert_eq!(polled.unrouted, 3);
+    // 审计 005 E3：没挂到承诺上的事件落账可查，带来源和原因。
+    assert_eq!(polled.unrouted_records.len(), 3);
+    assert!(
+        polled
+            .unrouted_records
+            .iter()
+            .all(|u| u.source == "github" && !u.reason.is_empty() && !u.event_id.is_empty())
+    );
+    assert_eq!(k.unrouted(None).unwrap().len(), 3);
     assert_eq!(polled.recorded.len(), 5);
     // 夹具里 PR 的 head（aaa111）不是验收的提交：PR 已开这条就按 head 漂移重开承诺（C-32）；
     // 同 head 的失败检查照常落账，承诺已在进行中，不再重开，仍发 actionable 消息要求返工。

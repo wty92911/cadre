@@ -6,17 +6,18 @@
 //!   change.open 执行结果的 `change`（没有时退回 `external_ref`），就落到那个承诺上。
 //!   事件自身的链接（评审、运行的地址）不参与路由。
 //!   旧格式开单（执行结果没有 `change`）另认插件在 `data.change_link` 给的变更链接，只和
-//!   同插件 change.open 执行结果的 `external_ref` 逐字相等才算（审计 004 A2）；带变更关联却
-//!   对不上的事件会暂停旧开单上已批准、未执行的合并。
+//!   同插件 change.open 执行结果的 `external_ref` 逐字相等（不去空白）才算，命中多个承诺就不认
+//!   （审计 004 A2、005 F1）；带变更关联却对不上的事件会暂停旧开单上已批准、未执行的合并。
 //! - `check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近一次落账的
 //!   change.* 事件或过闸门声明里的 sha，取较新的）。没带 `change` 的检查只在活动变更里按 head
 //!   和来源分支（`data.branch`）找，候选不唯一就不路由、不返工（审计 004 B1）。
-//! - 对不上的事件不落账（只推进游标）。
+//! - 对不上的事件不挂到承诺上，也不唤醒谁；在 `plugin:<插件ID>` 流上落一条 `external.unrouted`
+//!   （事件 ID、来源、候选、原因），供 status / report / serve 给值守人看（审计 005 E3）。
 //! - `review.submitted` 且 `data.verdict = request_changes`、`check.completed` 且
 //!   `data.conclusion = failure`：已验收的承诺重开为 active（可派工），并发 actionable 消息；
 //!   其余事件发 fyi 消息。
 //! - 验收漂移即重开（VER-10）：`change.opened` / `change.updated` 的 `head_sha` 不等于已验收承诺
-//!   最近一次验收的提交，或承诺上绑定当前验收提交的 git.merge 执行失败、插件归为 `rejected`，
+//!   最近一次验收的提交，或承诺上绑定当前验收提交的 git.merge 执行失败、插件归为 `head_mismatch`，
 //!   承诺重开为 active（`commitment.updated` 带 `reason`、`drift_head`）并发 actionable 消息。
 //!   同一个 head 只自动重开一次；再出现时承诺不动，给目标发 actionable 消息请负责人处理。
 //!   按每个变更本批的最终 head 判断；插件给了 `occurred_at` 时，迟到的旧事件不覆盖更新的 head
@@ -40,8 +41,10 @@ use crate::{Ctx, Kernel, invalid_state, query as q};
 pub struct RoutedPoll {
     /// 新落账的事件。
     pub recorded: Vec<Event>,
-    /// 对不上任何承诺、没有落账的事件数。
+    /// 对不上任何承诺、没有挂到承诺上的事件数。
     pub unrouted: usize,
+    /// 本轮新落的 `external.unrouted` 记录（同一来源、事件、原因以前记过的不重复记）。
+    pub unrouted_records: Vec<UnroutedRecord>,
     /// 被唤醒的承诺。
     pub wakes: Vec<Wake>,
 }
@@ -89,20 +92,45 @@ impl Kernel {
         self.set_plugin_trust(trust.clone());
         self.write(|cx| {
             let plugin = trust.plugin.clone();
-            let mut unrouted = 0;
+            let mut misses: Vec<UnroutedRecord> = Vec::new();
             let mut orphans = 0;
-            let recorded = observe_batch(cx, trust, expected_cursor, poll, &mut |conn, ev| {
-                let owner = route_owner(conn, &plugin, ev)?;
-                if owner.is_none() {
-                    unrouted += 1;
-                    if ev.kind != ExternalKind::CheckCompleted
-                        && nonempty(ev.change.as_deref()).is_some()
-                    {
-                        orphans += 1;
-                    }
+            let recorded =
+                observe_batch(
+                    cx,
+                    trust,
+                    expected_cursor,
+                    poll,
+                    &mut |conn, ev| match route_owner(conn, &plugin, ev)? {
+                        Ok(owner) => Ok(Some(owner)),
+                        Err((reason, candidates)) => {
+                            if ev.kind != ExternalKind::CheckCompleted
+                                && nonempty(ev.change.as_deref()).is_some()
+                            {
+                                orphans += 1;
+                            }
+                            misses.push(UnroutedRecord {
+                                source: plugin.clone(),
+                                event_id: ev.id.clone(),
+                                kind: ev.kind.as_str().to_string(),
+                                external_ref: nonempty(Some(&ev.external_ref)).map(str::to_string),
+                                change: ev.change.clone(),
+                                head_sha: ev.head_sha.clone(),
+                                stage: UNROUTED_STAGE_ROUTE.into(),
+                                reason,
+                                candidates,
+                                occurred_at: ev.occurred_at,
+                            });
+                            Ok(None)
+                        }
+                    },
+                )?;
+            let unrouted = misses.len();
+            let mut unrouted_records = Vec::new();
+            for m in misses {
+                if let Some(e) = record_unrouted(cx, m)? {
+                    unrouted_records.push(e);
                 }
-                Ok(owner)
-            })?;
+            }
             if orphans > 0 {
                 pause_legacy_merges(cx, &plugin, orphans)?;
             }
@@ -129,8 +157,60 @@ impl Kernel {
             Ok(RoutedPoll {
                 recorded: recorded.into_iter().map(|(_, e)| e).collect(),
                 unrouted,
+                unrouted_records,
                 wakes,
             })
+        })
+    }
+
+    /// 记一条观察阶段出错（审计 005 E3）：副作用 `effect` 的 `effect.observe` 失败。
+    /// 同一副作用、同一原因只记一次；返回是否新记了。
+    pub fn record_observe_error(&self, plugin: &str, effect: &str, error: &str) -> Result<bool> {
+        self.write(|cx| {
+            let st = effect_state(cx.conn, effect)?;
+            let rec = UnroutedRecord {
+                source: plugin.to_string(),
+                event_id: effect.to_string(),
+                kind: "effect.observe".into(),
+                external_ref: st.outcome.as_ref().and_then(|o| o.external_ref.clone()),
+                change: None,
+                head_sha: None,
+                stage: UNROUTED_STAGE_OBSERVE.into(),
+                reason: format!("查询副作用是否生效时出错：{}", clip(error, 200)),
+                candidates: vec![st.record.scope.clone()],
+                occurred_at: None,
+            };
+            Ok(record_unrouted(cx, rec)?.is_some())
+        })
+    }
+
+    /// 所有 `external.unrouted` 记录，按落账顺序；`since` 给了就只要这之后（含）落账的。
+    pub fn unrouted(&self, since: Option<Timestamp>) -> Result<Vec<(Event, UnroutedRecord)>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare_cached(&format!(
+                    "SELECT {} FROM events WHERE kind = ?1 AND at >= ?2 ORDER BY pos",
+                    crate::store::RAW_COLS
+                ))
+                .st()?;
+            let raws = stmt
+                .query_map(
+                    rusqlite::params![kinds::EXTERNAL_UNROUTED, since.unwrap_or(i64::MIN)],
+                    crate::store::raw_from_row,
+                )
+                .st()?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .st()?;
+            let mut out = Vec::new();
+            for raw in raws {
+                let e = raw.decode()?;
+                let rec: UnroutedRecord =
+                    serde_json::from_value(e.payload.clone()).map_err(|err| {
+                        crate::store::storage(format!("external.unrouted 记录格式不对：{err}"))
+                    })?;
+                out.push((e, rec));
+            }
+            Ok(out)
         })
     }
 
@@ -701,39 +781,51 @@ fn nonempty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// 路由结果：对不上时带原因和候选（审计 005 E3）。
+type Route = std::result::Result<Id, (String, Vec<Id>)>;
+
+fn miss(reason: impl Into<String>) -> Route {
+    Err((reason.into(), Vec::new()))
+}
+
 /// 事件该落到哪个承诺：按所属变更请求找；检查结果还要核对当前 head。
-fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Option<Id>> {
+fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Route> {
     let change = nonempty(ev.change.as_deref());
     if ev.kind != ExternalKind::CheckCompleted {
         let key = change.or(nonempty(Some(&ev.external_ref)));
         let Some(k) = key else {
-            return Ok(None);
+            return Ok(miss("事件没有变更关联，也没有链接"));
         };
         if let Some(c) = change_owner(conn, plugin, k)? {
-            return Ok(Some(c));
+            return Ok(Ok(c));
         }
-        // 旧格式开单（执行结果只有链接、没有 `change`）的别名（审计 004 A2）：
+        // 旧格式开单（执行结果只有链接、没有 `change`）的别名（审计 004 A2、005 F1）：
         // 插件在 `data.change_link` 给出变更请求的链接，只和同插件的旧 change.open
-        // 执行结果的 `external_ref` 逐字相等时才认。
+        // 执行结果的 `external_ref` 逐字相等、且只命中一个承诺时才认。
         return match (change, ev.data.get("change_link").and_then(Value::as_str)) {
             (Some(_), Some(link)) => legacy_change_owner(conn, plugin, link),
-            _ => Ok(None),
+            _ => Ok(miss("没有承诺开过这个变更请求")),
         };
     }
     // 检查结果：没有提交 SHA 就无从核对，不路由。
     let Some(sha) = nonempty(ev.head_sha.as_deref()) else {
-        return Ok(None);
+        return Ok(miss("检查结果没有提交 SHA，无从核对"));
     };
     if let Some(k) = change {
         // 插件给了变更关联：只认这一个。
         let Some(c) = change_owner(conn, plugin, k)? else {
-            return Ok(None);
+            return Ok(miss("没有承诺开过这个变更请求"));
         };
-        return Ok((current_head(conn, &c, plugin)?.as_deref() == Some(sha)).then_some(c));
+        return Ok(if current_head(conn, &c, plugin)?.as_deref() == Some(sha) {
+            Ok(c)
+        } else {
+            Err(("检查的提交不是变更当前的 head".into(), vec![c]))
+        });
     }
     // 只有提交级结果（审计 004 B1）：按活动（未关闭未合并）变更、head 和来源分支缩小候选；
     // 仍不唯一或来源分支不符就不路由（留在插件流上告警），不重开、不作废。
     let branch = ev.data.get("branch").and_then(Value::as_str);
+    let mut by_head = Vec::new();
     let mut found = Vec::new();
     for c in changed_commitments(conn, plugin)? {
         if !change_active(conn, &c, plugin)?
@@ -741,6 +833,7 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
         {
             continue;
         }
+        by_head.push(c.clone());
         if let Some(b) = branch
             && q::commitment(conn, &c)?.branch.as_deref() != Some(b)
         {
@@ -748,7 +841,15 @@ fn route_owner(conn: &Connection, plugin: &str, ev: &WatchEvent) -> Result<Optio
         }
         found.push(c);
     }
-    Ok(if found.len() == 1 { found.pop() } else { None })
+    Ok(match found.len() {
+        1 => Ok(found.remove(0)),
+        0 if by_head.is_empty() => miss("没有活动变更的 head 是这个提交"),
+        0 => Err(("来源分支和 head 相同的活动变更都对不上".into(), by_head)),
+        _ => Err((
+            "检查只有提交、没有变更关联，多个活动变更都对得上".into(),
+            found,
+        )),
+    })
 }
 
 /// 承诺上 `plugin` 开出的变更请求是否还开着：最近一条 change.* 不是关闭或合并。
@@ -928,12 +1029,58 @@ fn pause_legacy_merges(cx: &Ctx<'_>, plugin: &str, orphans: usize) -> Result<()>
     Ok(())
 }
 
+/// 记一条 `external.unrouted`（落在 `plugin:<插件ID>` 流上）。同一来源、事件 ID、原因已经记过
+/// 就不再记，返回 None。
+fn record_unrouted(cx: &Ctx<'_>, rec: UnroutedRecord) -> Result<Option<UnroutedRecord>> {
+    let seen: bool = cx
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE kind = ?1
+               AND json_extract(payload, '$.source') = ?2
+               AND json_extract(payload, '$.event_id') = ?3
+               AND json_extract(payload, '$.reason') = ?4)",
+            rusqlite::params![
+                kinds::EXTERNAL_UNROUTED,
+                rec.source,
+                rec.event_id,
+                rec.reason
+            ],
+            |r| r.get(0),
+        )
+        .st()?;
+    if seen {
+        return Ok(None);
+    }
+    let stream = format!("plugin:{}", rec.source);
+    let d = Draft::new(
+        &stream,
+        kinds::EXTERNAL_UNROUTED,
+        &wiring_actor(),
+        to_value(&rec)?,
+    )
+    .taint(Taint::Untrusted {
+        source: format!("plugin:{}", rec.source),
+    });
+    cx.emit(d)?;
+    Ok(Some(rec))
+}
+
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut t: String = s.chars().take(max).collect();
+        t.push('…');
+        t
+    }
+}
+
 /// 旧格式开单的别名：同插件、`outcome.change` 为空、`outcome.external_ref` 恰为 `link` 的
 /// change.open 执行结果属于哪个承诺。新格式开单不走这里，免得链接和稳定引用混认。
-fn legacy_change_owner(conn: &Connection, plugin: &str, link: &str) -> Result<Option<Id>> {
-    let link = link.trim();
-    if link.is_empty() {
-        return Ok(None);
+fn legacy_change_owner(conn: &Connection, plugin: &str, link: &str) -> Result<Route> {
+    // 逐字比较，不去空白（审计 005 F1）；全空白的链接当没有。
+    if link.trim().is_empty() {
+        return Ok(miss("没有承诺开过这个变更请求"));
     }
     let mut stmt = conn
         .prepare_cached(
@@ -950,16 +1097,22 @@ fn legacy_change_owner(conn: &Connection, plugin: &str, link: &str) -> Result<Op
         .st()?
         .collect::<std::result::Result<Vec<_>, _>>()
         .st()?;
+    let mut found: Vec<Id> = Vec::new();
     for id in ids {
         let st = effect_state(conn, &id)?;
         if st.record.request.plugin == plugin
             && st.record.request.kind == EffectKind::ChangeOpen
+            && !found.contains(&st.record.scope)
             && q::find_commitment(conn, &st.record.scope)?.is_some()
         {
-            return Ok(Some(st.record.scope));
+            found.push(st.record.scope);
         }
     }
-    Ok(None)
+    Ok(match found.len() {
+        0 => miss("没有承诺开过这个变更请求（旧开单链接也对不上）"),
+        1 => Ok(found.remove(0)),
+        _ => Err(("旧开单链接命中多个承诺，归属有冲突，不认".into(), found)),
+    })
 }
 
 fn verified_commitments(conn: &Connection) -> Result<Vec<Commitment>> {
@@ -1887,6 +2040,129 @@ mod tests {
         stray.change = Some("repo#10".into());
         stray.data = json!({ "verdict": "request_changes", "change_link": "plat://changes/10" });
         assert_eq!(poll(&k, vec![stray]).unrouted, 1);
+    }
+
+    /// 新开一个承诺，过闸门，按旧格式（只有链接）记下它的 change.open 执行结果。
+    fn legacy_open(k: &Kernel, g: &str, sha: &str, link: &str) -> Id {
+        let c = k
+            .open_commitment_by(
+                &Actor::Principal,
+                NewCommitment {
+                    goal: g.to_string(),
+                    title: "旧开单".into(),
+                    traces_to: vec![],
+                    acceptance: Acceptance {
+                        checks: vec![],
+                        criteria: vec![],
+                    },
+                    risk: Risk::Low,
+                    branch: None,
+                },
+                WriteOpts::default(),
+            )
+            .unwrap();
+        gate(k, &c.id, sha);
+        let open = k
+            .request_followup_effects(PLAT, &[EffectKind::ChangeOpen])
+            .unwrap();
+        let open = open.iter().find(|e| e.record.scope == c.id).unwrap();
+        k.record_effect_executed(
+            &open.record.id,
+            EffectOutcome {
+                external_ref: Some(link.into()),
+                change: None,
+                detail: Value::Null,
+            },
+        )
+        .unwrap();
+        c.id
+    }
+
+    #[test]
+    fn legacy_alias_is_verbatim_and_refuses_multiple_candidates() {
+        // 审计 005 F1：逐字比较（不去空白）；同一链接命中多个旧开单就不认。
+        let (k, g) = kernel_and_goal();
+        let a = legacy_open(&k, &g, "sha1", "plat://changes/9");
+        let mut padded = change_event("r1", ExternalKind::ReviewSubmitted, "sha1");
+        padded.change = Some("repo#9".into());
+        padded.data = json!({ "verdict": "request_changes", "change_link": " plat://changes/9" });
+        assert_eq!(poll(&k, vec![padded]).unrouted, 1);
+        assert!(updates(&k, &a).is_empty(), "去空白后才对得上的不认");
+
+        let b = legacy_open(&k, &g, "sha2", "plat://changes/9");
+        let mut rc = change_event("r2", ExternalKind::ReviewSubmitted, "sha1");
+        rc.change = Some("repo#9".into());
+        rc.data = json!({ "verdict": "request_changes", "change_link": "plat://changes/9" });
+        let p = poll(&k, vec![rc]);
+        assert_eq!(p.unrouted, 1);
+        assert!(p.wakes.is_empty());
+        assert!(updates(&k, &a).is_empty() && updates(&k, &b).is_empty());
+        let rec = p.unrouted_records.last().unwrap();
+        assert_eq!(rec.event_id, "r2");
+        assert!(rec.reason.contains("多个承诺"), "{}", rec.reason);
+        let mut cands = rec.candidates.clone();
+        cands.sort();
+        let mut want = vec![a.clone(), b.clone()];
+        want.sort();
+        assert_eq!(cands, want);
+    }
+
+    #[test]
+    fn unrouted_events_are_recorded_once_with_reason_and_candidates() {
+        // 审计 005 E3：对不上的事件落 external.unrouted，可查询；同一事件同一原因只记一次。
+        let (k, g) = kernel_and_goal();
+        let c = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
+        let mut stray = change_event("s1", ExternalKind::ReviewSubmitted, "sha1");
+        stray.change = Some("repo#404".into());
+        stray.data = json!({ "verdict": "request_changes" });
+        let p = poll(&k, vec![stray.clone()]);
+        assert_eq!(p.unrouted, 1);
+        assert_eq!(p.unrouted_records.len(), 1);
+        let rec = &p.unrouted_records[0];
+        assert_eq!(rec.source, PLAT);
+        assert_eq!(rec.event_id, "s1");
+        assert_eq!(rec.kind, "review.submitted");
+        assert_eq!(rec.stage, UNROUTED_STAGE_ROUTE);
+        assert_eq!(rec.change.as_deref(), Some("repo#404"));
+        assert!(!rec.reason.is_empty());
+        assert!(updates(&k, &c.id).is_empty());
+
+        // 旧 head 上的检查：有候选、原因写明。
+        let mut old = change_event("k1", ExternalKind::CheckCompleted, "sha0");
+        old.change = Some("repo#1".into());
+        old.data = json!({ "conclusion": "failure" });
+        let p = poll(&k, vec![old]);
+        assert_eq!(p.unrouted_records[0].candidates, vec![c.id.clone()]);
+        assert!(p.unrouted_records[0].reason.contains("head"));
+
+        // 插件重发同一事件：游标照推，不重复记。
+        let p = poll(&k, vec![stray]);
+        assert_eq!(p.unrouted, 1);
+        assert!(p.unrouted_records.is_empty());
+        let all = k.unrouted(None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].0.stream, format!("plugin:{PLAT}"));
+        assert_eq!(all[0].0.kind, kinds::EXTERNAL_UNROUTED);
+        assert!(k.unrouted(Some(all[1].0.at + 1)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn observe_errors_are_recorded_once() {
+        let (k, g) = kernel_and_goal();
+        let c = add_verified(&k, &g, "cadre/G-1/C-1", "sha1", "repo#1");
+        let e = k
+            .effects()
+            .unwrap()
+            .into_iter()
+            .find(|e| e.record.scope == c.id)
+            .unwrap();
+        assert!(k.record_observe_error(PLAT, &e.record.id, "502").unwrap());
+        assert!(!k.record_observe_error(PLAT, &e.record.id, "502").unwrap());
+        assert!(k.record_observe_error(PLAT, &e.record.id, "503").unwrap());
+        let all = k.unrouted(None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].1.stage, UNROUTED_STAGE_OBSERVE);
+        assert_eq!(all[0].1.candidates, vec![c.id]);
     }
 
     #[test]

@@ -21,7 +21,12 @@ pub struct ServeIn {
     pub work_root: Option<PathBuf>,
     pub once: bool,
     pub plugins: Option<PathBuf>,
+    /// 只轮询模式：不构造运行器、不派会话（审计 005 试运行前提 1）。
+    pub no_dispatch: bool,
 }
+
+/// 只轮询模式启动时的醒目提示。
+pub const NO_DISPATCH_BANNER: &str = "! 只轮询模式：不派任何会话、不启动运行器；工作、验收和交班由你手工完成。插件照常轮询、开变更请求、执行已批准的副作用";
 
 /// 按插件配置启动插件（协议 §8）。默认读账本旁的 `plugins.toml`；文件不存在就不启插件。
 fn start_plugins(ctx: &Ctx, path: Option<PathBuf>) -> CliResult<Option<(Wiring, Kernel)>> {
@@ -77,24 +82,35 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
     };
     let poll = config.poll_interval;
     let mut plugins = start_plugins(ctx, i.plugins)?;
-    let mut state = DispatchState::new(config).map_err(|e| {
-        CliError::new(
-            "RUNNER_UNAVAILABLE",
-            format!("无法启动调度器：{e:#}"),
-            "运行器可选 claude-code、codex、script；确认对应命令（claude / codex）在 PATH 里，或用 --runner 换一个",
-        )
-    })?;
+    // 只轮询模式下不构造调度器：运行器不检查、不启动，也就不可能派出会话。
+    let mut state = if i.no_dispatch {
+        None
+    } else {
+        Some(DispatchState::new(config).map_err(|e| {
+            CliError::new(
+                "RUNNER_UNAVAILABLE",
+                format!("无法启动调度器：{e:#}"),
+                "运行器可选 claude-code、codex、script；确认对应命令（claude / codex）在 PATH 里，或用 --runner 换一个；只想轮询插件就加 --no-dispatch",
+            )
+        })?)
+    };
 
     if i.once {
-        let mut lines = plugin_round(&mut plugins);
-        let dispatched = run_once(&mut state).map_err(|e| {
-            CliError::new(
-                "DISPATCH",
-                format!("调度出错：{e:#}"),
-                "查看错误信息；账本没有损坏的话，修好后重跑",
-            )
-        })?;
-        lines.extend(dispatched);
+        let mut lines = Vec::new();
+        if state.is_none() {
+            lines.push(NO_DISPATCH_BANNER.to_string());
+        }
+        lines.extend(plugin_round(&mut plugins));
+        if let Some(state) = state.as_mut() {
+            let dispatched = run_once(state).map_err(|e| {
+                CliError::new(
+                    "DISPATCH",
+                    format!("调度出错：{e:#}"),
+                    "查看错误信息；账本没有损坏的话，修好后重跑",
+                )
+            })?;
+            lines.extend(dispatched);
+        }
         let human = if lines.is_empty() {
             "本轮没有要做的事".to_string()
         } else {
@@ -109,24 +125,35 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
         ctrlc::set_handler(move || stop.store(true, Ordering::SeqCst))
             .map_err(|e| CliError::new("INTERNAL", format!("无法注册 Ctrl-C 处理：{e}"), "重试"))?;
     }
-    emit(
-        json,
-        &[format!(
-            "调度器已启动：账本 {}，运行器 {}，并发 {}，Ctrl-C 退出",
-            state.config.db.display(),
-            state.config.runner,
-            state.config.max_concurrency
-        )],
-    );
+    match &state {
+        Some(state) => emit(
+            json,
+            &[format!(
+                "调度器已启动：账本 {}，运行器 {}，并发 {}，Ctrl-C 退出",
+                state.config.db.display(),
+                state.config.runner,
+                state.config.max_concurrency
+            )],
+        ),
+        None => emit(
+            json,
+            &[
+                NO_DISPATCH_BANNER.to_string(),
+                format!("只轮询已启动：账本 {}，Ctrl-C 退出", ctx.db.display()),
+            ],
+        ),
+    }
     if let Some((w, _)) = &plugins {
         emit(json, &[format!("插件已启动：{}", w.ids().join("、"))]);
     }
     while !stop.load(Ordering::SeqCst) {
         // 先接插件：评审要求修改会让承诺重开，同一轮就能派工。
         emit(json, &plugin_round(&mut plugins));
-        match run_once(&mut state) {
-            Ok(lines) => emit(json, &lines),
-            Err(e) => emit(json, &[format!("调度出错（下一轮重试）：{e:#}")]),
+        if let Some(state) = state.as_mut() {
+            match run_once(state) {
+                Ok(lines) => emit(json, &lines),
+                Err(e) => emit(json, &[format!("调度出错（下一轮重试）：{e:#}")]),
+            }
         }
         let mut waited = Duration::ZERO;
         while waited < poll && !stop.load(Ordering::SeqCst) {
@@ -136,7 +163,11 @@ pub fn serve(ctx: &Ctx, i: ServeIn, json: bool) -> CliResult<Reply> {
     }
     Ok(Reply::new(
         json!({"stopped": true}),
-        "调度器已退出；还在跑的会话由租约过期收回",
+        if state.is_some() {
+            "调度器已退出；还在跑的会话由租约过期收回"
+        } else {
+            "只轮询已退出"
+        },
     ))
 }
 

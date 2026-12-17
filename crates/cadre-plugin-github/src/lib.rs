@@ -896,6 +896,17 @@ fn principal_acted(base: &WatchEvent, action: &str, principals: &[String]) -> Op
         })
 }
 
+/// 旧开单别名用的变更链接（审计 005 F1）：只有事件所属仓库就是配置的仓库、PR 的 `html_url`
+/// 恰好等于按仓库和编号拼出的链接时才给；对不上（仓库不符、编号缺失或冲突）就不给，内核不会凭它认领。
+fn change_link(e: &Value, p: &Value, repo: &str) -> Option<String> {
+    if s(e, "/repo/name").is_some_and(|name| name != repo) {
+        return None;
+    }
+    let n = p["pull_request"].get("number").and_then(Value::as_u64)?;
+    let url = s(p, "/pull_request/html_url")?;
+    (url == format!("https://github.com/{repo}/pull/{n}")).then(|| url.to_string())
+}
+
 /// 把一条仓库事件（`/repos/{repo}/events` 的元素）映射成中性事件。不关心的事件返回空。
 /// `repo` 是配置的仓库（`owner/name`），用来写变更请求的稳定引用。
 pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<WatchEvent> {
@@ -908,6 +919,7 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
     let p = e.get("payload").cloned().unwrap_or(Value::Null);
     let action = s(&p, "/action").unwrap_or("");
     let key = |n: Option<&Value>| n.and_then(Value::as_u64).map(|n| change_key(repo, n));
+    let link = |p: &Value| change_link(e, p, repo);
     let mut out = Vec::new();
     let mut push = |ev: WatchEvent, act: &str| {
         let extra = principal_acted(&ev, act, principals);
@@ -960,7 +972,7 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
             let data = json!({
                 "verdict": verdict, "number": p["pull_request"].get("number"),
                 "change": s(&p, "/pull_request/html_url"),
-                "change_link": s(&p, "/pull_request/html_url"), "created_at": at,
+                "change_link": link(&p), "created_at": at,
             });
             let url = s(r, "/html_url")
                 .or(s(&p, "/pull_request/html_url"))
@@ -987,7 +999,7 @@ pub fn map_repo_event(e: &Value, repo: &str, principals: &[String]) -> Vec<Watch
             let data = json!({
                 "path": c.get("path"), "line": c.get("line"), "number": p["pull_request"].get("number"),
                 "change": s(&p, "/pull_request/html_url"),
-                "change_link": s(&p, "/pull_request/html_url"), "created_at": at,
+                "change_link": link(&p), "created_at": at,
             });
             push(
                 neutral(
