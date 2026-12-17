@@ -86,3 +86,7 @@ Cadre 不是 agent 看板，也不是 agent 框架，而是一个**组织内核*
 ## 状态
 
 设计阶段，还没有代码。
+
+## 许可证
+
+按 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，任选其一。

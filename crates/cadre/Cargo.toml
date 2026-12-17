@@ -3,6 +3,7 @@ name = "cadre"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Cadre 命令行：CLI、serve 调度器与 MCP 服务"
 
 [[bin]]
