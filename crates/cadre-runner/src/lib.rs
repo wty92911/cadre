@@ -45,8 +45,23 @@ pub struct SessionSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Usage {
+    /// claude-code 不含缓存；codex 的 input_tokens 已含缓存读。
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// 缓存读：claude 的 cache_read_input_tokens，codex 的 cached_input_tokens。
+    #[serde(
+        default,
+        alias = "cache_read_input_tokens",
+        alias = "cached_input_tokens"
+    )]
+    pub cache_read_tokens: u64,
+    /// 缓存写：claude 的 cache_creation_input_tokens，codex 的 cache_write_input_tokens。
+    #[serde(
+        default,
+        alias = "cache_creation_input_tokens",
+        alias = "cache_write_input_tokens"
+    )]
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
