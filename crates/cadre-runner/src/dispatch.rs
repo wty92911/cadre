@@ -215,8 +215,98 @@ impl DispatchState {
     }
 
     fn cleanup(&mut self, id: &str, logs: &mut Vec<String>) {
-        if let Some(shift) = self.shifts.remove(id) {
-            cleanup(&shift.repo, &shift.sandbox, logs);
+        let Some(shift) = self.shifts.remove(id) else {
+            return;
+        };
+        let session = match self.kernel.session(id) {
+            Ok(session) => session,
+            Err(e) => {
+                logs.push(format!("读取 {id} 失败，{e}"));
+                cleanup(&shift.repo, &shift.sandbox, logs);
+                return;
+            }
+        };
+        match session.end_reason.as_ref().and_then(reason_label) {
+            Some(reason) => self.salvage(&session, reason, &shift, logs),
+            None => cleanup(&shift.repo, &shift.sandbox, logs),
+        }
+    }
+
+    /// 现场抢救（CON-8）：把现场提交成抢救提交并推送，拆掉 worktree，通知下一班。
+    /// 任何一步失败都保留目录、记日志，并释放分支。
+    fn salvage(&self, session: &Session, reason: &str, shift: &Shift, logs: &mut Vec<String>) {
+        let id = &session.id;
+        let sandbox = &shift.sandbox;
+        let message = format!("WIP（抢救）：{id} {reason}，未经验证");
+        let rescued = match sandbox::rescue(sandbox, &message) {
+            Ok(None) => return cleanup(&shift.repo, sandbox, logs),
+            Ok(Some(rescued)) => rescued,
+            Err(e) => {
+                logs.push(format!("{id} 现场抢救失败，{e:#}"));
+                keep(sandbox, logs);
+                self.notify(
+                    &session.scope,
+                    format!(
+                        "上一班 {id} {reason}，现场抢救失败（{e:#}）。改动留在 {}，分支已释放；先看清旧目录再决定怎么接",
+                        sandbox.workdir.display()
+                    ),
+                    logs,
+                );
+                return;
+            }
+        };
+        let what = if rescued.committed {
+            format!("未提交的改动已提交为抢救提交 {}", rescued.sha)
+        } else {
+            format!("未推送的提交已保全，分支头 {}", rescued.sha)
+        };
+        let pushed = match &rescued.push {
+            Some(Ok(())) => {
+                logs.push(format!("{id} 已抢救并推送 {}", rescued.sha));
+                "，已推送".to_owned()
+            }
+            None => {
+                logs.push(format!("{id} 已抢救 {}，没有远端", rescued.sha));
+                "，没有远端，只在本地分支上".to_owned()
+            }
+            Some(Err(e)) => {
+                logs.push(format!("{id} 已抢救 {}，推送失败，{e}", rescued.sha));
+                format!(
+                    "，推送失败（{e}），提交只在本地分支上，旧目录保留在 {}",
+                    sandbox.workdir.display()
+                )
+            }
+        };
+        if matches!(rescued.push, Some(Err(_))) {
+            keep(sandbox, logs);
+        } else if let Err(e) = sandbox::remove_rescued(&shift.repo, sandbox) {
+            logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
+            keep(sandbox, logs);
+        }
+        self.notify(
+            &session.scope,
+            format!(
+                "上一班 {id} {reason}，{what}{pushed}。这些改动未经验证，先看清再决定沿用还是推倒"
+            ),
+            logs,
+        );
+    }
+
+    fn notify(&self, scope: &str, body: String, logs: &mut Vec<String>) {
+        let sent = self.kernel.send_message(
+            &Actor::Kernel {
+                component: "dispatch".into(),
+            },
+            NewMessage {
+                to: scope.into(),
+                kind: MessageKind::Actionable,
+                body,
+                taint: Taint::Trusted,
+            },
+            Default::default(),
+        );
+        if let Err(e) = sent {
+            logs.push(format!("给 {scope} 发消息失败，{e}"));
         }
     }
 
@@ -330,6 +420,30 @@ impl DispatchState {
 fn cleanup(repo: &Path, sandbox: &Sandbox, logs: &mut Vec<String>) {
     if let Err(e) = sandbox::teardown(repo, sandbox, false) {
         logs.push(format!("保留沙箱 {}，{e:#}", sandbox.workdir.display()));
+        keep(sandbox, logs);
+    }
+}
+
+/// 目录要保留时，至少让它不再占着分支，承诺才能再派工。
+fn keep(sandbox: &Sandbox, logs: &mut Vec<String>) {
+    match sandbox::release_branch(sandbox) {
+        Ok(()) => logs.push(format!(
+            "{} 已切到 detached，分支 {} 已释放",
+            sandbox.workdir.display(),
+            sandbox.branch
+        )),
+        Err(e) => logs.push(format!("释放分支 {} 失败，{e:#}", sandbox.branch)),
+    }
+}
+
+/// 需要现场抢救的结束原因及其说法；正常交班返回 None。
+fn reason_label(reason: &EndReason) -> Option<&'static str> {
+    match reason {
+        EndReason::Crashed => Some("崩溃"),
+        EndReason::Killed => Some("被杀"),
+        EndReason::LeaseLost => Some("失租"),
+        EndReason::ShiftCap => Some("超过班次上限"),
+        EndReason::Released | EndReason::Completed => None,
     }
 }
 

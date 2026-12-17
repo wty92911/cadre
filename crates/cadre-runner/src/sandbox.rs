@@ -121,45 +121,128 @@ pub(crate) fn name_for_session(repo: &Path, sandbox: &mut Sandbox, session: &str
     Ok(())
 }
 
+/// 相对上游（或 `origin/<branch>`，都没有时相对建树基线）未推送的提交数，以及比较的引用。
+fn unpushed(sandbox: &Sandbox) -> Result<(u64, String)> {
+    let dir = &sandbox.workdir;
+    let remote = format!("refs/remotes/origin/{}", sandbox.branch);
+    let upstream = git(
+        dir,
+        &[
+            "for-each-ref",
+            "--format=%(upstream)",
+            &format!("refs/heads/{}", sandbox.branch),
+        ],
+    )?;
+    let reference = if !upstream.is_empty() && exists(dir, &upstream)? {
+        upstream
+    } else if exists(dir, &remote)? {
+        remote
+    } else {
+        sandbox.base_sha.clone()
+    };
+    let ahead = git(dir, &["rev-list", "--count", "HEAD", "--not", &reference])?;
+    Ok((ahead.parse()?, reference))
+}
+
+fn dirty(dir: &Path) -> Result<bool> {
+    Ok(!git(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    )?
+    .is_empty())
+}
+
+fn ensure_on_branch(sandbox: &Sandbox) -> Result<()> {
+    let head = run_git(&sandbox.workdir, &["symbolic-ref", "-q", "HEAD"])?;
+    ensure!(
+        head.status.success()
+            && String::from_utf8_lossy(&head.stdout).trim()
+                == format!("refs/heads/{}", sandbox.branch),
+        "工作分支已改变"
+    );
+    Ok(())
+}
+
+/// 现场抢救（CON-8）的结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rescued {
+    /// 抢救后分支头的 sha。
+    pub sha: String,
+    /// 是否新建了一条 `WIP（抢救）` 提交（否则只是推送已有的提交）。
+    pub committed: bool,
+    /// 推送结果；没有 `origin` 时为 None。
+    pub push: Option<Result<(), String>>,
+}
+
+/// 把 worktree 里未提交的改动提交为一条抢救提交，有 `origin` 就推送分支。
+/// 现场没有改动也没有未推送的提交时返回 None。不拆 worktree。
+pub fn rescue(sandbox: &Sandbox, message: &str) -> Result<Option<Rescued>> {
+    let dir = &sandbox.workdir;
+    ensure_on_branch(sandbox)?;
+    let committed = dirty(dir)?;
+    if committed {
+        git(dir, &["add", "-A"])?;
+        // 保全现场不是交付：跳过钩子和签名，缺身份时用调度器的身份。
+        let mut args = vec!["-c", "commit.gpgsign=false"];
+        if git(dir, &["config", "user.email"]).is_err() {
+            args.extend(["-c", "user.email=cadre@localhost"]);
+        }
+        if git(dir, &["config", "user.name"]).is_err() {
+            args.extend(["-c", "user.name=cadre"]);
+        }
+        args.extend(["commit", "--no-verify", "-q", "-m", message]);
+        git(dir, &args)?;
+    }
+    if !committed && unpushed(sandbox)?.0 == 0 {
+        return Ok(None);
+    }
+    let sha = git(dir, &["rev-parse", "HEAD"])?;
+    let push = if run_git(dir, &["remote", "get-url", "origin"])?
+        .status
+        .success()
+    {
+        let refspec = format!("HEAD:refs/heads/{}", sandbox.branch);
+        Some(
+            git(dir, &["push", "-q", "-u", "origin", &refspec])
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}")),
+        )
+    } else {
+        None
+    };
+    Ok(Some(Rescued {
+        sha,
+        committed,
+        push,
+    }))
+}
+
+/// 拆掉已抢救的 worktree：改动已提交到分支上，不再检查是否推送；工作区不干净时 git 会拒绝。
+pub fn remove_rescued(repo: &Path, sandbox: &Sandbox) -> Result<()> {
+    ensure!(!dirty(&sandbox.workdir)?, "存在未提交的改动");
+    git(repo, &["worktree", "remove", path_arg(&sandbox.workdir)?])?;
+    Ok(())
+}
+
+/// 让旧 worktree 不再占用分支：切到 detached HEAD，改动原样留在目录里。
+pub fn release_branch(sandbox: &Sandbox) -> Result<()> {
+    git(&sandbox.workdir, &["checkout", "-q", "--detach"])?;
+    Ok(())
+}
+
 /// 删除 worktree。删除前若有未提交或未推送的改动，返回 Err 并保留目录。
 pub fn teardown(repo: &Path, sandbox: &Sandbox, force: bool) -> Result<()> {
     let dir = &sandbox.workdir;
     if !force {
-        ensure!(
-            git(
-                dir,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=normal",
-                    "--ignore-submodules=none"
-                ]
-            )?
-            .is_empty(),
-            "存在未提交的改动"
-        );
-        ensure!(
-            git(dir, &["symbolic-ref", "HEAD"])? == format!("refs/heads/{}", sandbox.branch),
-            "工作分支已改变"
-        );
-        let remote = format!("refs/remotes/origin/{}", sandbox.branch);
-        let upstream = git(
-            dir,
-            &[
-                "for-each-ref",
-                "--format=%(upstream)",
-                &format!("refs/heads/{}", sandbox.branch),
-            ],
-        )?;
-        let reference = if !upstream.is_empty() && exists(dir, &upstream)? {
-            &upstream
-        } else if exists(dir, &remote)? {
-            &remote
-        } else {
-            &sandbox.base_sha
-        };
-        let ahead = git(dir, &["rev-list", "--count", "HEAD", "--not", reference])?;
-        ensure!(ahead == "0", "相对 {reference} 有 {ahead} 个未推送的提交");
+        ensure!(!dirty(dir)?, "存在未提交的改动");
+        ensure_on_branch(sandbox)?;
+        let (ahead, reference) = unpushed(sandbox)?;
+        ensure!(ahead == 0, "相对 {reference} 有 {ahead} 个未推送的提交");
     }
     let mut args = vec!["worktree", "remove"];
     if force {
