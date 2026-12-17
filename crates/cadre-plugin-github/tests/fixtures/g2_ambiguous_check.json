@@ -1,0 +1,243 @@
+[
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/events?per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": []
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "total_count": 0,
+    "workflow_runs": []
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "POST",
+   "path": "/repos/acme/widgets/pulls"
+  },
+  "response": {
+   "status": 201,
+   "headers": {},
+   "body": {
+    "number": 8,
+    "html_url": "https://github.com/acme/widgets/pull/8",
+    "head": {
+     "ref": "cadre/G-1/C-1",
+     "sha": "@SHA1@"
+    }
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/pulls/8"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "number": 8,
+    "state": "open",
+    "merged": false
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/events?per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": [
+    {
+     "id": "3002",
+     "type": "PullRequestReviewEvent",
+     "actor": {
+      "login": "alice"
+     },
+     "repo": {
+      "name": "acme/widgets"
+     },
+     "created_at": "2026-12-01T10:02:00Z",
+     "payload": {
+      "action": "created",
+      "review": {
+       "id": 61,
+       "state": "approved",
+       "body": "可以",
+       "commit_id": "@SHA1@",
+       "html_url": "https://github.com/acme/widgets/pull/8#pullrequestreview-61"
+      },
+      "pull_request": {
+       "number": 8,
+       "html_url": "https://github.com/acme/widgets/pull/8"
+      }
+     }
+    },
+    {
+     "id": "3001",
+     "type": "PullRequestEvent",
+     "actor": {
+      "login": "cadre-bot"
+     },
+     "repo": {
+      "name": "acme/widgets"
+     },
+     "created_at": "2026-12-01T10:01:00Z",
+     "payload": {
+      "action": "opened",
+      "number": 8,
+      "pull_request": {
+       "number": 8,
+       "title": "C-1：加功能",
+       "body": "",
+       "html_url": "https://github.com/acme/widgets/pull/8",
+       "head": {
+        "ref": "cadre/G-1/C-1",
+        "sha": "@SHA1@"
+       },
+       "base": {
+        "ref": "main"
+       }
+      }
+     }
+    }
+   ]
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/commits/@SHA1@/check-runs?per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "total_count": 1,
+    "check_runs": [
+     {
+      "id": 9001,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "@SHA1@",
+      "html_url": "https://github.com/acme/widgets/runs/9001",
+      "pull_requests": [
+       {
+        "number": 8,
+        "url": "https://api.github.com/repos/acme/widgets/pulls/8"
+       }
+      ],
+      "app": {
+       "slug": "github-actions"
+      },
+      "completed_at": "2026-12-01T10:03:00Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "total_count": 0,
+    "workflow_runs": []
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/events?per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": []
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/commits/@SHA1@/check-runs?per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "total_count": 2,
+    "check_runs": [
+     {
+      "id": 9001,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "success",
+      "head_sha": "@SHA1@",
+      "html_url": "https://github.com/acme/widgets/runs/9001",
+      "pull_requests": [
+       {
+        "number": 8,
+        "url": "https://api.github.com/repos/acme/widgets/pulls/8"
+       }
+      ],
+      "app": {
+       "slug": "github-actions"
+      },
+      "completed_at": "2026-12-01T10:03:00Z"
+     },
+     {
+      "id": 9101,
+      "name": "push-job",
+      "status": "completed",
+      "conclusion": "failure",
+      "head_sha": "@SHA1@",
+      "html_url": "https://github.com/acme/widgets/runs/9101",
+      "pull_requests": [],
+      "app": {
+       "slug": "github-actions"
+      },
+      "completed_at": "2026-12-01T10:06:00Z"
+     }
+    ]
+   }
+  }
+ },
+ {
+  "request": {
+   "method": "GET",
+   "path": "/repos/acme/widgets/actions/runs?status=completed&per_page=100"
+  },
+  "response": {
+   "status": 200,
+   "headers": {},
+   "body": {
+    "total_count": 0,
+    "workflow_runs": []
+   }
+  }
+ }
+]

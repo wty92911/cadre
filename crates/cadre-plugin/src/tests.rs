@@ -931,6 +931,75 @@ fn retry_count_survives_restart_via_ledger() {
 }
 
 #[test]
+fn rate_limit_wait_survives_restart_via_ledger() {
+    // 审计 006 H2：上一个进程记下的限流等待还没到期，换一个宿主（重启）也不立即重试。
+    let mut s = setup();
+    s.host = s.host.with_retry(zero_wait(2));
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 1, "rate_limit_retry_after": 3600 });
+    assert!(
+        s.host
+            .effect(&s.kernel, &kernel_actor(), &s.goal, r)
+            .is_err()
+    );
+    assert!(s.kernel.plugin_retry_at("fake").unwrap().is_some());
+    let mut restarted = PluginHost::start(config(&s.log, "fake", "fake", true))
+        .unwrap()
+        .with_retry(zero_wait(2));
+    let st = restarted.effect(
+        &s.kernel,
+        &kernel_actor(),
+        &s.goal,
+        req(EffectKind::ChangeOpen, None),
+    );
+    assert!(st.unwrap_err().message.contains("限流中"));
+    assert_eq!(
+        log_lines(&s),
+        ["limited E-1"],
+        "重启后限流恢复前也不调用插件"
+    );
+    assert_eq!(
+        s.kernel.effect("E-2").unwrap().status,
+        EffectStatus::Approved
+    );
+}
+
+#[test]
+fn expired_wait_does_not_block_and_total_wait_spans_restarts() {
+    // 审计 006 H2：账本里的等待已到期就不挡；累计等待把上一个进程等过的算进去。
+    let mut s = setup();
+    let mut r = req(EffectKind::ChangeOpen, None);
+    r.params = json!({ "rate_limit_times": 9, "rate_limit_retry_after": 1 });
+    let st = s
+        .kernel
+        .request_effect(&kernel_actor(), &s.goal, r)
+        .unwrap();
+    let past = SystemClock.now() - 1_000;
+    s.kernel
+        .record_effect_attempt_failed(
+            &st.record.id,
+            "限流（上一个进程）",
+            json!({ "kind": "rate_limited", "wait_ms": 1000, "retry_at": past }),
+        )
+        .unwrap();
+    assert_eq!(s.kernel.effect_waited_ms(&st.record.id).unwrap(), 1000);
+    s.host = s.host.with_retry(RetryPolicy {
+        attempts: 5,
+        wait: Duration::from_secs(1),
+        max_wait: Duration::from_secs(1),
+        max_total: Duration::from_millis(1500),
+    });
+    let t = std::time::Instant::now();
+    assert!(s.host.execute_approved(&s.kernel, &st.record.id).is_err());
+    assert!(t.elapsed() < Duration::from_millis(900), "不该再等");
+    assert_eq!(log_lines(&s), [format!("limited {}", st.record.id)]);
+    assert_eq!(
+        failed_payload(&s, &st.record.id)["detail"]["stopped"],
+        "累计等待会超过总上限"
+    );
+}
+
+#[test]
 fn halt_on_effect_error_stops_further_writes() {
     // 审计 005 E5：--halt-on-effect-error：不自动重试，第一条失败后本轮后面的不执行，之后的轮次也不做事。
     let s = setup();

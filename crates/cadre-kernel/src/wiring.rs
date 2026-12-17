@@ -9,8 +9,12 @@
 //!   同插件 change.open 执行结果的 `external_ref` 逐字相等（不去空白）才算，命中多个承诺就不认
 //!   （审计 004 A2、005 F1）；带变更关联却对不上的事件给可能是它的旧开单打"归属待核对"
 //!   （`wiring.hold`），合并冻结到负责人 `cadre approve C-n` 或后续可信事件澄清（审计 005 D2）。
+//! - 没路由的检查结果，提交等于待执行（待批或已批未执行）合并绑定的 SHA，或候选里有那个合并的
+//!   承诺或变更，就在同一事务里给承诺打"归属待核对"（`wiring.hold`，带 `sha`），本轮执行之前生效；
+//!   不作废、不返工，负责人 `cadre approve C-n` 或按新提交重新过闸门才解除（审计 006 G2）。
 //! - 同一承诺本批的事件先归并成一个有效状态（`fold_change`，迟到的旧事件跳过），重开、作废、
-//!   通知、申请合并都按它判断；先后不可信时冻结合并、请回查（审计 005 E1）。
+//!   通知、申请合并都按它判断；先后不可信时冻结合并、请回查（审计 005 E1），冻结按冲突字段保留，
+//!   只有更新的同字段状态事件或负责人核对才解除（审计 006 H1）。
 //! - git.merge 必须绑定非空 `params.base`；拿不到可信基线不申请（审计 005 D1）。评审缺所指提交时
 //!   approve 只提醒（审计 005 E6）。
 //! - `check.completed` 还要核对提交：`head_sha` 必须等于该变更当前的 head（最近一次落账的
@@ -740,10 +744,10 @@ fn state_fields(ev: &WatchEvent) -> Vec<&'static str> {
             out.push("active");
         }
         ExternalKind::ChangeClosed | ExternalKind::ChangeMerged => out.push("active"),
-        ExternalKind::ReviewSubmitted => {
-            if ev.data.get("verdict").and_then(Value::as_str).is_some() {
-                out.push("verdict");
-            }
+        ExternalKind::ReviewSubmitted
+            if ev.data.get("verdict").and_then(Value::as_str).is_some() =>
+        {
+            out.push("verdict")
         }
         _ => {}
     }
@@ -2925,6 +2929,235 @@ mod tests {
                 CommitmentStatus::Verified
             );
         }
+    }
+
+    fn ambiguous_check(id: &str, sha: &str, data: Value) -> WatchEvent {
+        let mut ev = bare_failing_check(id, sha, None);
+        ev.data = data;
+        ev
+    }
+
+    #[test]
+    fn ambiguous_check_on_bound_sha_freezes_approved_merge_in_same_round() {
+        // 审计 006 G2：已批准的合并，同 SHA 上来了归属不明的失败检查：路由同一事务里冻结，
+        // 执行前核对不过；不作废、不返工；重启（只读账本）后仍冻结；负责人解除后恢复。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let p = poll(
+            &k,
+            vec![ambiguous_check(
+                "k1",
+                "sha1",
+                json!({ "conclusion": "failure", "attribution": "ambiguous" }),
+            )],
+        );
+        assert_eq!(p.unrouted, 1);
+        assert!(p.wakes.is_empty());
+        // 审计 006 H4：候选按 head 补上承诺。
+        assert_eq!(p.unrouted_records[0].candidates, vec![c.id.clone()]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        let e = k.preflight_effect(&merge).unwrap_err();
+        assert!(e.to_string().contains("冻结"), "{e}");
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Approved);
+        assert_eq!(
+            k.commitment(&c.id).unwrap().status,
+            CommitmentStatus::Verified
+        );
+        let hold = k
+            .events(Some(&c.id), None, 10_000)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == WIRING_HOLD)
+            .unwrap()
+            .payload;
+        assert_eq!(hold["sha"], "sha1");
+        assert_eq!(hold["effect"], merge.as_str());
+        assert_eq!(hold["type"], "check.completed");
+        // 无关事件（别的提交上的普通检查）不解除。
+        poll(
+            &k,
+            vec![ambiguous_check(
+                "k2",
+                "sha-old",
+                json!({ "conclusion": "success", "attribution": "ambiguous" }),
+            )],
+        );
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        // 负责人核对后解除。
+        k.clear_ownership_hold(&c.id, Some("那是 main 上的 push 运行"))
+            .unwrap();
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        assert_eq!(
+            k.preflight_effect(&merge).unwrap().status,
+            EffectStatus::Approved
+        );
+    }
+
+    #[test]
+    fn ambiguous_check_naming_the_change_freezes_awaiting_merge() {
+        // 审计 006 G2：提交不同，但插件给的候选里有这个变更：待批的合并冻结、不能批。
+        // 候选落账时保留（审计 006 H4）：对得上的承诺在前，插件给的引用原文在后。
+        let (k, c) = verified_with_change("sha1");
+        let mut ev = change_event("ok", ExternalKind::ReviewSubmitted, "sha1");
+        ev.actor.account = "boss".into();
+        ev.data = json!({ "verdict": "approve" });
+        poll(&k, vec![ev]);
+        let m = followups(&k);
+        assert_eq!(m.len(), 1);
+        let merge = m[0].record.id.clone();
+        let p = poll(
+            &k,
+            vec![ambiguous_check(
+                "k1",
+                "sha9",
+                json!({ "conclusion": "failure", "change_candidates": [CHANGE, "repo#9"] }),
+            )],
+        );
+        assert_eq!(
+            p.unrouted_records[0].candidates,
+            vec![c.id.clone(), CHANGE.to_string(), "repo#9".to_string()]
+        );
+        let e = k.approve_effect(&merge, None).unwrap_err();
+        assert!(e.to_string().contains("冻结"), "{e}");
+        assert_eq!(
+            k.effect(&merge).unwrap().status,
+            EffectStatus::AwaitingPrincipal
+        );
+    }
+
+    #[test]
+    fn unrelated_ambiguous_check_freezes_nothing_and_linked_check_still_reworks() {
+        // 审计 006 G2：对不上待执行合并的歧义检查不冻结；检查关联到这个变更时仍按原规则重开。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        poll(
+            &k,
+            vec![ambiguous_check(
+                "k1",
+                "sha-old",
+                json!({ "conclusion": "failure", "change_candidates": ["repo#7", "repo#8"] }),
+            )],
+        );
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        assert!(
+            !k.events(Some(&c.id), None, 10_000)
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == WIRING_HOLD)
+        );
+        let mut linked = bare_failing_check("k2", "sha1", None);
+        linked.change = Some(CHANGE.into());
+        let p = poll(&k, vec![linked]);
+        assert!(p.wakes[0].reopened);
+        assert_eq!(k.effect(&merge).unwrap().status, EffectStatus::Rejected);
+    }
+
+    #[test]
+    fn unclear_order_is_lifted_only_by_newer_event_of_the_same_field() {
+        // 审计 006 H1：先后不明冻结的是冲突字段；旧的、或不带这个字段的事件（评审之于活动状态）
+        // 不解除，更新的同字段状态事件才解除。
+        let (k, _c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let closed = change_event("x1", ExternalKind::ChangeClosed, "sha1");
+        let reopened = change_event("x2", ExternalKind::ChangeUpdated, "sha1");
+        poll(&k, vec![closed, reopened]);
+        let why = k.effect_frozen(&merge).unwrap().unwrap();
+        assert!(why.contains("active"), "{why}");
+        let mut old_review = change_event("r-old", ExternalKind::ReviewSubmitted, "sha1");
+        old_review.data = json!({ "verdict": "comment" });
+        old_review.occurred_at = Some(5);
+        poll(&k, vec![old_review]);
+        assert!(
+            k.effect_frozen(&merge).unwrap().is_some(),
+            "评审不带活动状态，不能解除"
+        );
+        let mut untimed = change_event("x3", ExternalKind::ChangeUpdated, "sha1");
+        untimed.occurred_at = None;
+        poll(&k, vec![untimed]);
+        assert!(
+            k.effect_frozen(&merge).unwrap().is_some(),
+            "缺外部时间不能证明更新"
+        );
+        let mut newer = change_event("x4", ExternalKind::ChangeUpdated, "sha1");
+        newer.occurred_at = Some(100);
+        poll(&k, vec![newer]);
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+    }
+
+    #[test]
+    fn unclear_verdict_needs_a_newer_review_or_principal() {
+        // 审计 006 H1：同一时间两条矛盾的评审；更早的评审不解除，负责人 approve C-n 解除。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        let mut a = change_event("r1", ExternalKind::ReviewSubmitted, "sha1");
+        a.data = json!({ "verdict": "approve" });
+        a.occurred_at = Some(50);
+        let mut b = change_event("r2", ExternalKind::ReviewSubmitted, "sha1");
+        b.data = json!({ "verdict": "comment" });
+        b.occurred_at = Some(50);
+        poll(&k, vec![a, b]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        let mut older = change_event("r0", ExternalKind::ReviewSubmitted, "sha1");
+        older.data = json!({ "verdict": "comment" });
+        older.occurred_at = Some(40);
+        poll(&k, vec![older]);
+        assert!(k.effect_frozen(&merge).unwrap().is_some());
+        k.clear_ownership_hold(&c.id, None).unwrap();
+        assert!(k.effect_frozen(&merge).unwrap().is_none());
+        assert!(
+            k.clear_ownership_hold(&c.id, None).is_err(),
+            "没有冻结时报错"
+        );
+    }
+
+    #[test]
+    fn merge_observation_must_match_change_head_and_base() {
+        // 审计 006 H3：观察到 merged，但编号、head 或基线对不上（或缺）：不算确认，记未路由。
+        let (k, c) = verified_with_change("sha1");
+        let merge = approved_merge(&k, "sha1");
+        k.record_effect_executed(
+            &merge,
+            EffectOutcome {
+                external_ref: Some("plat://changes/1#merged".into()),
+                change: None,
+                detail: Value::Null,
+            },
+        )
+        .unwrap();
+        let observe = |detail: Value| {
+            k.record_effect_observed(
+                &merge,
+                PLAT,
+                EffectObservation {
+                    effective: true,
+                    detail,
+                },
+            )
+            .unwrap()
+            .status
+        };
+        for bad in [
+            json!({ "change": "repo#2", "head_sha": "sha1", "base": "main" }),
+            json!({ "change": CHANGE, "head_sha": "sha9", "base": "main" }),
+            json!({ "change": CHANGE, "head_sha": "sha1", "base": "release" }),
+            json!({ "merged": true }),
+        ] {
+            assert_eq!(observe(bad.clone()), EffectStatus::Executed, "{bad}");
+        }
+        let recs: Vec<UnroutedRecord> = k
+            .unrouted(None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, u)| u)
+            .filter(|u| u.stage == UNROUTED_STAGE_OBSERVE)
+            .collect();
+        assert_eq!(recs.len(), 4, "{recs:?}");
+        assert!(recs.iter().all(|u| u.candidates == vec![c.id.clone()]));
+        assert!(recs[0].reason.contains("change"), "{}", recs[0].reason);
+        assert_eq!(
+            observe(json!({ "change": CHANGE, "head_sha": "sha1", "base": "main" })),
+            EffectStatus::Observed
+        );
     }
 
     #[test]

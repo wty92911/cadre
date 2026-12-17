@@ -971,3 +971,67 @@ fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
     // 回放刚好用完：插件没有多发、也没有少发请求。
     assert_eq!(sent(&log).len(), 47, "合并前各读一次变更（审计 004 A3）");
 }
+
+// ------------------------------------------------- 审计 006 G2：歧义检查先暂停合并
+
+#[test]
+fn g2_ambiguous_check_on_bound_sha_sends_no_merge_first_round_or_after_restart() {
+    // 真内核 + Wiring + 真实插件进程（回放，不联网），按试运行的开关跑：--halt-on-effect-error
+    // 关掉自动重试、失败即停；--no-dispatch 只影响派工，接线这一层没有区别。
+    // 已批准的合并，下一轮同 SHA 上来一条没有 PR 关联、没有分支的失败检查：本轮零合并请求，
+    // 不当成执行失败停机；换一个进程重启后，没澄清之前仍然零合并请求。
+    let (k, c, dir) = wired_setup();
+    let repo = dir.path().join("repo");
+    let log = dir.path().join("requests.jsonl");
+    let sha1 = commit(&repo, "第一版");
+    let first = render_fixture("g2_ambiguous_check.json", dir.path(), &[&sha1]);
+    let mut wiring = Wiring::start(vec![wired_config_at(&first, &log, &["--base", "main"])])
+        .unwrap()
+        .halt_on_effect_error();
+    gate_head(&k, &c, &repo);
+    wiring.round(&k);
+    let logs = wiring.round(&k);
+    let pending = k.awaiting_effects().unwrap();
+    assert_eq!(pending.len(), 1, "{logs:?}");
+    let m = pending[0].record.id.clone();
+    assert_eq!(pending[0].record.request.params["sha"], sha1.as_str());
+    k.approve_effect(&m, None).unwrap();
+
+    // 首轮：歧义检查到达，同一轮执行阶段之前冻结。
+    let logs = wiring.round(&k);
+    assert!(wiring.halted().is_none(), "冻结不是执行失败：{logs:?}");
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with("! 未路由：") && l.contains("gh-check-run:9101")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|l| l.starts_with(&format!("! {m} git.merge 冻结待核对"))),
+        "{logs:?}"
+    );
+    assert!(merge_requests(&log).is_empty(), "首轮不能发合并请求");
+    assert_eq!(k.effect(&m).unwrap().status, EffectStatus::Approved);
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    drop(wiring);
+
+    // 重启：新进程、同一账本，没有澄清。
+    let again = render_fixture("g2_ambiguous_restart.json", dir.path(), &[&sha1]);
+    let mut wiring = Wiring::start(vec![wired_config_at(&again, &log, &["--base", "main"])])
+        .unwrap()
+        .halt_on_effect_error();
+    let logs = wiring.round(&k);
+    assert!(wiring.halted().is_none(), "{logs:?}");
+    assert!(merge_requests(&log).is_empty(), "重启轮也不能发合并请求");
+    assert!(
+        !sent(&log).iter().any(|r| r["method"] == "PUT"),
+        "{:?}",
+        sent(&log)
+    );
+    assert_eq!(k.effect(&m).unwrap().status, EffectStatus::Approved);
+    // 冻结只等负责人解除：approve 承诺之后才恢复。
+    assert!(k.effect_frozen(&m).unwrap().is_some());
+    k.clear_ownership_hold(&c, Some("9101 是 main 上的 push 运行"))
+        .unwrap();
+    assert!(k.effect_frozen(&m).unwrap().is_none());
+}
