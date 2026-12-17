@@ -121,3 +121,38 @@ HTTP 错误翻成带类别的 JSON-RPC 错误，`data.status` 是 HTTP 状态码
 | -32005 | `rejected` | 405 / 409 / 422，例如 PR 不可合并 |
 | -32006 | 传输失败 | curl 起不来或连不上 |
 | -32602 | 参数不对 | 缺参数、`target` 不在本仓库，不发请求 |
+
+## 闭环演练
+
+结论：`过闸 → 自动开 PR → 评审/检查回流 → 返工 → 重新验收 → 负责人批准 → 按验收 SHA 合并` 在离线回放里走得通，平台拒绝 head 不符的合并时不会被当成成功。接真实令牌前，下面「还要人工确认」的几项要有人在一个试验仓库上过一遍。
+
+测试是 `crates/cadre-plugin-github/tests/host.rs` 的 `closed_loop_drill_open_rework_regate_approve_merge_by_sha`：真内核 + `Wiring` + 真实 `cadre-plugin-github` 进程，回放 `tests/fixtures/wired_loop.json`，不联网。每次 `wiring.round` 等于 `cadre serve` 的一轮（轮询落账并唤醒 → 申请下一步副作用 → 执行已批准的 → 观察）。夹具全是合成数据（`acme/widgets`、PR #8）；临时 git 仓库每次生成的提交不同，夹具里的提交写成 `@SHA1@`、`@SHA2@`、`@SHA3@`，测试换成真实提交后再交给插件。
+
+### 覆盖的步骤
+
+| 步 | 平台上发生的事（回放）| 断言 |
+|---|---|---|
+| 1 | 承诺在 sha1 过闸门 | 插件发 `POST /pulls`（`head` 是承诺分支，`base` 是 `--base`）；`change.open` 观察后为 observed |
+| 2 | PR 已开；评审甲 approve；sha1 上检查通过 | 三条事件按变更 / head 落到承诺上；`git.merge` 进待拍板，`params.sha = sha1` |
+| 3 | 评审乙 request_changes | 承诺重开为 active，发 actionable 消息；合并申请作废，再批准被拒（"已作废"）|
+| 4 | 返工提交 sha2 过闸门；PR 同步到 sha2；sha2 上检查通过、评审 approve；sha1 上迟到一条失败检查 | 同 head 的检查和评审落账；旧 head 的失败检查不落账、不重开承诺；新的合并申请进待拍板，`params.sha = sha2` |
+| 5 | 反例：负责人批准前，别人往分支推了 sha3（没过闸门）| 事件照常落账，申请仍绑定 sha2，批准成功 |
+| 6 | 下一轮执行，`PUT /pulls/8/merge` 带 `sha = sha2`，回放 409（head 已变）| 副作用落 failed，日志报执行失败 |
+| 7 | 再跑一轮 | 不再发合并请求，也不按旧验收重新申请；承诺仍是 verified |
+| 7′ | 评审在 sha3 上 request_changes | 承诺重开为 active，可以重新派工 |
+| 8 | sha3 过闸门；sha3 上检查通过、评审 approve | 合并进待拍板，`params.sha = sha3` |
+| 9 | 负责人批准；下一轮执行，回放 200；观察到已合并 | 批准当下不发请求；下一轮的合并请求带 sha3；副作用为 observed |
+
+最后核对回放刚好用完（47 条），插件没有多发或少发请求。
+
+### 还要人工确认
+
+回放只按方法和路径匹配，请求体和平台的真实行为靠下面这些人工核对：
+
+1. **合并带 `sha` 时 head 不符的返回。** 在试验仓库里开一个 PR，验收后再推一个提交，用旧 SHA 调 `PUT /pulls/{n}/merge`，确认返回 409（插件把 405 / 409 / 422 都归为 `rejected`），PR 没被合并。
+2. **请求体字段。** 抓一次真实请求，确认 `POST /pulls` 的 `head` / `base` / `title` 和合并的 `merge_method` / `sha` 被平台接受。
+3. **合并失败后谁来推动。** 演练第 7 步：合并被平台拒绝后，承诺停在 verified、副作用停在 failed，内核不会自己重开承诺或重新申请。要有人在 PR 上要求返工（或负责人介入）才能重新派工。接令牌前确认这条人工流程有人盯，日志里的"执行失败"有人看。
+4. **分支先推上去。** `change.open` 只开 PR，不推分支。确认会话交班前分支已推到 GitHub，否则开 PR 会 422。
+5. **令牌和负责人账号。** 令牌按上文「令牌权限」只授权试验仓库；`--principal` 和 `plugins.toml` 的 `principals` 是负责人真实账号，开 PR 的令牌账号不要和负责人同一个，免得机器人的动作被当成负责人动作。
+6. **事件延迟。** 仓库事件接口有几十秒延迟、只留最近 300 条；确认轮询间隔下评审和同步事件不会漏。
+7. **旧 head 的检查。** 游标里 PR 的旧 head 不会因为新提交移除，PR 关闭时也只移除关闭那一刻的 head，更早的要等超过 30 个才被挤掉。演练里 sha1、sha2 的检查每轮都会再查一次；结果按 head 核对不会误路由，但多耗额度。PR 多、提交多时留意额度。
