@@ -125,7 +125,18 @@ pub mod kinds {
     pub const MESSAGE_SENT: &str = "message.sent";
     pub const MESSAGE_CONSUMED: &str = "message.consumed";
     pub const LOOP_DETECTED: &str = "loop.detected";
+    /// 插件观察到的外部事件（协议 §8）；中性类型在 payload 的 `type` 里。
+    pub const EXTERNAL_OBSERVED: &str = "external.observed";
+    pub const EFFECT_REQUESTED: &str = "effect.requested";
+    pub const EFFECT_EXECUTED: &str = "effect.executed";
+    pub const EFFECT_FAILED: &str = "effect.failed";
+    pub const EFFECT_OBSERVED: &str = "effect.observed";
+    /// 需要负责人拍板的事项（待拍板队列）。
+    pub const DECISION_ESCALATED: &str = "decision.escalated";
 }
+
+pub mod plugin;
+pub use plugin::*;
 
 // ------------------------------------------------------------------ 对象（投影）
 

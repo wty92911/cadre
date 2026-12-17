@@ -8,6 +8,7 @@
 //! - 投影只由事件决定，[`Kernel::rebuild_projections`] 重放全部事件可得到同样的投影。
 //! - 内核不在内存里缓存状态，多个进程打开同一个库时读写一致。
 
+mod external;
 mod gate;
 mod projection;
 mod query;

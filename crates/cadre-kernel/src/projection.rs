@@ -191,6 +191,10 @@ pub(crate) fn apply(conn: &Connection, e: &Event) -> Result<()> {
                 q::put_message(conn, &m)?;
             }
         }
+        kinds::EFFECT_REQUESTED => {
+            let r: Ref = payload(e)?;
+            bump_counter(conn, &r.id)?;
+        }
         // commitment.claimed、loop.detected 等只作为事件，不改投影。
         _ => {}
     }
