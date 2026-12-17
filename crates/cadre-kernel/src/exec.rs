@@ -72,16 +72,7 @@ pub trait Executor: Send + Sync {
 pub struct ProcessExecutor;
 
 fn git_in(cwd: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    crate::git::output(cwd, args).ok()
 }
 
 impl Executor for ProcessExecutor {
@@ -159,11 +150,8 @@ impl Executor for ProcessExecutor {
                 return Err(format!("提交 {s} 不在项目仓库 {} 里", repo.display()));
             }
         }
-        let st = Command::new("git")
-            .arg("-C")
-            .arg(repo)
+        let st = crate::git::command(repo)
             .args(["merge-base", "--is-ancestor", base, head])
-            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()

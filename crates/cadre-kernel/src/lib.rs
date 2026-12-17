@@ -11,6 +11,7 @@
 pub mod exec;
 mod external;
 mod gate;
+pub mod git;
 mod projection;
 mod query;
 mod store;
