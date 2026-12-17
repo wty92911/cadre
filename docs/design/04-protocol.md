@@ -201,11 +201,29 @@ spec 包括：
 
 ### 受信模式的过渡护栏（AUT-6）
 
-在 Cedar 和副作用代理落地之前，受信模式靠运行器做第一道过滤：
+在 Cedar 和副作用代理落地之前，受信模式靠运行器做第一道过滤（实现：`crates/cadre-runner/src/allow.rs`）：
 
-- 会话默认只拿到**只读**的工具集。能写外部系统的 MCP 服务和带写权限的凭据环境变量，默认不传给会话；要用，必须在项目或 realm 的白名单里显式列出。
-- 运行器启动会话时只传白名单里的环境变量，其余一律清掉（`CADRE_*` 和 `PATH` 等基础变量除外）。
-- 这是过渡措施：它挡的是"顺手就做了"，挡不住刻意绕过。严格隔离仍然靠 `oci` 沙箱。
+- 会话默认只拿到**只读**的工具集。能写外部系统的 MCP 服务和带写权限的凭据环境变量，默认不传给会话；要用，必须在项目白名单里显式列出。
+- **环境变量**：运行器启动会话前清空环境，只传白名单里的变量，再加上调度器显式给的（`CADRE_SESSION_TOKEN`、`CADRE_DB`、`CADRE_SHIFT_DEADLINE` 等）。默认放行：
+  - 基础：`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`TERM`、`TZ`、`LANG`、`LANGUAGE`、`LC_*`、`CADRE_*`；
+  - 代理：`HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY`、`ALL_PROXY` 及小写形式；
+  - `SSH_AUTH_SOCK`：推分支是会话唯一的产出通道，越权推送靠分支保护兜底（见上文）；
+  - 运行器自己登录要用的：claude-code 放行 `ANTHROPIC_*`、`CLAUDE_CONFIG_DIR`，codex 放行 `OPENAI_*`、`CODEX_HOME`。
+- **MCP 服务**：会话只挂 cadre 自己的 MCP 服务（`cadre mcp`），加上白名单里点名的服务。
+  - claude-code：`--strict-mcp-config --mcp-config <文件>`，忽略用户级、项目级、`.mcp.json` 里的其他配置。点名的服务按名字从 `~/.claude.json`（或 `$CLAUDE_CONFIG_DIR/.claude.json`）的 `mcpServers`、其中 `projects[<工作目录>].mcpServers`、工作目录的 `.mcp.json` 依次查定义，后者覆盖前者。配置文件放在会话日志旁（沙箱外），权限 0600，因为里面有会话令牌。
+  - codex：没有 strict 开关。运行器读 `$CODEX_HOME/config.toml`（默认 `~/.codex`）和工作目录的 `.codex/config.toml` 里的 `[mcp_servers]`，白名单外的逐个 `-c mcp_servers.<名字>.enabled=false`；cadre 用 `-c` 挂上，令牌通过 `env_vars` 从会话环境转过去，不进命令行。
+- **白名单配置**：放在项目仓库的 `.cadre/runner.toml`，可以不存在（等于空白名单）；写错字段名直接报错，不静默忽略。
+
+  ```toml
+  [env]
+  allow = ["GH_TOKEN_READONLY", "AWS_PROFILE", "MYPROJ_*"]   # 结尾 * 表示前缀匹配
+
+  [mcp]
+  allow = ["context7"]   # 按服务名放行；定义仍写在运行器自己的配置里
+  ```
+
+  调度器从负责人的仓库（不是会话的工作目录）读这个文件，会话在自己分支上改它不会给自己加权限。realm 级白名单留到 M2。
+- 这是过渡措施：它挡的是"顺手就做了"，挡不住刻意绕过（会话仍能读 `~/` 下的凭据文件）。严格隔离仍然靠 `oci` 沙箱。
 
 ## 8. 观察者与效果插件
 

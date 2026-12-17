@@ -61,7 +61,9 @@ impl Allowlist {
     pub fn load(repo: &Path) -> anyhow::Result<Self> {
         let path = repo.join(CONFIG_PATH);
         match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).with_context(|| format!("{} 格式不对", path.display())),
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("{} 格式不对", path.display()))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("读取 {} 失败", path.display())),
         }
@@ -139,7 +141,8 @@ pub(crate) fn claude_mcp_config(
         let mut sources = Vec::new();
         if let Some(user) = &user {
             sources.push(user["mcpServers"].clone());
-            sources.push(user["projects"][workdir.to_string_lossy().as_ref()]["mcpServers"].clone());
+            sources
+                .push(user["projects"][workdir.to_string_lossy().as_ref()]["mcpServers"].clone());
         }
         if let Some(project) = read_json(&workdir.join(".mcp.json")) {
             sources.push(project["mcpServers"].clone());
@@ -191,7 +194,7 @@ pub(crate) fn codex_mcp_args(
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        if let Ok(toml::Value::Table(t)) = text.parse::<toml::Value>()
+        if let Ok(t) = text.parse::<toml::Table>()
             && let Some(toml::Value::Table(servers)) = t.get("mcp_servers")
         {
             names.extend(servers.keys().cloned());
@@ -206,7 +209,10 @@ pub(crate) fn codex_mcp_args(
     }
     let bin = cadre_bin(env).to_string_lossy().into_owned();
     for kv in [
-        format!("mcp_servers.{CADRE_MCP}.command={}", toml::Value::String(bin)),
+        format!(
+            "mcp_servers.{CADRE_MCP}.command={}",
+            toml::Value::String(bin)
+        ),
         format!("mcp_servers.{CADRE_MCP}.args=[\"mcp\"]"),
         format!("mcp_servers.{CADRE_MCP}.env_vars=[\"CADRE_SESSION_TOKEN\",\"CADRE_DB\"]"),
     ] {

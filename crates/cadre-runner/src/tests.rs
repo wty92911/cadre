@@ -14,6 +14,7 @@ fn spec(root: &Path, script: &str) -> SessionSpec {
             ("CADRE_SCRIPT".into(), script.into()),
             ("CADRE_DB".into(), "ledger.db".into()),
         ]),
+        allow: Allowlist::default(),
         log_path: root.join("logs/session.log"),
     }
 }
@@ -25,6 +26,10 @@ fn builtin_commands() {
         assert_eq!(builtin(id).unwrap().info().id, id);
     }
     let mut spec = spec(Path::new("."), "");
+    // 让 cadre 二进制的查找结果固定：会话 PATH 里没有 cadre 时交给 PATH 解析。
+    spec.env.insert("PATH".into(), "/nonexistent".into());
+    spec.env.insert("HOME".into(), "/nonexistent".into());
+    spec.env.insert("CODEX_HOME".into(), "/nonexistent".into());
     let args = |runner: Builtin, spec: &SessionSpec| {
         runner
             .command(spec)
@@ -43,6 +48,9 @@ fn builtin_commands() {
             "--verbose",
             "--permission-mode",
             "bypassPermissions",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "./logs/session.mcp.json",
             "--model",
             "test-model"
         ]
@@ -53,6 +61,12 @@ fn builtin_commands() {
             "exec",
             "--json",
             "--dangerously-bypass-approvals-and-sandbox",
+            "-c",
+            "mcp_servers.cadre.command=\"cadre\"",
+            "-c",
+            "mcp_servers.cadre.args=[\"mcp\"]",
+            "-c",
+            "mcp_servers.cadre.env_vars=[\"CADRE_SESSION_TOKEN\",\"CADRE_DB\"]",
             "-m",
             "test-model",
             &spec.prompt
@@ -92,6 +106,172 @@ fn script_runs_in_workdir_and_logs_both_streams() {
         fs::read_to_string(spec.log_path).unwrap(),
         "ledger.db\nstderr\n"
     );
+}
+
+fn run_to_end(spec: &SessionSpec) {
+    let mut child = builtin("script").unwrap().start(spec).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn script_session_only_sees_allowlisted_env() {
+    // SAFETY: 变量名只在本测试里用，其他测试不读写它们。
+    unsafe {
+        std::env::set_var("AUT6_SECRET_TOKEN", "leak");
+        std::env::set_var("AUT6_ALLOWED_ONE", "ok");
+        std::env::set_var("AUT6_PREFIX_X", "ok");
+        std::env::set_var("CADRE_AUT6_PROBE", "ok");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path(), "env > env.txt");
+    run_to_end(&spec);
+    let seen = fs::read_to_string(dir.path().join("env.txt")).unwrap();
+    assert!(!seen.contains("AUT6_SECRET_TOKEN"), "{seen}");
+    assert!(!seen.contains("AUT6_ALLOWED_ONE"), "{seen}");
+    assert!(seen.contains("CADRE_AUT6_PROBE=ok"), "{seen}");
+    assert!(seen.contains("CADRE_DB=ledger.db"), "{seen}");
+    assert!(seen.lines().any(|l| l.starts_with("PATH=")), "{seen}");
+
+    fs::create_dir_all(dir.path().join(".cadre")).unwrap();
+    fs::write(
+        dir.path().join(allow::CONFIG_PATH),
+        "[env]\nallow = [\"AUT6_ALLOWED_ONE\", \"AUT6_PREFIX_*\"]\n",
+    )
+    .unwrap();
+    spec.allow = Allowlist::load(dir.path()).unwrap();
+    run_to_end(&spec);
+    let seen = fs::read_to_string(dir.path().join("env.txt")).unwrap();
+    assert!(!seen.contains("AUT6_SECRET_TOKEN"), "{seen}");
+    assert!(seen.contains("AUT6_ALLOWED_ONE=ok"), "{seen}");
+    assert!(seen.contains("AUT6_PREFIX_X=ok"), "{seen}");
+}
+
+#[test]
+fn allowlist_config_is_optional_and_strict() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(Allowlist::load(dir.path()).unwrap(), Allowlist::default());
+    fs::create_dir_all(dir.path().join(".cadre")).unwrap();
+    fs::write(dir.path().join(allow::CONFIG_PATH), "[env]\nalow = []\n").unwrap();
+    assert!(Allowlist::load(dir.path()).is_err());
+}
+
+#[test]
+fn claude_mounts_only_cadre_and_allowlisted_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        r#"{"mcpServers": {"writer": {"command": "w"}, "reader": {"command": "r"}, "cadre": {"command": "fake"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join(".mcp.json"),
+        r#"{"mcpServers": {"proj": {"command": "p"}}}"#,
+    )
+    .unwrap();
+    let mut spec = spec(dir.path(), "");
+    spec.env.insert("HOME".into(), home.display().to_string());
+    spec.env.insert("CADRE_SESSION_TOKEN".into(), "tok".into());
+    let mcp = |spec: &SessionSpec| {
+        Builtin::Claude.write_mcp_config(spec).unwrap_or_else(|_| {
+            fs::create_dir_all(spec.log_path.parent().unwrap()).unwrap();
+            Builtin::Claude.write_mcp_config(spec).unwrap()
+        });
+        let v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(Builtin::mcp_config_path(spec)).unwrap())
+                .unwrap();
+        let mut names: Vec<String> = v["mcpServers"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        (names, v)
+    };
+    let (names, v) = mcp(&spec);
+    assert_eq!(names, ["cadre"]);
+    assert_eq!(v["mcpServers"]["cadre"]["args"][0], "mcp");
+    assert_eq!(
+        v["mcpServers"]["cadre"]["env"]["CADRE_SESSION_TOKEN"],
+        "tok"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(Builtin::mcp_config_path(&spec))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
+
+    spec.allow.mcp.allow = vec!["reader".into(), "proj".into(), "cadre".into()];
+    let (names, v) = mcp(&spec);
+    assert_eq!(names, ["cadre", "proj", "reader"]);
+    assert_ne!(v["mcpServers"]["cadre"]["command"], "fake");
+}
+
+#[test]
+fn codex_disables_mcp_outside_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let codex = dir.path().join("codex");
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(
+        codex.join("config.toml"),
+        "model = \"x\"\n[mcp_servers.writer]\ncommand = \"w\"\n[mcp_servers.reader]\ncommand = \"r\"\n[mcp_servers.\"a.b\"]\ncommand = \"q\"\n",
+    )
+    .unwrap();
+    let mut spec = spec(dir.path(), "");
+    spec.env
+        .insert("CODEX_HOME".into(), codex.display().to_string());
+    spec.allow.mcp.allow = vec!["reader".into()];
+    spec.env.insert("PATH".into(), "/nonexistent".into());
+    let args: Vec<String> = Builtin::Codex
+        .command(&spec)
+        .unwrap()
+        .get_args()
+        .map(|s| s.to_str().unwrap().to_owned())
+        .collect();
+    assert!(
+        args.contains(&"mcp_servers.writer.enabled=false".into()),
+        "{args:?}"
+    );
+    assert!(
+        args.contains(&"mcp_servers.\"a.b\".enabled=false".into()),
+        "{args:?}"
+    );
+    assert!(!args.iter().any(|a| a.contains("reader")), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a.contains("cadre.enabled")),
+        "{args:?}"
+    );
+}
+
+#[test]
+fn command_env_is_cleared_to_allowlist() {
+    // SAFETY: 变量名只在本测试里用。
+    unsafe { std::env::set_var("AUT6_CMD_SECRET", "leak") };
+    let spec = spec(Path::new("."), "true");
+    for runner in [Builtin::Claude, Builtin::Codex, Builtin::Script] {
+        let cmd = runner.command(&spec).unwrap();
+        let envs: BTreeMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_str().unwrap().to_owned(),
+                    v.map(|v| v.to_str().unwrap().to_owned()),
+                )
+            })
+            .collect();
+        assert!(!envs.contains_key("AUT6_CMD_SECRET"));
+        assert_eq!(envs["CADRE_DB"].as_deref(), Some("ledger.db"));
+    }
 }
 
 #[test]
