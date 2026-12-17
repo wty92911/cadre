@@ -120,6 +120,11 @@ fn gated_effect_executes_only_after_gate() {
 /// 真实插件进程的配置：回放 `fixture`，收到的请求记到 `log`。
 fn wired_config(fixture: &str, log: &std::path::Path, extra: &[&str]) -> PluginConfig {
     let path = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    wired_config_at(std::path::Path::new(&path), log, extra)
+}
+
+/// 同 [`wired_config`]，回放给定路径的文件。
+fn wired_config_at(path: &std::path::Path, log: &std::path::Path, extra: &[&str]) -> PluginConfig {
     let mut args: Vec<String> = ["--repo", "acme/widgets", "--principal", "owner"]
         .map(String::from)
         .to_vec();
@@ -129,7 +134,10 @@ fn wired_config(fixture: &str, log: &std::path::Path, extra: &[&str]) -> PluginC
         args,
         env: vec![
             ("GITHUB_TOKEN".to_string(), "tok".to_string()),
-            ("CADRE_GITHUB_REPLAY".to_string(), path),
+            (
+                "CADRE_GITHUB_REPLAY".to_string(),
+                path.display().to_string(),
+            ),
             (
                 "CADRE_GITHUB_REPLAY_LOG".to_string(),
                 log.display().to_string(),
@@ -182,6 +190,13 @@ fn commit(repo: &std::path::Path, msg: &str) -> String {
 /// 开一班、在仓库里提交、过闸门、交班。返回验收的提交。
 fn pass_gate(k: &Kernel, c: &str, repo: &std::path::Path, msg: &str) -> String {
     let sha = commit(repo, msg);
+    gate_head(k, c, repo);
+    sha
+}
+
+/// 开一班、对仓库当前的 HEAD 跑验收并过闸门、交班。
+fn gate_head(k: &Kernel, c: &str, repo: &std::path::Path) {
+    let sha = git(repo, &["rev-parse", "HEAD"]);
     let (_, token) = k
         .start_session(StartSession {
             seat: Seat::Operator,
@@ -207,7 +222,7 @@ fn pass_gate(k: &Kernel, c: &str, repo: &std::path::Path, msg: &str) -> String {
             &token,
             NewClaim {
                 commitment: c.into(),
-                sha: sha.clone(),
+                sha,
                 base: None,
                 receipts: vec![receipt.id],
                 notes: String::new(),
@@ -225,7 +240,6 @@ fn pass_gate(k: &Kernel, c: &str, repo: &std::path::Path, msg: &str) -> String {
         },
     )
     .unwrap();
-    sha
 }
 
 /// 有分支的承诺，和它所在的临时 git 仓库。
@@ -604,4 +618,215 @@ fn h3_check_on_stale_head_is_not_routed() {
     assert_eq!(polled.unrouted, 1);
     assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
     assert_eq!(k.watch_cursor("github").unwrap().as_deref(), Some("c1"));
+}
+
+// ------------------------------------------------- 闭环演练（C-31）
+
+/// 渲染回放夹具：夹具里的提交写成 `@SHA1@` 这样的占位符（临时仓库每次生成的提交不同），
+/// 换成真实提交后写到 `dir` 下，返回路径。
+fn render_fixture(fixture: &str, dir: &std::path::Path, shas: &[&str]) -> std::path::PathBuf {
+    let src = format!("{}/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+    let mut text = std::fs::read_to_string(src).unwrap();
+    for (i, sha) in shas.iter().enumerate() {
+        text = text.replace(&format!("@SHA{}@", i + 1), sha);
+    }
+    assert!(!text.contains("@SHA"), "夹具里有没换掉的占位符");
+    let out = dir.join(fixture);
+    std::fs::write(&out, text).unwrap();
+    out
+}
+
+/// 承诺上落账的外部事件 ID，按落账顺序。
+fn observed_ids(k: &Kernel, c: &str) -> Vec<String> {
+    k.events(Some(c), None, 10_000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == kinds::EXTERNAL_OBSERVED)
+        .map(|e| e.payload["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn merges(k: &Kernel) -> Vec<EffectState> {
+    k.effects()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.record.request.kind == EffectKind::GitMerge)
+        .collect()
+}
+
+fn merge_requests(log: &std::path::Path) -> Vec<serde_json::Value> {
+    sent(log)
+        .into_iter()
+        .filter(|r| r["method"] == "PUT" && r["path"] == "/repos/acme/widgets/pulls/8/merge")
+        .collect()
+}
+
+#[test]
+fn closed_loop_drill_open_rework_regate_approve_merge_by_sha() {
+    // 闭环演练：真内核 + Wiring + 真实插件进程，回放 tests/fixtures/wired_loop.json（不联网）。
+    // 每次 wiring.round 是 serve 的一轮：轮询落账并唤醒 → 申请下一步副作用 → 执行已批准的 → 观察。
+    let (k, c, dir) = wired_setup();
+    let repo = dir.path().join("repo");
+    let log = dir.path().join("requests.jsonl");
+    // 三个提交：第一版、按评审返工、批准前别人又推的一个。先建好，夹具里要用到它们的 SHA。
+    let sha1 = commit(&repo, "第一版");
+    let sha2 = commit(&repo, "按评审返工");
+    let sha3 = commit(&repo, "批准前又推了一个提交");
+    let checkout = |sha: &str| git(&repo, &["checkout", "-q", "--detach", sha]);
+    let fixture = render_fixture("wired_loop.json", dir.path(), &[&sha1, &sha2, &sha3]);
+    let mut wiring =
+        Wiring::start(vec![wired_config_at(&fixture, &log, &["--base", "main"])]).unwrap();
+    let no_error = |logs: &[String]| {
+        assert!(
+            !logs
+                .iter()
+                .any(|l| l.contains("出错") || l.contains("失败")),
+            "{logs:?}"
+        );
+    };
+
+    // 1. 过闸门 → 自动开 PR，观察到 PR 存在。
+    checkout(&sha1);
+    gate_head(&k, &c, &repo);
+    no_error(&wiring.round(&k));
+    let reqs = sent(&log);
+    let open = reqs
+        .iter()
+        .find(|r| r["method"] == "POST" && r["path"] == "/repos/acme/widgets/pulls")
+        .unwrap_or_else(|| panic!("没有发出开 PR 请求：{reqs:?}"));
+    assert_eq!(open["body"]["head"], "cadre/G-1/C-1");
+    assert_eq!(open["body"]["base"], "main");
+    assert_eq!(
+        k.change_ref(&c).unwrap().as_deref(),
+        Some("https://github.com/acme/widgets/pull/8")
+    );
+    let opened = k
+        .effects()
+        .unwrap()
+        .into_iter()
+        .find(|e| e.record.request.kind == EffectKind::ChangeOpen)
+        .unwrap();
+    assert_eq!(opened.status, EffectStatus::Observed);
+
+    // 2. 回流：PR 已开、第一位评审 approve、同 head 的检查通过 → 合并进待拍板，绑定 sha1。
+    let logs = wiring.round(&k);
+    no_error(&logs);
+    assert!(logs.iter().any(|l| l.starts_with("! ")), "{logs:?}");
+    assert_eq!(
+        observed_ids(&k, &c),
+        ["gh-event:3001", "gh-event:3002", "gh-check-run:9001"]
+    );
+    let m1 = merges(&k);
+    assert_eq!(m1.len(), 1);
+    let m1 = m1[0].record.clone();
+    assert_eq!(
+        k.effect(&m1.id).unwrap().status,
+        EffectStatus::AwaitingPrincipal
+    );
+    assert_eq!(m1.request.params["sha"], sha1.as_str());
+
+    // 3. 第二位评审 request_changes 回流：承诺重开，未执行的合并申请作废，批准被拒。
+    let logs = wiring.round(&k);
+    no_error(&logs);
+    assert!(logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    assert_eq!(k.effect(&m1.id).unwrap().status, EffectStatus::Rejected);
+    assert!(k.awaiting_effects().unwrap().is_empty());
+    let e = k.approve_effect(&m1.id, Some("可以合")).unwrap_err();
+    assert!(e.to_string().contains("已作废"), "{e}");
+    assert!(
+        k.events(Some(&c), None, 10_000)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == kinds::MESSAGE_SENT && e.payload["kind"] == "actionable")
+    );
+
+    // 4. 返工提交 sha2 重新过闸门。回流：PR 同步到 sha2、同 head 的检查通过、评审 approve；
+    //    旧 head sha1 上迟到的失败检查不路由、不重开承诺。合并进待拍板，绑定 sha2。
+    checkout(&sha2);
+    gate_head(&k, &c, &repo);
+    let logs = wiring.round(&k);
+    no_error(&logs);
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    let ids = observed_ids(&k, &c);
+    assert!(ids.contains(&"gh-check-run:9003".to_string()), "{ids:?}");
+    assert!(ids.contains(&"gh-event:3005".to_string()), "{ids:?}");
+    assert!(
+        !ids.contains(&"gh-check-run:9002".to_string()),
+        "旧 head 上的检查不该落到承诺上：{ids:?}"
+    );
+    let pending = k.awaiting_effects().unwrap();
+    assert_eq!(pending.len(), 1);
+    let m2 = pending[0].record.clone();
+    assert_eq!(m2.request.kind, EffectKind::GitMerge);
+    assert_eq!(m2.request.params["sha"], sha2.as_str());
+    assert_eq!(
+        m2.request.target.as_deref(),
+        Some("https://github.com/acme/widgets/pull/8")
+    );
+
+    // 5. 反例：负责人批准前，别人往分支又推了 sha3（没有过闸门）。内核照常落账，申请仍绑定 sha2。
+    no_error(&wiring.round(&k));
+    assert!(observed_ids(&k, &c).contains(&"gh-event:3006".to_string()));
+    assert_eq!(
+        k.effect(&m2.id).unwrap().status,
+        EffectStatus::AwaitingPrincipal
+    );
+    k.approve_effect(&m2.id, Some("可以合")).unwrap();
+
+    // 6. 下一轮执行：插件按 sha2 请求合并，平台以 head 不符拒绝（409），副作用落 failed。
+    let logs = wiring.round(&k);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains(&m2.id) && l.contains("执行失败")),
+        "{logs:?}"
+    );
+    let st = k.effect(&m2.id).unwrap();
+    assert_eq!(st.status, EffectStatus::Failed);
+    let put = merge_requests(&log);
+    assert_eq!(put.len(), 1);
+    assert_eq!(put[0]["body"]["sha"], sha2.as_str());
+
+    // 7. 不重试成功：再跑一轮，不再发合并请求，也不按旧验收重新申请。
+    no_error(&wiring.round(&k));
+    assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
+    assert_eq!(merge_requests(&log).len(), 1);
+    assert_eq!(merges(&k).len(), 2);
+    assert!(k.awaiting_effects().unwrap().is_empty());
+
+    // 承诺仍是已验收（sha2），合并失败后内核不会自己回到进行中：要有人在 PR 上要求返工
+    // （或负责人介入）才能重新派工。这一步由评审在 sha3 上 request_changes 完成。
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Verified);
+    let logs = wiring.round(&k);
+    no_error(&logs);
+    assert!(logs.iter().any(|l| l.contains("已重开")), "{logs:?}");
+    assert_eq!(k.commitment(&c).unwrap().status, CommitmentStatus::Active);
+    assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
+    assert_eq!(merge_requests(&log).len(), 1);
+
+    // 8. sha3 重新过闸门。回流：同 head 的检查通过、评审 approve。合并进待拍板，绑定 sha3。
+    checkout(&sha3);
+    gate_head(&k, &c, &repo);
+    no_error(&wiring.round(&k));
+    let ids = observed_ids(&k, &c);
+    assert!(ids.contains(&"gh-check-run:9004".to_string()), "{ids:?}");
+    assert!(ids.contains(&"gh-event:3008".to_string()), "{ids:?}");
+    let pending = k.awaiting_effects().unwrap();
+    assert_eq!(pending.len(), 1);
+    let m3 = pending[0].record.clone();
+    assert_eq!(m3.request.params["sha"], sha3.as_str());
+
+    // 9. 负责人批准 → 下一轮执行，插件发出的合并请求带 sha3 → 观察到已合并。
+    k.approve_effect(&m3.id, None).unwrap();
+    assert_eq!(merge_requests(&log).len(), 1, "批准当下不执行，等下一轮");
+    let logs = wiring.round(&k);
+    no_error(&logs);
+    let put = merge_requests(&log);
+    assert_eq!(put.len(), 2);
+    assert_eq!(put[1]["body"]["sha"], sha3.as_str());
+    assert_eq!(k.effect(&m3.id).unwrap().status, EffectStatus::Observed);
+    assert_eq!(k.effect(&m2.id).unwrap().status, EffectStatus::Failed);
+
+    // 回放刚好用完：插件没有多发、也没有少发请求。
+    assert_eq!(sent(&log).len(), 47);
 }
