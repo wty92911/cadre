@@ -526,7 +526,11 @@ fn merge_reads_change_first_and_refuses_mismatch_without_merging() {
 #[test]
 fn merge_with_unclear_outcome_reads_platform_state_first() {
     // 审计 004 B5：5xx/超时结果不明，先读平台：已合并当成功，没合并是 not_applied，读不到是 unknown。
-    let merge = eff(EffectKind::GitMerge, Some("8"), json!({"sha": "abc123"}));
+    let merge = eff(
+        EffectKind::GitMerge,
+        Some("8"),
+        json!({"sha": "abc123", "base": "main"}),
+    );
     let ok = pr("abc123", "main", false);
     let mut p = inline(&[
         ("GET", PR8, 200, ok.clone()),
@@ -541,11 +545,228 @@ fn merge_with_unclear_outcome_reads_platform_state_first() {
     ]);
     let o = p.execute(&merge).unwrap();
     assert_eq!(o.detail["sha"], "fff000");
+    assert_eq!(o.detail["readback"]["merged"], true);
     assert_eq!(
         p.execute(&merge).unwrap_err().data["kind"],
         FAIL_NOT_APPLIED
     );
     assert_eq!(p.execute(&merge).unwrap_err().data["kind"], FAIL_UNKNOWN);
+}
+
+#[test]
+fn merge_readback_must_match_bound_pr_head_and_base() {
+    // 审计 005 E4：读回只有编号、读到别的 head 或基线、编号不对、merged 缺失：一律 unknown，保留实际字段。
+    let merge = eff(
+        EffectKind::GitMerge,
+        Some("8"),
+        json!({"sha": "abc123", "base": "main"}),
+    );
+    let ok = pr("abc123", "main", false);
+    let mut no_merged = pr("abc123", "main", false);
+    no_merged.as_object_mut().unwrap().remove("merged");
+    let mut other_pr = pr("abc123", "main", true);
+    other_pr["number"] = json!(9);
+    let cases = [
+        // 502 后读回只有编号：不能当成"确认没合并"。
+        (json!({"number": 8}), "head"),
+        // 503 后读到不同 head 和基线、已合并：不是本申请的成功。
+        (pr("def456", "release", true), "head"),
+        // head 对、基线不对。
+        (pr("abc123", "release", true), "基线"),
+        (other_pr, "编号"),
+        (no_merged, "merged"),
+    ];
+    for (read, why) in cases {
+        let mut p = inline(&[
+            ("GET", PR8, 200, ok.clone()),
+            ("PUT", MERGE8, 502, json!({"message": "Bad Gateway"})),
+            ("GET", PR8, 200, read.clone()),
+        ]);
+        let e = p.execute(&merge).unwrap_err();
+        assert_eq!(e.data["kind"], FAIL_UNKNOWN, "{read}");
+        assert!(e.message.contains(why), "{why}: {}", e.message);
+        assert_eq!(e.data["observed"]["number"], read["number"], "{read}");
+        assert_eq!(
+            e.data["observed"]["head_sha"],
+            read.pointer("/head/sha").cloned().unwrap_or(Value::Null)
+        );
+    }
+    // 申请没绑基线时读回无从核对，也不当成功。
+    let unbound = eff(EffectKind::GitMerge, Some("8"), json!({"sha": "abc123"}));
+    let mut p = inline(&[
+        ("GET", PR8, 200, ok.clone()),
+        ("PUT", MERGE8, 502, json!({})),
+        ("GET", PR8, 200, pr("abc123", "main", true)),
+    ]);
+    assert_eq!(p.execute(&unbound).unwrap_err().data["kind"], FAIL_UNKNOWN);
+}
+
+#[test]
+fn merge_put_success_requires_merged_true() {
+    // 审计 005 E4：PUT 返回 200 但没写 merged=true，不当作已合并。
+    let merge = eff(
+        EffectKind::GitMerge,
+        Some("8"),
+        json!({"sha": "abc123", "base": "main"}),
+    );
+    for body in [
+        json!({"sha": "fff000", "merged": false, "message": "?"}),
+        json!({"sha": "fff000"}),
+    ] {
+        let mut p = inline(&[
+            ("GET", PR8, 200, pr("abc123", "main", false)),
+            ("PUT", MERGE8, 200, body.clone()),
+        ]);
+        let e = p.execute(&merge).unwrap_err();
+        assert_eq!(e.data["kind"], FAIL_UNKNOWN, "{body}");
+        assert_eq!(e.data["response"]["merged"], body["merged"]);
+    }
+}
+
+#[test]
+fn label_then_reviewer_failure_reports_done_step() {
+    // 审计 005 E5：多步动作后一步失败，写明前一步已完成；插件不声明它可以重复。
+    assert!(
+        !Plugin::<ReplayTransport>::describe()
+            .retry_safe
+            .contains(&EffectKind::ChangeLabel)
+    );
+    assert_eq!(
+        Plugin::<ReplayTransport>::describe().retry_safe,
+        [EffectKind::GitMerge]
+    );
+    let mut p = inline(&[
+        ("GET", PR8, 200, pr("abc123", "main", false)),
+        (
+            "POST",
+            "/repos/acme/widgets/issues/8/labels",
+            200,
+            json!([]),
+        ),
+        (
+            "POST",
+            "/repos/acme/widgets/pulls/8/requested_reviewers",
+            429,
+            json!({"message": "slow down"}),
+        ),
+    ]);
+    let e = p
+        .execute(&eff(
+            EffectKind::ChangeLabel,
+            Some("8"),
+            json!({"labels": ["cadre"], "reviewers": ["owner"]}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.data["kind"], "rate_limited");
+    assert_eq!(e.data["done_steps"], json!(["labels"]));
+}
+
+fn run_with(prs: Value, branch: Option<&str>) -> Value {
+    json!({"id": 77, "name": "ci", "head_sha": "abc123", "status": "completed", "conclusion": "failure",
+           "head_branch": branch, "event": "push", "run_attempt": 1,
+           "updated_at": "2026-12-01T10:00:05Z", "html_url": "https://github.com/acme/widgets/actions/runs/77",
+           "check_suite": {"head_branch": branch},
+           "completed_at": "2026-12-01T10:00:05Z", "app": {"slug": "github-actions"},
+           "pull_requests": prs})
+}
+
+fn pr_ref(n: u64, repo: &str) -> Value {
+    json!({"number": n, "url": format!("https://api.github.com/repos/{repo}/pulls/{n}"),
+           "head": {"ref": "x", "sha": "abc123"},
+           "base": {"ref": "main", "repo": {"url": format!("https://api.github.com/repos/{repo}")}}})
+}
+
+#[test]
+fn check_events_keep_platform_pr_link_and_branch() {
+    // 审计 005 E2：工作流运行和 check run 保留平台给的 PR 关联与来源分支。
+    let principals = ["owner".to_string()];
+    for map in [map_workflow_run, map_check_run] {
+        // 唯一关联：填 change；关联的是 PR 99，就不会落到 PR 8 上。
+        let ev = map(
+            &run_with(json!([pr_ref(99, "acme/widgets")]), Some("feature")),
+            "acme/widgets",
+            &principals,
+        );
+        assert_eq!(ev.change.as_deref(), Some("acme/widgets#99"));
+        assert_eq!(ev.data["branch"], "feature");
+        assert_eq!(ev.data["attribution"], "change");
+        assert_eq!(ev.occurred_at, Some(1_796_119_205_000));
+
+        // 多个关联：不填 change，候选放进 data。
+        let ev = map(
+            &run_with(
+                json!([pr_ref(8, "acme/widgets"), pr_ref(9, "acme/widgets")]),
+                Some("feature"),
+            ),
+            "acme/widgets",
+            &principals,
+        );
+        assert_eq!(ev.change, None);
+        assert_eq!(
+            ev.data["change_candidates"],
+            json!(["acme/widgets#8", "acme/widgets#9"])
+        );
+        assert_eq!(ev.data["attribution"], "ambiguous");
+
+        // 别的仓库（fork）的同 SHA PR 不认；没有关联但有分支，交给内核按分支核对。
+        let ev = map(
+            &run_with(json!([pr_ref(8, "evil/widgets")]), Some("main")),
+            "acme/widgets",
+            &principals,
+        );
+        assert_eq!(ev.change, None);
+        assert_eq!(ev.data["attribution"], "branch");
+        assert_eq!(ev.data["branch"], "main");
+
+        // 没有关联也没有分支：标明无法区分。
+        let ev = map(&run_with(json!([]), None), "acme/widgets", &principals);
+        assert_eq!(ev.change, None);
+        assert_eq!(ev.data["attribution"], "ambiguous");
+    }
+}
+
+#[test]
+fn rfc3339_is_parsed_to_kernel_millis() {
+    assert_eq!(rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(rfc3339_ms("2026-12-01T10:00:05Z"), Some(1_796_119_205_000));
+    assert_eq!(
+        rfc3339_ms("2026-12-01T18:00:05.25+08:00"),
+        Some(1_796_119_205_250)
+    );
+    assert_eq!(
+        rfc3339_ms("2000-02-29T00:00:00-01:30"),
+        Some(951_787_800_000)
+    );
+    for bad in [
+        "",
+        "2026-12-01",
+        "2026-13-01T00:00:00Z",
+        "2026-12-01T10:00:05",
+        "x026-12-01T10:00:05Z",
+    ] {
+        assert_eq!(rfc3339_ms(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn repo_events_carry_created_at_as_occurred_at() {
+    let e = json!({"id": "5", "type": "PullRequestReviewEvent", "actor": {"login": "owner"},
+                   "created_at": "2026-12-01T10:00:05Z",
+                   "payload": {"action": "created", "review": {"state": "approved", "commit_id": "abc123"},
+                               "pull_request": {"number": 8, "html_url": "https://github.com/acme/widgets/pull/8"}}});
+    let evs = map_repo_event(&e, "acme/widgets", &["owner".to_string()]);
+    assert_eq!(evs.len(), 2, "评审 + principal.acted");
+    assert!(
+        evs.iter()
+            .all(|ev| ev.occurred_at == Some(1_796_119_205_000))
+    );
+    let mut e = e;
+    e["created_at"] = json!("昨天");
+    let evs = map_repo_event(&e, "acme/widgets", &["owner".to_string()]);
+    assert!(
+        evs.iter().all(|ev| ev.occurred_at.is_none()),
+        "格式不对宁可不填"
+    );
 }
 
 #[test]
