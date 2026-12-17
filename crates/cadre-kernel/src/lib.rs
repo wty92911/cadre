@@ -567,6 +567,14 @@ impl Kernel {
         input: NewMessage,
         opts: WriteOpts,
     ) -> Result<Message> {
+        // 会话身份只能由令牌换来（`message_from_session`），不接受调用方自报，
+        // 否则失租的旧会话可以绕过令牌校验和 fencing 写入可信消息。
+        if matches!(from, Actor::Session { .. }) {
+            return Err(invalid(
+                "send_message 不接受会话身份",
+                "会话发消息要带令牌（`cadre message`，内核走 message_from_session）",
+            ));
+        }
         self.write(|cx| {
             let idem = Keyed::new(&opts, kinds::MESSAGE_SENT, "", &input)?;
             if let Some(id) = Self::replayed_id(cx.conn, &idem, kinds::MESSAGE_SENT)? {
@@ -953,7 +961,16 @@ impl Kernel {
             } else {
                 input.scope.trim().to_string()
             };
-            q::scope(cx.conn, &scope)?;
+            // 决定只能写在会话自己的范围或其下属范围：目标链里必须有会话的范围。
+            if !q::scope_chain(cx.conn, &scope)?.contains(&s.scope) {
+                return Err(invalid(
+                    format!(
+                        "会话 {} 的范围是 {}，无权在 {scope} 上写决定",
+                        s.id, s.scope
+                    ),
+                    "只能在自己的范围或其下属范围记决定；别的范围的事用 `cadre message` 告诉对方",
+                ));
+            }
             if blank(&input.question) || blank(&input.choice) {
                 return Err(invalid(
                     "决定缺少问题或选择",

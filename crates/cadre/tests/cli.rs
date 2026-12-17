@@ -72,7 +72,8 @@ impl Env {
             .env("CADRE_DB", &self.db)
             .env("HOME", self._dir.path())
             .env_remove("CADRE_SESSION_TOKEN")
-            .env_remove("CADRE_IDEMPOTENCY_KEY");
+            .env_remove("CADRE_IDEMPOTENCY_KEY")
+            .env_remove("CADRE_SHIFT_DEADLINE");
         if let Some(t) = token {
             c.env("CADRE_SESSION_TOKEN", t);
         }

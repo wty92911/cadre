@@ -207,7 +207,6 @@ fn looper() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BUG: send_message 接受失租会话自报的 Actor，绕过令牌和 fencing"]
 fn zombie_cannot_impersonate_a_session_through_send_message() -> Result<()> {
     let (k, clock, c) = fixture()?;
     let (s, _) = join(&k, &c.id)?;
@@ -225,7 +224,6 @@ fn zombie_cannot_impersonate_a_session_through_send_message() -> Result<()> {
 }
 
 #[test]
-#[ignore = "BUG: 持有一个承诺的令牌可以在另一个被占用的承诺上写决定"]
 fn decision_requires_authority_over_destination() -> Result<()> {
     let (k, _, a) = fixture()?;
     let b = open(&k, &a.goal, &[CHECK])?;
