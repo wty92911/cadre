@@ -3,6 +3,7 @@ name = "cadre"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Cadre 命令行：CLI、serve 调度器与 MCP 服务"
 
 [[bin]]
 name = "cadre"
@@ -18,3 +19,9 @@ serde_json.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 blake3.workspace = true
+ctrlc = "3"
+rmcp = { version = "3.15", default-features = false, features = ["server", "transport-io"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true

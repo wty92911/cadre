@@ -1,0 +1,968 @@
+//! 命令的实际逻辑。CLI 和 MCP 共用同一套：输入是普通结构体，输出是 [`Reply`]。
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use cadre_kernel::{Kernel, TickFinding};
+use cadre_packet::PacketRequest;
+use cadre_types::*;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::ctx::{Ctx, DB_ENV, TOKEN_ENV};
+use crate::git;
+use crate::output::{CliError, CliResult, Reply};
+use crate::tools;
+
+/// 命令清单：describe 输出用。
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("cadre init", "建库"),
+    (
+        "cadre describe",
+        "协议版本、当前令牌对应的席位与范围、命令清单",
+    ),
+    (
+        "cadre goal new --title T --intent I [--charter-file F] [--mode deliver] [--project <repo路径>]",
+        "新建目标（Principal）",
+    ),
+    (
+        "cadre goal list | cadre status",
+        "目标、承诺、租约、运行中的会话",
+    ),
+    (
+        "cadre commit new --goal G --title T [--check \"<cmd>\"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]",
+        "新建承诺；有令牌时以会话身份，否则以 Principal",
+    ),
+    (
+        "cadre join --seat <席位> --scope <ID> [--runner manual] [--model M]",
+        "开会话并取得租约，打印令牌",
+    ),
+    (
+        "cadre brief [--budget 8000] [--consume]",
+        "当前会话的交接包",
+    ),
+    (
+        "cadre checkpoint --situation S --next N [--known …]… [--ruled-out …]… [--risk …]… [--question …]… [--artifact branch@sha]… [--confidence low|medium|high] [--cite …]… | --from-json <文件|->",
+        "写检查点并续租",
+    ),
+    ("cadre run -- <cmd…>", "执行命令并记录凭证（claim 要引用）"),
+    (
+        "cadre claim --commitment C [--sha SHA] --receipt R-1… [--notes …]",
+        "提交完成声明并过闸门，不通过时退出码 2",
+    ),
+    (
+        "cadre decide --question Q --choice C --rationale R --cost X [--one-way]",
+        "记录授权内的决定",
+    ),
+    (
+        "cadre message <范围> <正文> [--fyi] [--untrusted <来源>]",
+        "给目标或承诺发消息",
+    ),
+    (
+        "cadre release --situation S --next N",
+        "写最后一个检查点，释放租约，结束班次",
+    ),
+    (
+        "cadre show <ID> [--events] [--checkpoints]",
+        "查看任意对象或它的事件",
+    ),
+    ("cadre tick | cadre verify", "手动 tick；校验哈希链"),
+    ("cadre serve [--runner claude-code] [--once]", "调度循环"),
+    ("cadre mcp", "stdio MCP 服务"),
+];
+
+// ------------------------------------------------------------------ 输入
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CheckpointIn {
+    pub situation: String,
+    #[serde(alias = "next")]
+    pub next_action: String,
+    pub background: Vec<String>,
+    pub known: Vec<String>,
+    pub ruled_out: Vec<String>,
+    #[serde(alias = "risk")]
+    pub risks: Vec<String>,
+    #[serde(alias = "questions", alias = "question")]
+    pub open_questions: Vec<String>,
+    #[serde(alias = "artifact")]
+    pub artifacts: Vec<String>,
+    pub confidence: Option<Confidence>,
+    #[serde(alias = "cite")]
+    pub cites: Vec<String>,
+}
+
+impl CheckpointIn {
+    fn into_new(self) -> NewCheckpoint {
+        NewCheckpoint {
+            situation: self.situation,
+            background: self.background,
+            known: self.known,
+            ruled_out: self.ruled_out,
+            risks: self.risks,
+            next_action: self.next_action,
+            open_questions: self.open_questions,
+            artifacts: self.artifacts,
+            confidence: self.confidence,
+            cites: self.cites,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct BriefIn {
+    #[serde(alias = "budget")]
+    pub budget_tokens: usize,
+    pub consume: bool,
+}
+
+impl Default for BriefIn {
+    fn default() -> Self {
+        Self {
+            budget_tokens: 8000,
+            consume: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ShowIn {
+    #[serde(alias = "ref")]
+    pub id: String,
+    pub events: bool,
+    pub checkpoints: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CommitIn {
+    pub goal: String,
+    pub title: String,
+    #[serde(alias = "check")]
+    pub checks: Vec<String>,
+    #[serde(alias = "criterion")]
+    pub criteria: Vec<String>,
+    pub risk: Option<Risk>,
+    #[serde(alias = "traces")]
+    pub traces_to: Vec<String>,
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ClaimIn {
+    pub commitment: String,
+    pub sha: Option<String>,
+    #[serde(alias = "receipt")]
+    pub receipts: Vec<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DecideIn {
+    pub question: String,
+    pub choice: String,
+    pub rationale: String,
+    #[serde(alias = "cost")]
+    pub cost_if_wrong: String,
+    pub one_way: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MessageIn {
+    #[serde(alias = "scope")]
+    pub to: String,
+    pub body: String,
+    pub kind: Option<MessageKind>,
+    pub fyi: bool,
+    #[serde(alias = "untrusted")]
+    pub untrusted_source: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GoalNewIn {
+    pub title: String,
+    pub intent: String,
+    pub charter_file: Option<PathBuf>,
+    pub mode: GoalMode,
+    pub project: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinIn {
+    pub seat: Seat,
+    pub scope: String,
+    pub runner: String,
+    pub model: String,
+}
+
+// ------------------------------------------------------------------ 小工具
+
+fn now() -> Timestamp {
+    SystemClock.now()
+}
+
+/// 租约剩余时间的中文描述。
+fn remaining(expires_at: Timestamp, now: Timestamp) -> String {
+    let ms = expires_at - now;
+    if ms <= 0 {
+        "已过期".to_string()
+    } else {
+        format!("还剩 {} 分钟", (ms + 59_999) / 60_000)
+    }
+}
+
+/// 给人看的命令里需要引用时，整串用单引号包起来。
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn quote_cmd_for_hint(run: &str) -> String {
+    if run
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./- ".contains(c))
+    {
+        run.to_string()
+    } else {
+        shell_quote(run)
+    }
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+fn lease_json(l: &Option<Lease>) -> Value {
+    match l {
+        Some(l) => json!({"session": l.session, "epoch": l.epoch, "expires_at": l.expires_at}),
+        None => Value::Null,
+    }
+}
+
+/// 范围的概况：类型、标题、状态；承诺还带检查和判断标准。
+fn scope_info(k: &Kernel, scope: &str) -> Value {
+    if scope.starts_with("G-")
+        && let Ok(g) = k.goal(scope)
+    {
+        return json!({"kind": "goal", "id": g.id, "title": g.title, "status": g.status, "project": g.project});
+    }
+    if scope.starts_with("C-")
+        && let Ok(c) = k.commitment(scope)
+    {
+        return json!({
+            "kind": "commitment", "id": c.id, "title": c.title, "status": c.status,
+            "goal": c.goal, "branch": c.branch,
+            "checks": c.acceptance.checks.iter().map(|x| &x.run).collect::<Vec<_>>(),
+            "criteria": c.acceptance.criteria,
+        });
+    }
+    json!({"id": scope})
+}
+
+/// 范围是承诺时，列出还要做的验收动作。
+pub fn scope_next(k: &Kernel, scope: &str) -> Vec<String> {
+    if !scope.starts_with("C-") {
+        return Vec::new();
+    }
+    let Ok(c) = k.commitment(scope) else {
+        return Vec::new();
+    };
+    let mut v: Vec<String> = c
+        .acceptance
+        .checks
+        .iter()
+        .map(|ch| format!("验收检查：cadre run -- {}", quote_cmd_for_hint(&ch.run)))
+        .collect();
+    v.push(format!(
+        "检查都通过后：cadre claim --commitment {} --receipt <凭证ID>…",
+        c.id
+    ));
+    v
+}
+
+fn mcp_config(ctx: &Ctx, token: &str) -> Value {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "cadre".into());
+    json!({"mcpServers": {"cadre": {
+        "command": exe,
+        "args": ["mcp"],
+        "env": {TOKEN_ENV: token, DB_ENV: ctx.db.display().to_string()},
+    }}})
+}
+
+// ------------------------------------------------------------------ init / describe
+
+pub fn init(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let events = k.verify_chain()?;
+    Ok(Reply::new(
+        json!({"db": ctx.db, "realm": ctx.realm(), "events": events}),
+        format!(
+            "账本已就绪：{}（realm {}，{} 条事件）",
+            ctx.db.display(),
+            ctx.realm(),
+            events
+        ),
+    )
+    .with_next(vec![
+        "新建目标：cadre goal new --title <标题> --intent <意图> [--project <仓库路径>]".into(),
+    ]))
+}
+
+pub fn describe(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let mut notices = Vec::new();
+    let mut session = Value::Null;
+    if let Some(token) = &ctx.token {
+        match k.authenticate(token) {
+            Ok(s) => {
+                let lease = k.lease(&s.scope).ok().flatten();
+                session = json!({
+                    "id": s.id, "seat": s.seat, "scope": s.scope, "epoch": s.epoch,
+                    "runner": s.runner, "model": s.model, "status": s.status,
+                    "lease": lease_json(&lease),
+                    "scope_info": scope_info(&k, &s.scope),
+                });
+            }
+            Err(e) => notices.push(format!(
+                "令牌无效或会话已结束（{}）。修复：{}",
+                e.message, e.fix
+            )),
+        }
+    }
+    let commands: Vec<Value> = COMMANDS
+        .iter()
+        .map(|(usage, summary)| json!({"usage": usage, "summary": summary}))
+        .collect();
+    let data = json!({
+        "protocol": "cadre-protocol v1",
+        "version": env!("CARGO_PKG_VERSION"),
+        "realm": k.config().realm,
+        "db": ctx.db,
+        "session": session,
+        "commands": commands,
+        "tools": tools::describe_tools(),
+    });
+
+    let mut h = String::new();
+    let _ = writeln!(
+        h,
+        "Cadre 组织协议 v1，realm {}，账本 {}",
+        k.config().realm,
+        ctx.db.display()
+    );
+    match data["session"].as_object() {
+        Some(s) => {
+            let info = &s["scope_info"];
+            let _ = writeln!(
+                h,
+                "当前会话：{}，席位 {}，范围 {}（{}），epoch {}",
+                s["id"].as_str().unwrap_or(""),
+                s["seat"].as_str().unwrap_or(""),
+                s["scope"].as_str().unwrap_or(""),
+                info["title"].as_str().unwrap_or("-"),
+                s["epoch"]
+            );
+        }
+        None => {
+            let _ = writeln!(h, "当前没有会话令牌（环境变量 {TOKEN_ENV}）");
+        }
+    }
+    let _ = writeln!(h, "命令：");
+    for (usage, summary) in COMMANDS {
+        let _ = writeln!(h, "  {usage}\n      {summary}");
+    }
+    let _ = writeln!(h, "协议全文见 `cadre brief` 的第一段。");
+    Ok(Reply::new(data, h).with_notices(notices))
+}
+
+// ------------------------------------------------------------------ 目标、承诺、概览
+
+pub fn goal_new(ctx: &Ctx, i: GoalNewIn) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let charter = match &i.charter_file {
+        Some(p) => std::fs::read_to_string(p).map_err(|e| {
+            CliError::io(
+                format!("读不了契约文件 {}：{e}", p.display()),
+                "检查 --charter-file 路径",
+            )
+        })?,
+        None => format!("# {}\n\n{}\n", i.title, i.intent),
+    };
+    let project = match &i.project {
+        Some(p) => {
+            let abs = std::fs::canonicalize(p).map_err(|e| {
+                CliError::invalid(
+                    format!("项目路径 {} 不可用：{e}", p.display()),
+                    "--project 要给一个已存在的 git 仓库根目录",
+                )
+            })?;
+            Some(abs.display().to_string())
+        }
+        None => None,
+    };
+    let g = k.create_goal(
+        &Actor::Principal,
+        NewGoal {
+            title: i.title,
+            intent: i.intent,
+            charter,
+            mode: i.mode,
+            parent: None,
+            project,
+        },
+        ctx.opts(),
+    )?;
+    let human = format!("已新建目标 {}：{}", g.id, g.title);
+    let next = vec![format!(
+        "拆承诺：cadre commit new --goal {} --title <标题> --check \"<验收命令>\"",
+        g.id
+    )];
+    Ok(Reply::new(&g, human).with_next(next))
+}
+
+fn overview_data(k: &Kernel) -> CliResult<Value> {
+    let mut goals = Vec::new();
+    for g in k.goals()? {
+        let mut cs = Vec::new();
+        for c in k.commitments_of(&g.id)? {
+            let lease = k.lease(&c.id)?;
+            cs.push(json!({"commitment": c, "lease": lease_json(&lease)}));
+        }
+        let lease = k.lease(&g.id)?;
+        goals.push(json!({"goal": g, "lease": lease_json(&lease), "commitments": cs}));
+    }
+    let sessions = k.running_sessions()?;
+    Ok(json!({"goals": goals, "sessions": sessions}))
+}
+
+fn overview_human(data: &Value, with_sessions: bool) -> String {
+    let t = now();
+    let mut h = String::new();
+    let goals = data["goals"].as_array().cloned().unwrap_or_default();
+    if goals.is_empty() {
+        h.push_str("还没有目标。\n");
+    }
+    for g in &goals {
+        let goal = &g["goal"];
+        let _ = writeln!(
+            h,
+            "目标 {} [{}] {}",
+            goal["id"].as_str().unwrap_or(""),
+            goal["status"].as_str().unwrap_or(""),
+            goal["title"].as_str().unwrap_or("")
+        );
+        for c in g["commitments"].as_array().cloned().unwrap_or_default() {
+            let cm = &c["commitment"];
+            let holder = match c["lease"].as_object() {
+                Some(l) => format!(
+                    "，持有 {}（epoch {}，{}）",
+                    l["session"].as_str().unwrap_or(""),
+                    l["epoch"],
+                    remaining(l["expires_at"].as_i64().unwrap_or(0), t)
+                ),
+                None => String::new(),
+            };
+            let _ = writeln!(
+                h,
+                "  承诺 {} [{}] {}{}",
+                cm["id"].as_str().unwrap_or(""),
+                cm["status"].as_str().unwrap_or(""),
+                cm["title"].as_str().unwrap_or(""),
+                holder
+            );
+        }
+    }
+    if with_sessions {
+        let sessions = data["sessions"].as_array().cloned().unwrap_or_default();
+        if sessions.is_empty() {
+            h.push_str("没有运行中的会话。\n");
+        } else {
+            h.push_str("运行中的会话：\n");
+            for s in sessions {
+                let _ = writeln!(
+                    h,
+                    "  {} {} @ {}（epoch {}，{}）",
+                    s["id"].as_str().unwrap_or(""),
+                    s["seat"].as_str().unwrap_or(""),
+                    s["scope"].as_str().unwrap_or(""),
+                    s["epoch"],
+                    s["runner"].as_str().unwrap_or("")
+                );
+            }
+        }
+    }
+    h
+}
+
+pub fn goal_list(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let mut data = overview_data(&k)?;
+    data.as_object_mut().map(|o| o.remove("sessions"));
+    Ok(Reply::new(&data, overview_human(&data, false)))
+}
+
+pub fn status(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let data = overview_data(&k)?;
+    Ok(Reply::new(&data, overview_human(&data, true)))
+}
+
+pub fn commit_new(ctx: &Ctx, i: CommitIn) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let input = NewCommitment {
+        goal: i.goal,
+        title: i.title,
+        traces_to: i.traces_to,
+        acceptance: Acceptance {
+            checks: i
+                .checks
+                .into_iter()
+                .map(|run| Check {
+                    run,
+                    expect: Expect::Exit0,
+                })
+                .collect(),
+            criteria: i.criteria,
+        },
+        risk: i.risk.unwrap_or(Risk::Medium),
+        branch: i.branch.filter(|b| !b.trim().is_empty()),
+    };
+    let c = match &ctx.token {
+        Some(token) => k.open_commitment(token, input, ctx.opts())?,
+        None => k.open_commitment_by(&Actor::Principal, input, ctx.opts())?,
+    };
+    let human = format!(
+        "已新建承诺 {}：{}（目标 {}，分支 {}）",
+        c.id,
+        c.title,
+        c.goal,
+        c.branch.as_deref().unwrap_or("-")
+    );
+    let next = vec![format!(
+        "开工：cadre join --seat operator --scope {}（或 cadre serve 自动派工）",
+        c.id
+    )];
+    Ok(Reply::new(&c, human).with_next(next))
+}
+
+// ------------------------------------------------------------------ 会话
+
+pub fn join(ctx: &Ctx, i: JoinIn) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let (s, token) = k.start_session(StartSession {
+        seat: i.seat,
+        scope: i.scope,
+        runner: i.runner,
+        model: i.model,
+    })?;
+    let human = format!(
+        "已加入：会话 {}，席位 {}，范围 {}，epoch {}\n\
+         在你的 shell 里设置：\n  export {TOKEN_ENV}={}\n  export {DB_ENV}={}\n\
+         然后 `cadre brief` 取交接包。",
+        s.id,
+        s.seat.as_str(),
+        s.scope,
+        s.epoch,
+        token.0,
+        ctx.db.display()
+    );
+    let data = json!({
+        "session": s,
+        "token": token.0,
+        "env": {TOKEN_ENV: token.0, DB_ENV: ctx.db.display().to_string()},
+        "mcp_config": mcp_config(ctx, &token.0),
+    });
+    let mut next = vec!["取交接包：cadre brief".to_string()];
+    next.extend(scope_next(&k, &s.scope));
+    Ok(Reply::new(data, human).with_next(next))
+}
+
+pub fn brief(ctx: &Ctx, i: BriefIn) -> CliResult<Reply> {
+    ctx.need_token()?;
+    let k = ctx.kernel()?;
+    let (token, session) = ctx.session(&k)?;
+    let packet = cadre_packet::compile(
+        &k,
+        &PacketRequest {
+            seat: session.seat,
+            scope: session.scope.clone(),
+            budget_tokens: i.budget_tokens,
+            session: Some(session.id.clone()),
+        },
+    )?;
+    let mut notices = Vec::new();
+    if i.consume {
+        k.consume_messages(&token, &packet.message_ids)?;
+    } else if !packet.message_ids.is_empty() {
+        notices.push(format!(
+            "交接包带入了 {} 条待处理消息；读完后用 `cadre brief --consume` 标为已消费",
+            packet.message_ids.len()
+        ));
+    }
+    for s in packet.sections.iter().filter(|s| s.truncated) {
+        notices.push(format!(
+            "段落「{}」被截断{}",
+            s.name,
+            s.expand
+                .as_ref()
+                .map(|e| format!("，展开：{e}"))
+                .unwrap_or_default()
+        ));
+    }
+    let sections: Vec<Value> = packet
+        .sections
+        .iter()
+        .map(|s| json!({"name": s.name, "est_tokens": s.est_tokens, "truncated": s.truncated, "expand": s.expand}))
+        .collect();
+    let data = json!({
+        "scope": packet.scope,
+        "seat": packet.seat,
+        "markdown": packet.markdown,
+        "hash": packet.hash,
+        "sections": sections,
+        "message_ids": packet.message_ids,
+        "consumed": i.consume,
+    });
+    let mut r = Reply::new(data, packet.markdown.clone()).with_notices(notices);
+    r.next = scope_next(&k, &session.scope);
+    r.quiet_next = true;
+    Ok(r)
+}
+
+/// 检查点里的 `branch@sha` 是否已在远端；没推送就提示（不拒绝）。
+fn push_notices(artifacts: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in artifacts {
+        let Some((branch, sha)) = a.rsplit_once('@') else {
+            continue;
+        };
+        if branch.is_empty() || sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        match git::git(&["branch", "-r", "--contains", sha]) {
+            Ok(s) if s.is_empty() => out.push(format!(
+                "产物 {a} 还没推到远端，换人接手时拿不到这个提交。先推送：git push origin {branch}"
+            )),
+            Ok(_) => {}
+            Err(e) => out.push(format!(
+                "无法确认 {a} 是否已推送（{e}）。在仓库目录里运行，并确认 sha 存在"
+            )),
+        }
+    }
+    out
+}
+
+pub fn checkpoint(ctx: &Ctx, i: CheckpointIn) -> CliResult<Reply> {
+    let token = ctx.need_token()?.clone();
+    let k = ctx.kernel()?;
+    let notices = push_notices(&i.artifacts);
+    let cp = k.checkpoint(&token, i.into_new(), ctx.opts())?;
+    let lease = k.lease(&cp.scope).ok().flatten();
+    let human = format!(
+        "已写检查点 {}（范围 {}）。下一步已记下：{}",
+        cp.id, cp.scope, cp.next_action
+    );
+    let data = json!({"checkpoint": cp, "lease": lease_json(&lease)});
+    let mut next = scope_next(&k, &cp.scope);
+    next.push("做完或到时间：cadre release --situation <现状> --next <下一步>".into());
+    Ok(Reply::new(data, human)
+        .with_notices(notices)
+        .with_next(next))
+}
+
+pub fn claim(ctx: &Ctx, i: ClaimIn) -> CliResult<Reply> {
+    let token = ctx.need_token()?.clone();
+    let k = ctx.kernel()?;
+    let sha = match i.sha.filter(|s| !s.trim().is_empty()) {
+        Some(s) => s,
+        None => git::head_sha().ok_or_else(|| {
+            CliError::invalid(
+                "没有指定 --sha，当前目录也不是 git 仓库（或还没有提交）",
+                "在仓库目录里运行，或用 --sha <提交> 指定",
+            )
+        })?,
+    };
+    let claim = k.claim(
+        &token,
+        NewClaim {
+            commitment: i.commitment.clone(),
+            sha,
+            receipts: i.receipts,
+            notes: i.notes,
+        },
+        ctx.opts(),
+    )?;
+    if claim.gate.passed {
+        let human = format!(
+            "闸门通过：声明 {}，承诺 {} 已验收（sha {}）",
+            claim.id,
+            claim.commitment,
+            &claim.sha[..claim.sha.len().min(10)]
+        );
+        return Ok(Reply::new(&claim, human).with_next(vec![
+            "结束班次：cadre release --situation <现状> --next <下一步>".into(),
+        ]));
+    }
+    let mut err = CliError::new(
+        "GATE_FAILED",
+        format!(
+            "闸门未通过（{} 项）；声明 {} 已记录，承诺 {} 保持 active",
+            claim.gate.failures.len(),
+            claim.id,
+            claim.commitment
+        ),
+        "按下面每一项处理（里面写了怎么复现），再用新的凭证重新 claim；觉得验收本身不对就 message 上报，不要改验收",
+    )
+    .with_exit(2);
+    err.details = claim.gate.failures.clone();
+    err.data = serde_json::to_value(&claim).ok();
+    Err(err)
+}
+
+pub fn decide(ctx: &Ctx, i: DecideIn) -> CliResult<Reply> {
+    ctx.need_token()?;
+    let k = ctx.kernel()?;
+    let (token, session) = ctx.session(&k)?;
+    let d = k.decide(
+        &token,
+        NewDecision {
+            scope: session.scope,
+            question: i.question,
+            choice: i.choice,
+            rationale: i.rationale,
+            cost_if_wrong: i.cost_if_wrong,
+            door: if i.one_way {
+                Door::OneWay
+            } else {
+                Door::TwoWay
+            },
+        },
+        ctx.opts(),
+    )?;
+    let human = format!("已记录决定 {}：{} → {}", d.id, d.question, d.choice);
+    Ok(Reply::new(&d, human))
+}
+
+pub fn message(ctx: &Ctx, i: MessageIn) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let kind = match (i.kind, i.fyi) {
+        (Some(kind), _) => kind,
+        (None, true) => MessageKind::Fyi,
+        (None, false) => MessageKind::Actionable,
+    };
+    let taint = match i.untrusted_source.filter(|s| !s.trim().is_empty()) {
+        Some(source) => Taint::Untrusted { source },
+        None => Taint::Trusted,
+    };
+    let input = NewMessage {
+        to: i.to,
+        kind,
+        body: i.body,
+        taint,
+    };
+    let m = match &ctx.token {
+        Some(token) => k.message_from_session(token, input, ctx.opts())?,
+        None => k.send_message(&Actor::Principal, input, ctx.opts())?,
+    };
+    let human = format!("已发消息 {} 给 {}", m.id, m.to);
+    Ok(Reply::new(&m, human))
+}
+
+pub fn release(ctx: &Ctx, i: CheckpointIn) -> CliResult<Reply> {
+    let token = ctx.need_token()?.clone();
+    let k = ctx.kernel()?;
+    let notices = push_notices(&i.artifacts);
+    let s = k.release(&token, i.into_new())?;
+    let human = format!("班次已结束：会话 {}，租约已释放，令牌作废", s.id);
+    Ok(Reply::new(&s, human).with_notices(notices))
+}
+
+// ------------------------------------------------------------------ 查看
+
+const ALL_EVENTS: usize = 1_000_000;
+
+fn events_json(k: &Kernel, stream: &str) -> CliResult<Value> {
+    Ok(json!(k.events(Some(stream), None, ALL_EVENTS)?))
+}
+
+pub fn show(ctx: &Ctx, i: ShowIn) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let id = i.id.trim().to_string();
+    if id.is_empty() {
+        return Err(CliError::invalid(
+            "没有给对象 ID",
+            "用法：cadre show <ID>，ID 形如 G-1、C-3、S-2、K-5、R-7、L-1、M-2、D-1",
+        ));
+    }
+    let mut data = match id.split('-').next().unwrap_or("") {
+        "G" => {
+            let goal = k.goal(&id)?;
+            let mut cs = Vec::new();
+            for c in k.commitments_of(&id)? {
+                let lease = k.lease(&c.id)?;
+                cs.push(json!({"commitment": c, "lease": lease_json(&lease)}));
+            }
+            json!({
+                "goal": goal,
+                "lease": lease_json(&k.lease(&id)?),
+                "commitments": cs,
+                "decisions": k.decisions(&id)?,
+                "pending_messages": k.pending_messages(&id)?,
+            })
+        }
+        "C" => json!({
+            "commitment": k.commitment(&id)?,
+            "lease": lease_json(&k.lease(&id)?),
+            "checkpoints": k.checkpoints(&id, 3)?,
+            "receipts": k.receipts_of(&id)?,
+            "claims": k.claims_of(&id)?,
+            "decisions": k.decisions(&id)?,
+            "pending_messages": k.pending_messages(&id)?,
+        }),
+        "S" => {
+            let s = k.session(&id)?;
+            let lease = k.lease(&s.scope)?.filter(|l| l.session == s.id);
+            json!({"session": s, "lease": lease_json(&lease)})
+        }
+        "K" | "R" | "L" | "M" | "D" => find_other(&k, &id)?,
+        _ => {
+            return Err(CliError::invalid(
+                format!("不认识的 ID：{id}"),
+                "ID 形如 G-1（目标）、C-3（承诺）、S-2（会话）、K-5（检查点）、R-7（凭证）、L-1（声明）、M-2（消息）、D-1（决定）",
+            ));
+        }
+    };
+    if i.checkpoints {
+        let scope = scope_of(&data, &id);
+        data["all_checkpoints"] = json!(k.checkpoints(&scope, 200)?);
+    }
+    if i.events {
+        data["events"] = events_json(&k, &id)?;
+    }
+    Ok(Reply::new(&data, pretty(&data)))
+}
+
+/// `show <id> --checkpoints` 里取检查点所在的范围：对象自己，或会话的范围。
+fn scope_of(data: &Value, id: &str) -> String {
+    data["session"]["scope"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// 检查点、凭证、声明、消息、决定没有按 ID 直接取的接口：在各范围里找，找不到再扫事件。
+fn find_other(k: &Kernel, id: &str) -> CliResult<Value> {
+    let mut scopes: Vec<String> = Vec::new();
+    for g in k.goals()? {
+        for c in k.commitments_of(&g.id)? {
+            scopes.push(c.id);
+        }
+        scopes.push(g.id);
+    }
+    for scope in &scopes {
+        match id.split('-').next().unwrap_or("") {
+            "K" => {
+                if let Some(x) = k
+                    .checkpoints(scope, 10_000)?
+                    .into_iter()
+                    .find(|x| x.id == id)
+                {
+                    return Ok(json!({"checkpoint": x}));
+                }
+            }
+            "R" => {
+                if let Some(x) = k.receipts_of(scope)?.into_iter().find(|x| x.id == id) {
+                    return Ok(json!({"receipt": x}));
+                }
+            }
+            "L" => {
+                if scope.starts_with("C-")
+                    && let Some(x) = k.claims_of(scope)?.into_iter().find(|x| x.id == id)
+                {
+                    return Ok(json!({"claim": x}));
+                }
+            }
+            "D" => {
+                if let Some(x) = k.decisions(scope)?.into_iter().find(|x| x.id == id) {
+                    return Ok(json!({"decision": x}));
+                }
+            }
+            "M" => {
+                if let Some(x) = k.pending_messages(scope)?.into_iter().find(|x| x.id == id) {
+                    return Ok(json!({"message": x}));
+                }
+            }
+            _ => {}
+        }
+    }
+    // 已消费的消息等只在事件里：按 payload.id 找。
+    let hits: Vec<Event> = k
+        .events(None, None, ALL_EVENTS)?
+        .into_iter()
+        .filter(|e| e.payload.get("id").and_then(Value::as_str) == Some(id))
+        .collect();
+    if hits.is_empty() {
+        return Err(CliError::new(
+            "NOT_FOUND",
+            format!("找不到对象 {id}"),
+            "用 `cadre status` 看现有对象，或检查 ID 有没有写错",
+        ));
+    }
+    Ok(json!({"events": hits}))
+}
+
+// ------------------------------------------------------------------ 维护
+
+pub fn tick(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let findings = k.tick()?;
+    let mut lines = Vec::new();
+    let mut data = Vec::new();
+    for f in &findings {
+        match f {
+            TickFinding::LeaseExpired { scope, session } => {
+                lines.push(format!("租约过期：{scope}（会话 {session} 已结束）"));
+                data.push(json!({"kind": "lease_expired", "scope": scope, "session": session}));
+            }
+            TickFinding::LoopDetected {
+                scope,
+                session,
+                next_action,
+            } => {
+                lines.push(format!(
+                    "检测到打转：{scope}（会话 {session}）反复在「{next_action}」上"
+                ));
+                data.push(json!({"kind": "loop_detected", "scope": scope, "session": session, "next_action": next_action}));
+            }
+        }
+    }
+    let human = if lines.is_empty() {
+        "tick 完成，没有新情况".to_string()
+    } else {
+        lines.join("\n")
+    };
+    Ok(Reply::new(json!({"findings": data}), human))
+}
+
+pub fn verify(ctx: &Ctx) -> CliResult<Reply> {
+    let k = ctx.kernel()?;
+    let n = k.verify_chain()?;
+    Ok(Reply::new(
+        json!({"events": n, "intact": true}),
+        format!("哈希链完整：{n} 条事件"),
+    ))
+}
