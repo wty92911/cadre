@@ -1,8 +1,9 @@
 //! `cadre-plugin-github`：stdio 上的 JSON-RPC 2.0，一行一条消息（协议 §8）。
 //!
-//! 用法：`cadre-plugin-github --repo owner/name [--principal 账号]... [--api URL]`。
+//! 用法：`cadre-plugin-github --repo owner/name [--principal 账号]... [--api URL] [--base 分支]`。
 //! 令牌只从环境变量 `GITHUB_TOKEN` 读，由内核按 realm 传入。
-//! 设了 `CADRE_GITHUB_REPLAY=<录制文件>` 时不走网络，按顺序回放录制的响应（测试用）。
+//! 设了 `CADRE_GITHUB_REPLAY=<录制文件>` 时不走网络，按顺序回放录制的响应（测试用）；
+//! 再设 `CADRE_GITHUB_REPLAY_LOG=<文件>` 会把收到的请求（不含请求头）逐行记下来。
 
 use std::io::{BufRead, Write};
 
@@ -63,7 +64,13 @@ fn main() {
     };
     match std::env::var("CADRE_GITHUB_REPLAY") {
         Ok(path) => match ReplayTransport::from_file(&path) {
-            Ok(t) => serve(Plugin::new(config, t)),
+            Ok(t) => {
+                let t = match std::env::var("CADRE_GITHUB_REPLAY_LOG") {
+                    Ok(log) => t.with_log(log),
+                    Err(_) => t,
+                };
+                serve(Plugin::new(config, t))
+            }
             Err(e) => {
                 eprintln!("cadre-plugin-github：{e}");
                 std::process::exit(2);

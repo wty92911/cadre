@@ -161,7 +161,7 @@ fn effects_call_rest_and_observe() {
         .execute(&eff(
             EffectKind::ChangeOpen,
             None,
-            json!({"head": "cadre/G-6/C-14", "base": "main", "title": "C-14", "body": "说明"}),
+            json!({"branch": "cadre/G-6/C-14", "base": "main", "title": "C-14", "body": "说明"}),
         ))
         .unwrap();
     assert_eq!(
@@ -193,7 +193,7 @@ fn effects_call_rest_and_observe() {
         .execute(&eff(
             EffectKind::GitMerge,
             Some("8"),
-            json!({"method": "squash"}),
+            json!({"method": "squash", "sha": "abc123"}),
         ))
         .unwrap();
     let merge_ref = o.external_ref.unwrap();
@@ -219,13 +219,77 @@ fn effects_call_rest_and_observe() {
         seen[5].body.as_ref().unwrap()["reviewers"],
         json!(["owner"])
     );
+    assert_eq!(seen[0].body.as_ref().unwrap()["base"], "main");
     assert_eq!(seen[6].body.as_ref().unwrap()["merge_method"], "squash");
+    // 合并绑定验收时的提交（审计 003 H4）。
+    assert_eq!(seen[6].body.as_ref().unwrap()["sha"], "abc123");
+}
+
+#[test]
+fn change_open_base_defaults_to_config_then_repo_default_branch() {
+    // 审计 003 H2：中性参数只有 branch，基线没给时取 --base，再取仓库默认分支。
+    let (mut p, seen) = plugin("change_open_default_base.json");
+    let o = p
+        .execute(&eff(
+            EffectKind::ChangeOpen,
+            None,
+            json!({"commitment": "C-1", "goal": "G-1", "branch": "cadre/G-1/C-1", "title": "C-1：x"}),
+        ))
+        .unwrap();
+    assert_eq!(o.detail["number"], 8);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    let body = seen[1].body.as_ref().unwrap();
+    assert_eq!(body["head"], "cadre/G-1/C-1");
+    assert_eq!(body["base"], "trunk");
+
+    let mut cfg = config();
+    cfg.base = Some("release".into());
+    let t = ReplayTransport::new(fixture("change_open_default_base.json")[1..].to_vec());
+    let seen = t.seen.clone();
+    let mut p = Plugin::new(cfg, t);
+    p.execute(&eff(
+        EffectKind::ChangeOpen,
+        None,
+        json!({"branch": "cadre/G-1/C-1", "title": "t"}),
+    ))
+    .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "配了 --base 就不查默认分支");
+    assert_eq!(seen[0].body.as_ref().unwrap()["base"], "release");
+}
+
+#[test]
+fn write_fails_after_preflight_succeeds() {
+    // 审计 003：预检成功、实际写入失败的 404 和 401 仍要翻成对应类别的错误。
+    let (mut p, seen) = plugin("effect_write_errors.json");
+    let e = p
+        .execute(&eff(
+            EffectKind::IssueComment,
+            Some("404"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::NOT_FOUND);
+    assert_eq!(e.data["status"], 404);
+    let e = p
+        .execute(&eff(
+            EffectKind::ChangeComment,
+            Some("9"),
+            json!({"body": "x"}),
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, codes::UNAUTHORIZED);
+    assert_eq!(e.data["status"], 401);
+    let seen = seen.lock().unwrap();
+    let methods: Vec<&str> = seen.iter().map(|r| r.method.as_str()).collect();
+    assert_eq!(methods, ["GET", "POST", "GET", "POST"]);
 }
 
 #[test]
 fn effect_errors_forbidden_not_found_rejected_unauthorized() {
     let (mut p, _) = plugin("effect_errors.json");
-    let merge = eff(EffectKind::GitMerge, Some("9"), json!({}));
+    let merge = eff(EffectKind::GitMerge, Some("9"), json!({"sha": "abc123"}));
     let e = p.execute(&merge).unwrap_err();
     assert_eq!(e.code, codes::FORBIDDEN);
     assert_eq!(e.data["status"], 403);
@@ -252,7 +316,15 @@ fn effect_errors_forbidden_not_found_rejected_unauthorized() {
 fn effect_input_is_validated_before_any_request() {
     let (mut p, seen) = plugin("effect_errors.json");
     let bad = [
-        eff(EffectKind::ChangeOpen, None, json!({"head": "x"})),
+        eff(EffectKind::ChangeOpen, None, json!({"branch": "x"})),
+        // 旧参数名 head 不再认（审计 003 H2：协议只有 branch）。
+        eff(
+            EffectKind::ChangeOpen,
+            None,
+            json!({"head": "x", "base": "main", "title": "t"}),
+        ),
+        // 合并必须绑定提交（审计 003 H4）。
+        eff(EffectKind::GitMerge, Some("1"), json!({})),
         eff(EffectKind::ChangeComment, None, json!({"body": "x"})),
         eff(
             EffectKind::ChangeComment,

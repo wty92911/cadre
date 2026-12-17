@@ -1,0 +1,10 @@
+[
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/issues/404"},
+   "response": {"status": 200, "headers": {}, "body": {"number": 404, "state": "open"}}},
+  {"request": {"method": "POST", "path": "/repos/acme/widgets/issues/404/comments"},
+   "response": {"status": 404, "headers": {}, "body": {"message": "Not Found"}}},
+  {"request": {"method": "GET", "path": "/repos/acme/widgets/pulls/9"},
+   "response": {"status": 200, "headers": {}, "body": {"number": 9, "state": "open", "merged": false}}},
+  {"request": {"method": "POST", "path": "/repos/acme/widgets/issues/9/comments"},
+   "response": {"status": 401, "headers": {}, "body": {"message": "Bad credentials"}}}
+]

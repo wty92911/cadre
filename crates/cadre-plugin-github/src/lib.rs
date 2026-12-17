@@ -78,16 +78,21 @@ pub struct Config {
     /// 负责人的平台账号。只用于标注 `principal.acted` 和正文可信度；最终判定在内核。
     pub principals: Vec<String>,
     pub api: String,
+    /// `change.open` 的目标基线（`--base`）。申请参数没给 `base` 时用它；
+    /// 这里也没配就取仓库的默认分支（协议 §8「中性副作用」）。
+    pub base: Option<String>,
     /// 内核传入的令牌（环境变量 `GITHUB_TOKEN`）。
     pub token: Option<String>,
 }
 
 impl Config {
-    /// 解析参数：`--repo owner/name`、`--principal <账号>`（可重复）、`--api <URL>`。
+    /// 解析参数：`--repo owner/name`、`--principal <账号>`（可重复）、`--api <URL>`、
+    /// `--base <分支>`。
     pub fn from_args(args: &[String], token: Option<String>) -> Result<Self, String> {
         let mut repo = None;
         let mut principals = Vec::new();
         let mut api = DEFAULT_API.to_string();
+        let mut base = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().ok_or(format!("{a} 缺少取值"));
@@ -95,6 +100,7 @@ impl Config {
                 "--repo" => repo = Some(val()?),
                 "--principal" => principals.push(val()?),
                 "--api" => api = val()?.trim_end_matches('/').to_string(),
+                "--base" => base = Some(val()?).filter(|b| !b.trim().is_empty()),
                 other => return Err(format!("不认识的参数 {other}")),
             }
         }
@@ -106,6 +112,7 @@ impl Config {
             repo,
             principals,
             api,
+            base,
             token: token.filter(|t| !t.is_empty()),
         })
     }
@@ -293,6 +300,15 @@ impl<T: Transport> Plugin<T> {
             .to_string()
     }
 
+    /// 仓库的默认分支：`change.open` 没给基线、也没配 `--base` 时用。
+    fn default_branch(&mut self) -> R<String> {
+        let r = self.send("GET", &self.repo_path(""), None, None)?;
+        s(&r.body, "/default_branch")
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| RpcError::new(codes::INTERNAL, "仓库信息里没有 default_branch"))
+    }
+
     fn repo_path(&self, rest: &str) -> String {
         format!("/repos/{}{rest}", self.config.repo)
     }
@@ -411,11 +427,18 @@ impl<T: Transport> Plugin<T> {
         let html = format!("https://github.com/{}", self.config.repo);
         match req.kind {
             EffectKind::ChangeOpen => {
-                let head = str_param(p, "head")?;
-                let base = str_param(p, "base")?;
+                // 中性参数（协议 §8）：`branch` 是源分支，`base` 是目标基线，可省略。
+                let branch = str_param(p, "branch")?;
                 let title = str_param(p, "title")?;
+                let base = match p.get("base").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+                    Some(b) => b.to_string(),
+                    None => match self.config.base.clone() {
+                        Some(b) => b,
+                        None => self.default_branch()?,
+                    },
+                };
                 let body = json!({
-                    "head": head, "base": base, "title": title,
+                    "head": branch, "base": base, "title": title,
                     "body": p.get("body").and_then(Value::as_str).unwrap_or(""),
                     "draft": p.get("draft").and_then(Value::as_bool).unwrap_or(false),
                 });
@@ -498,10 +521,9 @@ impl<T: Transport> Plugin<T> {
                         "method 只能是 merge/squash/rebase，收到 {method}"
                     )));
                 }
-                let mut body = json!({ "merge_method": method });
-                if let Some(sha) = p.get("sha").and_then(Value::as_str) {
-                    body["sha"] = json!(sha);
-                }
+                // 合并绑定验收时的提交（审计 003 H4）：PR 的 head 不是这个提交，平台拒绝合并。
+                let sha = str_param(p, "sha")?;
+                let body = json!({ "merge_method": method, "sha": sha });
                 let r = self.send(
                     "PUT",
                     &self.repo_path(&format!("/pulls/{n}/merge")),

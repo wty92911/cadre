@@ -93,7 +93,7 @@ fn gated_effect_executes_only_after_gate() {
                 kind: EffectKind::ChangeOpen,
                 plugin: "github".into(),
                 target: None,
-                params: json!({"head": "cadre/G-6/C-14", "base": "main", "title": "C-14"}),
+                params: json!({"branch": "cadre/G-6/C-14", "base": "main", "title": "C-14"}),
             },
         )
         .unwrap();
