@@ -111,7 +111,12 @@ fn req(kind: EffectKind, target: Option<&str>) -> EffectRequest {
         kind,
         plugin: "fake".into(),
         target: target.map(String::from),
-        params: json!({}),
+        // 合并必须绑定目标基线（审计 005 D1）。
+        params: if kind == EffectKind::GitMerge {
+            json!({ "base": "main" })
+        } else {
+            json!({})
+        },
     }
 }
 
