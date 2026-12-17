@@ -1220,3 +1220,56 @@ fn mcp_without_token_reports_no_token_with_fix() {
     assert!(err);
     assert_eq!(e["error"]["code"], json!("NOT_FOUND"));
 }
+
+/// 端到端：交接包里的"复制执行"那行，原样交给 shell 执行，
+/// 记下的凭证命令与检查文本逐字一致，闸门通过。
+#[test]
+fn brief_copy_line_pasted_into_shell_satisfies_gate() {
+    let env = Env::new();
+    // 含单引号、&&、管道：包进 sh -c 或不加引号都会走样的检查。
+    let check = "test -f ok.txt && echo 'it works' | grep -q works";
+    let (_g, c) = env.goal_and_commitment(&[check]);
+    let token = env.join(&c);
+
+    let brief = env.s(&token, &["brief"]).json();
+    let text = serde_json::to_string(&brief).unwrap();
+    assert!(text.contains("复制执行"), "交接包缺复制执行行：{text}");
+    let md = brief["data"]["markdown"]
+        .as_str()
+        .or_else(|| brief["data"]["text"].as_str())
+        .unwrap_or_else(|| panic!("找不到交接包正文：{text}"));
+    let line = md
+        .lines()
+        .find(|l| l.contains("复制执行："))
+        .expect("复制执行行");
+    let pasted = line
+        .split_once('`')
+        .and_then(|(_, rest)| rest.rsplit_once('`'))
+        .map(|(cmd, _)| cmd)
+        .expect("反引号里的命令");
+    assert!(pasted.starts_with("cadre run -- '"), "{pasted}");
+
+    // 像人那样粘贴到 shell：只把 `cadre` 换成测试用的二进制路径。
+    let pasted_bin = pasted.replacen("cadre", &format!("'{BIN}'"), 1);
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(&pasted_bin)
+        .current_dir(&env.repo)
+        .env("CADRE_DB", &env.db)
+        .env("HOME", env._dir.path())
+        .env("CADRE_SESSION_TOKEN", &token)
+        .output()
+        .expect("sh");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let r = env.p(&["show", "R-1"]).json();
+    assert_eq!(r["data"]["receipt"]["cmd"], json!(check));
+    let claim = env.s(&token, &["claim", "--commitment", &c, "--receipt", "R-1"]);
+    assert_eq!(claim.code, 0, "{}{}", claim.stdout, claim.stderr);
+}
