@@ -33,11 +33,15 @@ mod tests;
 
 /// 插件调用出错：进程起不来、协议不对、插件返回 JSON-RPC 错误。
 #[derive(Debug, Clone, PartialEq)]
-pub struct PluginError(pub String);
+pub struct PluginError {
+    pub message: String,
+    /// 插件返回 JSON-RPC 错误时 `error.data.kind` 里的中性类别（例如 `rejected`）；别的出错没有。
+    pub kind: Option<String>,
+}
 
 impl std::fmt::Display for PluginError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "插件错误：{}", self.0)
+        write!(f, "插件错误：{}", self.message)
     }
 }
 impl std::error::Error for PluginError {}
@@ -46,7 +50,7 @@ impl From<PluginError> for CadreError {
     fn from(e: PluginError) -> Self {
         CadreError::new(
             ErrorCode::InvalidState,
-            e.0,
+            e.message,
             "检查插件进程的 stderr 和它的 JSON-RPC 实现（协议 §8）",
         )
     }
@@ -55,7 +59,10 @@ impl From<PluginError> for CadreError {
 type PResult<T> = std::result::Result<T, PluginError>;
 
 fn perr(msg: impl Into<String>) -> PluginError {
-    PluginError(msg.into())
+    PluginError {
+        message: msg.into(),
+        kind: None,
+    }
 }
 
 /// 一个运行中的插件进程。
@@ -131,7 +138,14 @@ impl PluginProcess {
                 None | Some(Value::Null) => self.on_notification(&msg)?,
                 Some(v) if v.as_u64() == Some(id) => {
                     if let Some(e) = msg.get("error") {
-                        return Err(perr(format!("{method} 返回错误：{e}")));
+                        let kind = e
+                            .pointer("/data/kind")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        return Err(PluginError {
+                            message: format!("{method} 返回错误：{e}"),
+                            kind,
+                        });
                     }
                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
                     return serde_json::from_value(result)
@@ -232,7 +246,7 @@ impl PluginHost {
         let mut proc = PluginProcess::spawn(&program, &args, &env)?;
         let desc = proc.describe()?;
         if desc.id != trust.plugin {
-            return Err(PluginError(format!(
+            return Err(perr(format!(
                 "plugin.describe 报的 ID 是 {:?}，配置里登记的是 {}；插件身份以配置为准",
                 desc.id, trust.plugin
             ))
@@ -289,7 +303,7 @@ impl PluginHost {
             );
             // 不合协议的推送事件永远落不了账，丢掉它，免得卡住之后的轮询。
             self.proc.pushed.retain(|e| declared.contains(&e.kind));
-            return Err(PluginError(msg).into());
+            return Err(perr(msg).into());
         }
         let pushed = self.proc.pushed().len();
         let mut events = self.proc.pushed().to_vec();
@@ -393,7 +407,7 @@ impl PluginHost {
         match self.proc.execute(&st.record.id, &st.record.request) {
             Ok(outcome) => kernel.record_effect_executed(&st.record.id, outcome),
             Err(e) => {
-                kernel.record_effect_failed(&st.record.id, &e.0)?;
+                kernel.record_effect_failed_as(&st.record.id, &e.message, e.kind.as_deref())?;
                 Err(e.into())
             }
         }

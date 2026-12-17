@@ -212,14 +212,32 @@ impl Kernel {
         })
     }
 
-    /// 插件执行失败。
+    /// 插件执行失败，不知道类别（当作可重试的失败，不动承诺）。
     pub fn record_effect_failed(&self, id: &str, error: &str) -> Result<EffectState> {
-        self.effect_transition(
-            id,
-            kinds::EFFECT_FAILED,
-            EffectStatus::Failed,
-            |_| json!({ "id": id, "error": error }),
-        )
+        self.record_effect_failed_as(id, error, None)
+    }
+
+    /// 插件执行失败，带插件给的中性类别 `kind`（JSON-RPC 错误的 `data.kind`，记进
+    /// `effect.failed`）。`git.merge` 失败且类别是 [`crate::FAILURE_REJECTED`]、绑定的又是
+    /// 承诺当前的验收提交时，承诺自动重开（见协议 §8「接线」）。
+    pub fn record_effect_failed_as(
+        &self,
+        id: &str,
+        error: &str,
+        kind: Option<&str>,
+    ) -> Result<EffectState> {
+        let kind = kind.map(str::trim).filter(|k| !k.is_empty());
+        self.write(|cx| {
+            let (st, failed) = Self::transition_event(
+                cx,
+                id,
+                kinds::EFFECT_FAILED,
+                EffectStatus::Failed,
+                |_| json!({ "id": id, "error": error, "kind": kind }),
+            )?;
+            crate::wiring::after_effect_failed(cx, &st, kind, &failed)?;
+            Ok(st)
+        })
     }
 
     /// 观察到副作用已经生效（AUT-8）。只对已执行的副作用有效。
@@ -267,16 +285,6 @@ impl Kernel {
         })
     }
 
-    fn effect_transition(
-        &self,
-        id: &str,
-        kind: &'static str,
-        to: EffectStatus,
-        payload: impl FnOnce(&mut EffectState) -> serde_json::Value,
-    ) -> Result<EffectState> {
-        self.write(|cx| Self::transition_in(cx, id, kind, to, payload))
-    }
-
     fn transition_in(
         cx: &Ctx<'_>,
         id: &str,
@@ -284,6 +292,17 @@ impl Kernel {
         to: EffectStatus,
         payload: impl FnOnce(&mut EffectState) -> serde_json::Value,
     ) -> Result<EffectState> {
+        Self::transition_event(cx, id, kind, to, payload).map(|(st, _)| st)
+    }
+
+    /// 同 [`Self::transition_in`]，同时返回落账的事件。
+    fn transition_event(
+        cx: &Ctx<'_>,
+        id: &str,
+        kind: &'static str,
+        to: EffectStatus,
+        payload: impl FnOnce(&mut EffectState) -> serde_json::Value,
+    ) -> Result<(EffectState, Event)> {
         {
             let mut st = effect_state(cx.conn, id)?;
             if st.status != EffectStatus::Approved {
@@ -296,7 +315,7 @@ impl Kernel {
                 ));
             }
             let p = payload(&mut st);
-            cx.emit(
+            let ev = cx.emit(
                 Draft::new(
                     &st.record.scope,
                     kind,
@@ -308,7 +327,7 @@ impl Kernel {
                 .taint(plugin_text(&st.record.request.plugin)),
             )?;
             st.status = to;
-            Ok(st)
+            Ok((st, ev))
         }
     }
 }

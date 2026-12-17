@@ -69,6 +69,9 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
         .filter(|e| e.record.request.plugin == id)
         .collect();
     for st in mine.iter().filter(|e| e.status == EffectStatus::Approved) {
+        let was_verified = kernel
+            .commitment(&st.record.scope)
+            .is_ok_and(|c| c.status == CommitmentStatus::Verified);
         match host.execute_approved(kernel, &st.record.id) {
             Ok(done) if done.status == EffectStatus::AwaitingPrincipal => logs.push(format!(
                 "! {} {} 自动放行的依据已失效（{}），转待拍板：cadre show {}",
@@ -94,7 +97,21 @@ fn round_one(host: &mut PluginHost, kernel: &Kernel, logs: &mut Vec<String>) -> 
                     .map(|r| format!("：{r}"))
                     .unwrap_or_default()
             )),
-            Err(e) => logs.push(format!("{} 执行失败：{}", st.record.id, e.message)),
+            Err(e) => {
+                logs.push(format!("{} 执行失败：{}", st.record.id, e.message));
+                // 合并被平台拒绝时内核可能已把承诺重开（head 离开了验收提交）。
+                let scope = &st.record.scope;
+                if was_verified
+                    && kernel
+                        .commitment(scope)
+                        .is_ok_and(|c| c.status == CommitmentStatus::Active)
+                {
+                    logs.push(format!(
+                        "{scope} 的 {} 被平台拒绝，已重开等待派工",
+                        st.record.request.kind.as_str()
+                    ));
+                }
+            }
         }
     }
     for st in kernel
