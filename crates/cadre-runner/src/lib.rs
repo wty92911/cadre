@@ -16,8 +16,11 @@ use std::process::{Child, Command, Stdio};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+pub mod allow;
 pub mod dispatch;
 pub mod sandbox;
+
+pub use allow::Allowlist;
 
 #[cfg(test)]
 mod tests;
@@ -38,7 +41,10 @@ pub struct SessionSpec {
     /// 组织协议 + 交接包 + 使用说明。
     pub prompt: String,
     /// 至少包含 CADRE_SESSION_TOKEN、CADRE_DB、PATH（含 cadre 二进制所在目录）。
+    /// 这些显式给出的变量总会传给会话；父进程的其他变量按 `allow` 过滤（AUT-6）。
     pub env: BTreeMap<String, String>,
+    /// 项目白名单：额外放行的环境变量和 MCP 服务。
+    pub allow: Allowlist,
     /// 运行器把原始输出写到这里，便于事后排查。
     pub log_path: PathBuf,
 }
@@ -110,8 +116,28 @@ impl Builtin {
         }
     }
 
+    /// 运行器自身登录和配置要用的变量，在基础白名单之外放行。
+    fn runner_env(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["ANTHROPIC_*", "CLAUDE_CONFIG_DIR"],
+            Self::Codex => &["OPENAI_*", "CODEX_HOME"],
+            Self::Script => &[],
+        }
+    }
+
+    fn session_env(self, spec: &SessionSpec) -> BTreeMap<String, String> {
+        spec.allow
+            .session_env(self.runner_env(), env::vars(), &spec.env)
+    }
+
+    /// claude-code 的 MCP 配置文件放在日志旁边（沙箱外），里面有会话令牌，只给本人读。
+    fn mcp_config_path(spec: &SessionSpec) -> PathBuf {
+        spec.log_path.with_extension("mcp.json")
+    }
+
     fn command(self, spec: &SessionSpec) -> anyhow::Result<Command> {
         let mut cmd = Command::new(self.program());
+        let session_env = self.session_env(spec);
         match self {
             Self::Claude => {
                 cmd.args([
@@ -122,7 +148,10 @@ impl Builtin {
                     "--verbose",
                     "--permission-mode",
                     "bypassPermissions",
+                    "--strict-mcp-config",
+                    "--mcp-config",
                 ]);
+                cmd.arg(Self::mcp_config_path(spec));
                 if let Some(model) = &spec.model {
                     cmd.args(["--model", model]);
                 }
@@ -133,6 +162,11 @@ impl Builtin {
                     "--json",
                     "--dangerously-bypass-approvals-and-sandbox",
                 ]);
+                cmd.args(allow::codex_mcp_args(
+                    &spec.allow,
+                    &session_env,
+                    &spec.workdir,
+                ));
                 if let Some(model) = &spec.model {
                     cmd.args(["-m", model]);
                 }
@@ -146,7 +180,26 @@ impl Builtin {
                 );
             }
         }
+        cmd.env_clear().envs(&session_env);
         Ok(cmd)
+    }
+
+    fn write_mcp_config(self, spec: &SessionSpec) -> anyhow::Result<()> {
+        if !matches!(self, Self::Claude) {
+            return Ok(());
+        }
+        let config = allow::claude_mcp_config(&spec.allow, &self.session_env(spec), &spec.workdir);
+        let path = Self::mcp_config_path(spec);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        serde_json::to_writer_pretty(opts.open(&path)?, &config)
+            .with_context(|| format!("写 MCP 配置 {} 失败", path.display()))?;
+        Ok(())
     }
 }
 
@@ -188,6 +241,7 @@ impl Runner for Builtin {
         if let Some(parent) = spec.log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        self.write_mcp_config(spec)?;
         let log = File::create(&spec.log_path)?;
         #[cfg(unix)]
         {
@@ -196,7 +250,6 @@ impl Runner for Builtin {
         }
         let child = cmd
             .current_dir(&spec.workdir)
-            .envs(&spec.env)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
