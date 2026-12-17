@@ -178,6 +178,8 @@ M0 的目标："换谁都能接着干"成立，并且能测出来（见[路线�
 - `end_session` 对已结束会话原样返回，不写事件（tick 与调度器先后结束同一会话不冲突）。
 - 承诺 open → active 由 `lease.acquired` 的投影完成，不另写 `commitment.updated`。
 - 事件流与 payload 结构以 `crates/cadre-kernel/src/projection.rs` 顶部的定义为准。
+- 会话写消息只能走带令牌的 `message_from_session`；`send_message` 拒绝 `Actor::Session`（`INVALID_INPUT`），只收 Principal、Kernel、Watcher。根因：它原先信任调用方自报的身份，失租的旧会话可以绕过令牌校验和 fencing。
+- `decide` 的目标范围必须是会话自己的范围或其下属范围（目标链里含会话范围；空则默认会话范围），否则 `INVALID_INPUT`。根因：原先只校验范围存在，持有一个承诺令牌的会话可以往别的（甚至被别人占用的）承诺里写决定，污染对方的交接包。
 - 正常 API 路径下，失租的僵尸会话再写拿到的是 `SESSION_ENDED`（tick 收租时同时结束会话），`STALE_EPOCH` 只在 tick 之前的竞争窗口出现。两者都算 fencing 拒绝，M0 退出标准里的"100% 拒绝"按两者合计。
 
 交接包：

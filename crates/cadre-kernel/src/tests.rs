@@ -1292,3 +1292,67 @@ fn two_kernels_share_one_file() {
     assert_eq!(k3.goals().unwrap().len(), 41);
     assert!(k3.verify_chain().unwrap() > 40);
 }
+
+#[test]
+fn send_message_rejects_session_actor() {
+    let (k, _) = setup();
+    let c = commit(&k, &goal(&k).id, &[]);
+    let (s, t) = join(&k, &c.id);
+    let actor = Actor::Session {
+        id: s.id,
+        seat: s.seat,
+        runner: s.runner,
+        model: s.model,
+    };
+    let msg = |body: &str| NewMessage {
+        to: c.id.clone(),
+        kind: MessageKind::Fyi,
+        body: body.into(),
+        taint: Taint::Trusted,
+    };
+    assert_eq!(
+        code(k.send_message(&actor, msg("冒充"), WriteOpts::default())),
+        ErrorCode::InvalidInput
+    );
+    assert!(k.pending_messages(&c.id).unwrap().is_empty());
+    k.message_from_session(&t, msg("带令牌"), WriteOpts::default())
+        .unwrap();
+}
+
+#[test]
+fn decide_only_in_own_scope_or_below() {
+    let (k, _) = setup();
+    let root = goal(&k);
+    let mut child_input = new_goal("子目标");
+    child_input.parent = Some(root.id.clone());
+    let child = k
+        .create_goal(&Actor::Principal, child_input, WriteOpts::default())
+        .unwrap();
+    let a = commit(&k, &child.id, &[]);
+    let b = commit(&k, &child.id, &[]);
+    let decide = |t: &SessionToken, scope: &str| {
+        k.decide(
+            t,
+            NewDecision {
+                scope: scope.into(),
+                question: "问".into(),
+                choice: "答".into(),
+                rationale: "因".into(),
+                cost_if_wrong: "小".into(),
+                door: Door::TwoWay,
+            },
+            WriteOpts::default(),
+        )
+    };
+    let (_, ta) = join(&k, &a.id);
+    // 自己的范围（显式或默认）可以；兄弟承诺、上级目标不行
+    decide(&ta, &a.id).unwrap();
+    decide(&ta, "").unwrap();
+    assert_eq!(code(decide(&ta, &b.id)), ErrorCode::InvalidInput);
+    assert_eq!(code(decide(&ta, &child.id)), ErrorCode::InvalidInput);
+    assert_eq!(code(decide(&ta, "C-404")), ErrorCode::NotFound);
+    // 目标范围的会话可以在其下属承诺上写决定
+    let (_, tg) = join_as(&k, Seat::Steward, &child.id).unwrap();
+    decide(&tg, &b.id).unwrap();
+    assert_eq!(code(decide(&tg, &root.id)), ErrorCode::InvalidInput);
+}
