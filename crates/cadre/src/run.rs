@@ -220,7 +220,7 @@ pub fn record_reported(ctx: &Ctx, i: EvidenceIn) -> CliResult<Reply> {
 /// `run` 的打印方式：stdout 属于命令输出，所以人看的提示全部走 stderr。
 pub fn print_run_reply(json: bool, reply: &Reply) {
     if json {
-        println!("{}", reply.envelope());
+        crate::output::write_stdout_line(&reply.envelope().to_string());
         return;
     }
     let st = Style::stderr();

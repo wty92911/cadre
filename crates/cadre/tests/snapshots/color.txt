@@ -281,8 +281,8 @@ $ cadre describe
       [2m新建目标（Principal）[0m
   cadre goal close <G-n> [--reason R] [--force]
       [2m关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭[0m
-  cadre goal list [--all] | cadre status [--all] [--html [文件]] [--open]
-      [2m目标、承诺、租约、运行中的会话（支持生成单文件 HTML 视图）[0m
+  cadre goal list [--all] | cadre status [--all] [--project <路径>] [--html [文件]] [--open]
+      [2m目标、承诺、租约、运行中的会话（支持按项目筛选与单文件 HTML 视图）[0m
   cadre commit new --goal G --title T [--check "<cmd>"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]
       [2m新建承诺；有令牌时以会话身份，否则以 Principal[0m
   cadre join --seat <席位> --scope <ID> [--runner manual] [--model M]

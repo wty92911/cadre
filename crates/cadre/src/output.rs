@@ -151,24 +151,35 @@ impl From<anyhow::Error> for CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+/// 安全地写一行到 stdout；管道下游提前关闭（`BrokenPipe`）时安静忽略，不 panic。
+pub fn write_stdout_line(s: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = writeln!(out, "{s}")
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(std::io::stderr(), "写入标准输出失败：{e}");
+    }
+}
+
 /// 打印成功结果。
 pub fn print_reply(json: bool, reply: &Reply) {
     if json {
-        println!("{}", reply.envelope());
+        write_stdout_line(&reply.envelope().to_string());
         return;
     }
     let out = Style::stdout();
     if !reply.human.is_empty() {
-        println!("{}", reply.human.trim_end());
+        write_stdout_line(reply.human.trim_end());
     }
     let err = Style::stderr();
     for n in &reply.notices {
         eprintln!("{}", err.attention(n));
     }
     if !reply.next.is_empty() && !reply.quiet_next {
-        println!();
+        write_stdout_line("");
         for n in &reply.next {
-            println!("{}", out.next(n));
+            write_stdout_line(&out.next(n));
         }
     }
 }
@@ -193,7 +204,7 @@ pub fn render_error(s: &Style, err: &CliError) -> String {
 /// 打印失败结果。
 pub fn print_error(json: bool, err: &CliError) {
     if json {
-        println!("{}", err.envelope());
+        write_stdout_line(&err.envelope().to_string());
         return;
     }
     eprintln!("{}", render_error(&Style::stderr(), err));

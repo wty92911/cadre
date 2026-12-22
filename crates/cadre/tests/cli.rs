@@ -1735,8 +1735,11 @@ fn report_is_byte_identical_for_the_same_window_and_json_is_the_same_projection(
     assert_eq!(a.code, 0, "{}", a.stderr);
     assert_eq!(a.stdout, b.stdout);
     assert!(a.stdout.starts_with("cadre  简报"), "{}", a.stdout);
-    assert!(a.stdout.contains("进展："), "{}", a.stdout);
-    assert!(a.stdout.contains("token 和美元成本拿不到"), "{}", a.stdout);
+    assert!(
+        a.stdout.contains("外部宿主接入，用量由宿主统计"),
+        "{}",
+        a.stdout
+    );
     let j1 = env.p(&args);
     let j2 = env.p(&args);
     assert_eq!(j1.stdout, j2.stdout);
@@ -1849,4 +1852,33 @@ fn status_and_report_render_self_contained_html() {
     // `--html -` 不能与 `--open` 同用
     let bad = env.p(&["status", "--html", "-", "--open"]);
     assert_error(&bad, "INVALID_INPUT");
+
+    // `--project` 按仓库路径筛选目标
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_g = env
+        .p(&[
+            "goal",
+            "new",
+            "--title",
+            "另一仓库目标",
+            "--intent",
+            "隔离测试",
+            "--project",
+            other_dir.path().to_str().unwrap(),
+        ])
+        .json()["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let filtered = env
+        .p(&["status", "--project", env.repo.to_str().unwrap()])
+        .json();
+    let ids: Vec<&str> = filtered["data"]["goals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|g| g["goal"]["id"].as_str())
+        .collect();
+    assert!(!ids.contains(&other_g.as_str()), "不应包含另一仓库的目标");
+    assert_eq!(ids.len(), 1);
 }

@@ -114,6 +114,9 @@ pub struct StatusArgs {
     /// 连已关闭的目标一起显示
     #[arg(long)]
     pub all: bool,
+    /// 只看绑定到指定仓库路径的目标（例如 --project .）
+    #[arg(long, value_name = "仓库路径")]
+    pub project: Option<PathBuf>,
     /// 输出自包含单文件 HTML（不给路径则写到账本旁 views/status.html；给 - 输出到 stdout）
     #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "文件")]
     pub html: Option<PathBuf>,

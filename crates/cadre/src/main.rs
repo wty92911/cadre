@@ -192,7 +192,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 },
             ),
         },
-        Cmd::Status(a) => status(ctx, a.all, a.html, a.open),
+        Cmd::Status(a) => status(ctx, a.all, a.project, a.html, a.open),
         Cmd::Commit { action } => match action {
             CommitCmd::New(a) => commit_new(
                 ctx,

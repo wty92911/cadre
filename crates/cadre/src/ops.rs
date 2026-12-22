@@ -31,8 +31,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭",
     ),
     (
-        "cadre goal list [--all] | cadre status [--all] [--html [文件]] [--open]",
-        "目标、承诺、租约、运行中的会话（支持生成单文件 HTML 视图）",
+        "cadre goal list [--all] | cadre status [--all] [--project <路径>] [--html [文件]] [--open]",
+        "目标、承诺、租约、运行中的会话（支持按项目筛选与单文件 HTML 视图）",
     ),
     (
         "cadre commit new --goal G --title T [--check \"<cmd>\"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]",
@@ -907,9 +907,52 @@ pub fn goal_list(ctx: &Ctx, all: bool) -> CliResult<Reply> {
     Ok(Reply::new(&data, human))
 }
 
-pub fn status(ctx: &Ctx, all: bool, html: Option<PathBuf>, open: bool) -> CliResult<Reply> {
+pub fn status(
+    ctx: &Ctx,
+    all: bool,
+    project: Option<PathBuf>,
+    html: Option<PathBuf>,
+    open: bool,
+) -> CliResult<Reply> {
     let k = ctx.kernel()?;
     let mut data = overview_data(&k)?;
+    if let Some(p) = project {
+        let target = std::fs::canonicalize(&p).map_err(|e| {
+            CliError::invalid(
+                format!("项目路径 {} 不可用：{e}", p.display()),
+                "--project 要给一个存在的目录路径，例如 --project .",
+            )
+        })?;
+        let target_str = target.display().to_string();
+        let mut allowed_scopes = std::collections::HashSet::new();
+        if let Some(goals) = data["goals"].as_array_mut() {
+            goals.retain(|g| g["goal"]["project"].as_str() == Some(target_str.as_str()));
+            for g in goals.iter() {
+                if let Some(gid) = g["goal"]["id"].as_str() {
+                    allowed_scopes.insert(gid.to_string());
+                }
+                for c in g["commitments"].as_array().into_iter().flatten() {
+                    if let Some(cid) = c["commitment"]["id"].as_str() {
+                        allowed_scopes.insert(cid.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(sessions) = data["sessions"].as_array_mut() {
+            sessions.retain(|s| {
+                s["scope"]
+                    .as_str()
+                    .is_some_and(|sc| allowed_scopes.contains(sc))
+            });
+        }
+        if let Some(awaiting) = data["awaiting"].as_array_mut() {
+            awaiting.retain(|e| {
+                e["record"]["scope"]
+                    .as_str()
+                    .is_some_and(|sc| allowed_scopes.contains(sc))
+            });
+        }
+    }
     if html.is_some() || open {
         let html_text = crate::html::render_status(&data, all, &ctx.db.display().to_string());
         if html.as_deref() == Some(std::path::Path::new("-")) {

@@ -170,6 +170,8 @@ pub struct SessionSpend {
 #[derive(Debug, Clone, Serialize)]
 pub struct Spend {
     pub sessions: usize,
+    /// 通过外部宿主手工接入（`runner == "manual"`）的会话数。
+    pub manual_sessions: usize,
     /// 有用量记录的会话数。
     pub with_usage: usize,
     /// 有美元成本的会话数。
@@ -234,7 +236,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     let mut titles: HashMap<String, String> = HashMap::new();
     let mut claims: HashMap<String, &Value> = HashMap::new();
     let mut verified_set: BTreeSet<String> = BTreeSet::new();
-    let mut sessions: BTreeMap<String, (String, String, Timestamp)> = BTreeMap::new();
+    let mut sessions: BTreeMap<String, (String, String, String, Timestamp)> = BTreeMap::new();
     let mut effects: Vec<&Event> = Vec::new();
     let mut settled: BTreeSet<String> = BTreeSet::new();
     let mut questions: HashMap<String, &Value> = HashMap::new();
@@ -311,7 +313,10 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
             }),
             kinds::SESSION_STARTED => {
                 let sv = &p["session"];
-                sessions.insert(s(sv, "id"), (s(sv, "scope"), s(sv, "model"), e.at));
+                sessions.insert(
+                    s(sv, "id"),
+                    (s(sv, "scope"), s(sv, "model"), s(sv, "runner"), e.at),
+                );
             }
             kinds::SESSION_ENDED if inside => {
                 if let Some(reason) = abnormal(p["reason"].as_str().unwrap_or("")) {
@@ -448,12 +453,16 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
     // 花费：窗口内开始的会话，加上窗口内有用量记录的会话。
     let mut ids: BTreeSet<String> = sessions
         .iter()
-        .filter(|(_, v)| w.contains(v.2))
+        .filter(|(_, v)| w.contains(v.3))
         .map(|(k, _)| k.clone())
         .collect();
     ids.extend(usage.keys().cloned());
     let mut ids: Vec<String> = ids.into_iter().collect();
     ids.sort_by_key(|id| id_num(id));
+    let manual_sessions = ids
+        .iter()
+        .filter(|id| sessions.get(*id).is_some_and(|x| x.2 == "manual"))
+        .count();
     let per_session: Vec<SessionSpend> = ids
         .iter()
         .map(|id| {
@@ -488,6 +497,7 @@ pub fn build(events: &[Event], w: Window, iso: fn(Timestamp) -> String) -> Repor
         (with_cost > 0).then(|| per_session.iter().filter_map(|x| x.cost_micros).sum());
     let spend = Spend {
         sessions: per_session.len(),
+        manual_sessions,
         with_usage,
         with_cost,
         usage: total,
@@ -583,7 +593,11 @@ fn spend_line(sp: &Spend) -> String {
     }
     let mut s = format!("花费：{} 个会话", sp.sessions);
     let Some(x) = &sp.usage else {
-        s.push_str("；token 和美元成本拿不到，账本里没有用量记录");
+        if sp.manual_sessions == sp.sessions {
+            s.push_str("（外部宿主接入，用量由宿主统计）");
+        } else {
+            s.push_str("；token 和美元成本拿不到，账本里没有用量记录");
+        }
         return s;
     };
     // 只汇总有记录的会话；拿不到的单独计数并说出来，不估算。

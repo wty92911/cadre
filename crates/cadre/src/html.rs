@@ -520,6 +520,12 @@ pub fn render_status(data: &Value, all: bool, db_label: &str) -> String {
         let gid = str_of(&goal["id"]);
         let gtitle = str_of(&goal["title"]);
         let gstatus = str_of(&goal["status"]);
+        let proj_badge = goal["project"]
+            .as_str()
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .filter(|n| !n.is_empty())
+            .map(|n| format!(r#"<span class="badge open">{}</span>"#, esc(n)))
+            .unwrap_or_default();
         let cs = g["commitments"].as_array().cloned().unwrap_or_default();
         let done = cs
             .iter()
@@ -531,7 +537,7 @@ pub fn render_status(data: &Value, all: bool, db_label: &str) -> String {
             body,
             r#"<div class="card">
   <div class="card-head">
-    <div class="card-title"><span class="id">{gid}</span><strong>{gtitle}</strong></div>
+    <div class="card-title"><span class="id">{gid}</span><strong>{gtitle}</strong>{proj_badge}</div>
     <div class="progress-wrap">
       <div class="bar"><span style="width:{gpct}%"></span></div>
       <span class="sub">{done}/{total} · {gstatus}</span>
@@ -628,6 +634,9 @@ pub fn render_report(r: &Report) -> String {
 
     let cost_val = match r.spend.cost_cents {
         Some(c) => fmt_dollars(c),
+        None if r.spend.sessions > 0 && r.spend.manual_sessions == r.spend.sessions => {
+            "由宿主统计".to_string()
+        }
         None => "拿不到".to_string(),
     };
     let warn_cls = if r.pending.is_empty() && r.unrouted.is_empty() {
