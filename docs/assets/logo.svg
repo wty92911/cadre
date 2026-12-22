@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96" role="img" aria-labelledby="cadre-title">
+  <title id="cadre-title">cadre</title>
+  <rect width="96" height="96" rx="21" fill="#3D5A80"/>
+  <g fill="#FFFFFF">
+    <path d="M78 18H42A24 24 0 0 0 18 42V54A24 24 0 0 0 42 78H78L66 66H42A12 12 0 0 1 30 54V42A12 12 0 0 1 42 30H66Z"/>
+    <path d="M42 39H78V45H42ZM42 51H66V57H42Z"/>
+  </g>
+</svg>

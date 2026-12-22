@@ -1,113 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430" role="img" aria-label="Cadre Deterministic Organization Kernel Architecture">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 446" width="960" height="446" role="img" aria-labelledby="arch-zh-title arch-zh-desc">
+  <title id="arch-zh-title">Cadre 架构与工作流</title>
+  <desc id="arch-zh-desc">负责人定义目标并审批关键操作；Chief 或 Steward 在目标层拆解承诺；Cadre 确定性内核通过 SQLite 账本、交接包、凭证闸门与审批队列协调多个在独立工作区并行工作的 Operator，并接入仓库统一检查命令。</desc>
   <defs>
     <style>
-      .bg { fill: #F8FAFC; stroke: #E2E8F0; stroke-width: 1.5; }
-      .card { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.25; }
-      .card-primary { fill: #F1F5F9; stroke: #3D5A80; stroke-width: 1.75; }
-      .card-dashed { fill: #FFFFFF; stroke: #94A3B8; stroke-width: 1.25; stroke-dasharray: 6 4; }
-      .pill-primary { fill: #3D5A80; }
-      .pill-ok { fill: #2E7D5B; }
-      .pill-warn { fill: #B87314; }
-      .pill-deny { fill: #B83B3B; }
-      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 14px; font-weight: 700; fill: #0F172A; }
-      .title-primary { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 15px; font-weight: 700; fill: #3D5A80; }
-      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 12px; fill: #475569; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #334155; }
-      .pill-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; font-size: 11px; font-weight: 600; fill: #FFFFFF; }
-      .edge { fill: none; stroke: #3D5A80; stroke-width: 1.5; }
-      .edge-muted { fill: none; stroke: #64748B; stroke-width: 1.35; stroke-dasharray: 4 3; }
-      .edge-warn { fill: none; stroke: #B87314; stroke-width: 1.5; }
-      .edge-ok { fill: none; stroke: #2E7D5B; stroke-width: 1.5; }
-      .label-bg { fill: #F8FAFC; }
-      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif; font-size: 11px; fill: #334155; font-weight: 600; }
+      :root {
+        --canvas-bg: #F8FAFC;
+        --canvas-stroke: #CBD5E1;
+        --card-bg: #FFFFFF;
+        --card-stroke: #CBD5E1;
+        --kernel-bg: #F1F5F9;
+        --accent: #3D5A80;
+        --text-main: #0F172A;
+        --text-muted: #475569;
+        --text-mono: #1E293B;
+        --note-bg: #FEF2F2;
+        --note-stroke: #FECACA;
+        --note-text: #991B1B;
+        --warn: #B87314;
+        --muted-line: #64748B;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --canvas-bg: #0F172A;
+          --canvas-stroke: #334155;
+          --card-bg: #1E293B;
+          --card-stroke: #475569;
+          --kernel-bg: #172536;
+          --accent: #7FA3C9;
+          --text-main: #F8FAFC;
+          --text-muted: #CBD5E1;
+          --text-mono: #E2E8F0;
+          --note-bg: #3B181C;
+          --note-stroke: #7F1D1D;
+          --note-text: #FCA5A5;
+          --warn: #F59E0B;
+          --muted-line: #94A3B8;
+        }
+      }
+      .canvas { fill: var(--canvas-bg); stroke: var(--canvas-stroke); stroke-width: 1.5; }
+      .card { fill: var(--card-bg); stroke: var(--card-stroke); stroke-width: 1.4; }
+      .kernel { fill: var(--kernel-bg); stroke: var(--accent); stroke-width: 2; }
+      .dashed { fill: var(--card-bg); stroke: var(--muted-line); stroke-width: 1.4; stroke-dasharray: 6 4; }
+      .note { fill: var(--note-bg); stroke: var(--note-stroke); stroke-width: 1; }
+      .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 17px; font-weight: 700; fill: var(--text-main); }
+      .h1-accent { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 18px; font-weight: 700; fill: var(--accent); }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 14px; font-weight: 600; fill: var(--text-muted); }
+      .body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 14px; fill: var(--text-main); }
+      .note-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 12.5px; font-weight: 600; fill: var(--note-text); }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; fill: var(--text-mono); }
+      .edge { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+      .edge-warn { fill: none; stroke: var(--warn); stroke-width: 1.8; }
+      .edge-muted { fill: none; stroke: var(--muted-line); stroke-width: 1.6; stroke-dasharray: 5 4; }
+      .label-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 13px; font-weight: 600; fill: var(--text-main); }
+      .warn-mark { fill: var(--warn); font-weight: 800; }
     </style>
-    <marker id="arrow-primary" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3D5A80"/>
+    <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
     </marker>
-    <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2E7D5B"/>
+    <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warn)"/>
     </marker>
-    <marker id="arrow-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#B87314"/>
-    </marker>
-    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748B"/>
+    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-line)"/>
     </marker>
   </defs>
 
-  <!-- Canvas -->
-  <rect x="8" y="8" width="904" height="414" rx="14" class="bg"/>
+  <rect x="8" y="8" width="944" height="430" rx="14" class="canvas"/>
 
   <!-- Top: Principal -->
-  <rect x="280" y="24" width="360" height="62" rx="10" class="card"/>
-  <rect x="294" y="34" width="76" height="20" rx="5" class="pill-primary"/>
-  <text x="332" y="48" text-anchor="middle" class="pill-text">Principal</text>
-  <text x="380" y="49" class="title">负责人（你）</text>
-  <text x="294" y="72" class="mono">goal new · status / report · approve / reject</text>
+  <rect x="290" y="24" width="380" height="64" rx="10" class="card"/>
+  <text x="480" y="50" text-anchor="middle" class="h1">Principal · 负责人</text>
+  <text x="480" y="74" text-anchor="middle" class="sub">定义目标 · 查看进度简报 · 审批关键操作</text>
 
-  <!-- Middle Container: Cadre Kernel -->
-  <rect x="36" y="122" width="848" height="198" rx="12" class="card-primary"/>
-  <text x="54" y="146" class="title-primary">Cadre Deterministic Kernel · 确定性组织内核（Rust 单二进制 · 零 LLM · SQLite 账本）</text>
+  <!-- Row 2 Left: Chief / Steward -->
+  <rect x="34" y="138" width="256" height="190" rx="10" class="card"/>
+  <text x="52" y="168" class="h1">Chief / Steward</text>
+  <text x="52" y="191" class="sub">目标层统筹</text>
+  <text x="52" y="222" class="body">• 拆解承诺与验收命令</text>
+  <text x="52" y="246" class="body">• 协调依赖与并行进度</text>
+  <rect x="50" y="268" width="224" height="42" rx="6" class="note"/>
+  <text x="60" y="286" class="note-text">✕ Chief 不可认领单个承诺</text>
+  <text x="60" y="303" class="note-text">  或代交完成声明</text>
 
-  <!-- Left Card: Chief / Steward -->
-  <rect x="54" y="162" width="260" height="140" rx="9" class="card"/>
-  <rect x="68" y="174" width="114" height="20" rx="5" class="pill-primary"/>
-  <text x="125" y="188" text-anchor="middle" class="pill-text">Chief / Steward</text>
-  <text x="190" y="189" class="title">目标层统筹</text>
-  <text x="68" y="214" class="sub">• 着眼全局终态，划清边界拆承诺</text>
-  <text x="68" y="233" class="sub">• 并发派工、协调依赖与盯进度</text>
-  <rect x="68" y="246" width="232" height="22" rx="5" fill="#FEF2F2" stroke="#FECACA"/>
-  <text x="76" y="261" class="sub" style="fill:#B83B3B; font-weight:600;">✕ 内核禁止领单承诺或代交 claim</text>
-  <text x="68" y="290" class="mono">join --seat chief · commit new</text>
+  <!-- Row 2 Center: Cadre Kernel -->
+  <rect x="326" y="138" width="308" height="190" rx="10" class="kernel"/>
+  <text x="346" y="168" class="h1-accent">Cadre Kernel</text>
+  <text x="346" y="191" class="sub">确定性内核 · 零 LLM · SQLite 账本</text>
+  <text x="346" y="222" class="body">• Ledger：只追加事件与哈希链</text>
+  <text x="346" y="246" class="body">• Brief：确定性编译交接包</text>
+  <text x="346" y="270" class="body">• Gate：核验干净提交 SHA 与凭证</text>
+  <text x="346" y="294" class="body">• Approval：审批队列与策略判定</text>
 
-  <!-- Center Card: Ledger & Gates -->
-  <rect x="342" y="162" width="236" height="140" rx="9" class="card"/>
-  <rect x="356" y="174" width="116" height="20" rx="5" class="pill-ok"/>
-  <text x="414" y="188" text-anchor="middle" class="pill-text">Ledger &amp; Gates</text>
-  <text x="480" y="189" class="title">账本与闸门</text>
-  <text x="356" y="214" class="sub">• 唯一事实源（只追加 + 哈希链）</text>
-  <text x="356" y="233" class="sub">• 编译交接包（brief）随时换人接班</text>
-  <text x="356" y="252" class="sub">• 核验干净提交 SHA 与退出码凭证</text>
-  <rect x="356" y="266" width="208" height="22" rx="5" fill="#FFFBEB" stroke="#FDE68A"/>
-  <text x="364" y="281" class="sub" style="fill:#B87314; font-weight:600;">! 合并 / 发布等单向门停批等人</text>
+  <!-- Row 2 Right: Operators -->
+  <rect x="670" y="138" width="256" height="190" rx="10" class="card"/>
+  <text x="688" y="168" class="h1">Operator × N</text>
+  <text x="688" y="191" class="sub">独立工作区并行执行</text>
+  <text x="688" y="222" class="body">• 独立 Git worktree 与分支</text>
+  <text x="688" y="246" class="body">• 接入现有宿主或由 serve 调度</text>
+  <text x="688" y="270" class="body">• 执行验收并提交完成声明</text>
+  <text x="688" y="306" class="mono">brief → checkpoint → run → claim</text>
 
-  <!-- Right Card: Operators -->
-  <rect x="606" y="162" width="260" height="140" rx="9" class="card"/>
-  <rect x="620" y="174" width="96" height="20" rx="5" class="pill-ok"/>
-  <text x="668" y="188" text-anchor="middle" class="pill-text">Operator × N</text>
-  <text x="724" y="189" class="title">独立并发执行</text>
-  <text x="620" y="214" class="sub">• 独立 Git worktree / 分支，互不踩脚</text>
-  <text x="620" y="233" class="sub">• 任意宿主（Claude / Codex / T3 / serve）</text>
-  <text x="620" y="252" class="sub">• 亲跑验收命令出凭证，过闸门才算数</text>
-  <text x="620" y="290" class="mono">brief → checkpoint → run → claim</text>
+  <!-- Row 3 Bottom: Repository Checks -->
+  <rect x="34" y="366" width="892" height="54" rx="10" class="dashed"/>
+  <text x="54" y="399" class="h1">仓库检查</text>
+  <text x="150" y="399" class="sub">Makefile / justfile / cantus verify · 维护项目测试与静态门禁，通过 --check 接入</text>
 
-  <!-- Bottom: Orthogonal Repo Layer -->
-  <rect x="36" y="346" width="848" height="58" rx="10" class="card-dashed"/>
-  <text x="54" y="370" class="title">项目仓库真值与统一验证层（正交解耦 · 零强依赖）</text>
-  <text x="54" y="391" class="sub">Makefile / justfile 或代码契约工具（如 cantus check / cantus verify）维护随阶段演进的检查清单；仅作为 --check 接入 cadre</text>
+  <!-- Arrows in dedicated whitespace corridors -->
+  <!-- Principal -> Chief/Steward -->
+  <path d="M 350 88 L 350 112 L 162 112 L 162 134" class="edge" marker-end="url(#arr-accent)"/>
+  <text x="256" y="105" text-anchor="middle" class="label-text">定义目标 Goal</text>
 
-  <!-- Arrows -->
-  <!-- Principal -> Chief (Goal) -->
-  <path d="M 340 86 L 340 104 L 184 104 L 184 158" class="edge" marker-end="url(#arrow-primary)"/>
-  <rect x="208" y="94" width="92" height="18" rx="4" class="label-bg"/>
-  <text x="254" y="107" text-anchor="middle" class="label">1. 定目标 Goal</text>
+  <!-- Kernel -> Principal -->
+  <path d="M 480 138 L 480 92" class="edge-warn" marker-end="url(#arr-warn)"/>
+  <text x="494" y="118" class="label-text"><tspan class="warn-mark">!</tspan> 审批与异常</text>
 
-  <!-- Chief -> Ledger (Commitments) -->
-  <path d="M 314 232 L 338 232" class="edge" marker-end="url(#arrow-primary)"/>
+  <!-- Chief -> Kernel -->
+  <path d="M 290 233 L 322 233" class="edge" marker-end="url(#arr-accent)"/>
 
-  <!-- Ledger -> Operator (Dispatch / Brief) -->
-  <path d="M 578 214 L 602 214" class="edge-ok" marker-end="url(#arrow-ok)"/>
+  <!-- Kernel <-> Operator -->
+  <path d="M 634 212 L 666 212" class="edge" marker-end="url(#arr-accent)"/>
+  <path d="M 670 256 L 638 256" class="edge" marker-end="url(#arr-accent)"/>
 
-  <!-- Operator -> Ledger (Checkpoint / Receipt / Claim) -->
-  <path d="M 606 256 L 582 256" class="edge-ok" marker-end="url(#arrow-ok)"/>
-
-  <!-- Ledger -> Principal (Report & One-Way Gate) -->
-  <path d="M 460 162 L 460 90" class="edge-warn" marker-end="url(#arrow-warn)"/>
-  <rect x="468" y="94" width="166" height="18" rx="4" class="label-bg"/>
-  <text x="551" y="107" text-anchor="middle" class="label" style="fill:#B87314;">! 仅单向门与例外打扰人</text>
-
-  <!-- Operator <-> Bottom Repo Verify -->
-  <path d="M 736 302 L 736 342" class="edge-muted" marker-end="url(#arrow-muted)"/>
-  <rect x="650" y="315" width="172" height="18" rx="4" class="label-bg"/>
-  <text x="736" y="328" text-anchor="middle" class="label" style="fill:#475569;">cadre run -- 'make verify'</text>
+  <!-- Operator -> Repository Checks -->
+  <path d="M 798 328 L 798 362" class="edge-muted" marker-end="url(#arr-muted)"/>
+  <text x="786" y="351" text-anchor="end" class="mono">cadre run -- 'make verify'</text>
 </svg>

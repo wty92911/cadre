@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 446" width="960" height="446" role="img" aria-labelledby="arch-en-title arch-en-desc">
+  <title id="arch-en-title">Cadre Architecture and Workflow</title>
+  <desc id="arch-en-desc">A Principal defines goals and approves sensitive operations; a Chief or Steward splits commitments; the deterministic Cadre Kernel manages the SQLite ledger, handoff briefs, receipt gates, and approval queue for parallel Operators executing repository checks in isolated worktrees.</desc>
+  <defs>
+    <style>
+      :root {
+        --canvas-bg: #F8FAFC;
+        --canvas-stroke: #CBD5E1;
+        --card-bg: #FFFFFF;
+        --card-stroke: #CBD5E1;
+        --kernel-bg: #F1F5F9;
+        --accent: #3D5A80;
+        --text-main: #0F172A;
+        --text-muted: #475569;
+        --text-mono: #1E293B;
+        --note-bg: #FEF2F2;
+        --note-stroke: #FECACA;
+        --note-text: #991B1B;
+        --warn: #B87314;
+        --muted-line: #64748B;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --canvas-bg: #0F172A;
+          --canvas-stroke: #334155;
+          --card-bg: #1E293B;
+          --card-stroke: #475569;
+          --kernel-bg: #172536;
+          --accent: #7FA3C9;
+          --text-main: #F8FAFC;
+          --text-muted: #CBD5E1;
+          --text-mono: #E2E8F0;
+          --note-bg: #3B181C;
+          --note-stroke: #7F1D1D;
+          --note-text: #FCA5A5;
+          --warn: #F59E0B;
+          --muted-line: #94A3B8;
+        }
+      }
+      .canvas { fill: var(--canvas-bg); stroke: var(--canvas-stroke); stroke-width: 1.5; }
+      .card { fill: var(--card-bg); stroke: var(--card-stroke); stroke-width: 1.4; }
+      .kernel { fill: var(--kernel-bg); stroke: var(--accent); stroke-width: 2; }
+      .dashed { fill: var(--card-bg); stroke: var(--muted-line); stroke-width: 1.4; stroke-dasharray: 6 4; }
+      .note { fill: var(--note-bg); stroke: var(--note-stroke); stroke-width: 1; }
+      .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 17px; font-weight: 700; fill: var(--text-main); }
+      .h1-accent { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 18px; font-weight: 700; fill: var(--accent); }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13.5px; font-weight: 600; fill: var(--text-muted); }
+      .body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 14px; fill: var(--text-main); }
+      .note-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; font-weight: 600; fill: var(--note-text); }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px; fill: var(--text-mono); }
+      .edge { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+      .edge-warn { fill: none; stroke: var(--warn); stroke-width: 1.8; }
+      .edge-muted { fill: none; stroke: var(--muted-line); stroke-width: 1.6; stroke-dasharray: 5 4; }
+      .label-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 13px; font-weight: 600; fill: var(--text-main); }
+      .warn-mark { fill: var(--warn); font-weight: 800; }
+    </style>
+    <marker id="arr-accent-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+    </marker>
+    <marker id="arr-warn-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warn)"/>
+    </marker>
+    <marker id="arr-muted-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-line)"/>
+    </marker>
+  </defs>
+
+  <rect x="8" y="8" width="944" height="430" rx="14" class="canvas"/>
+
+  <!-- Top: Principal -->
+  <rect x="290" y="24" width="380" height="64" rx="10" class="card"/>
+  <text x="480" y="50" text-anchor="middle" class="h1">Principal</text>
+  <text x="480" y="74" text-anchor="middle" class="sub">Define goals · Review reports · Approve gated effects</text>
+
+  <!-- Row 2 Left: Chief / Steward -->
+  <rect x="34" y="138" width="256" height="190" rx="10" class="card"/>
+  <text x="52" y="168" class="h1">Chief / Steward</text>
+  <text x="52" y="191" class="sub">Goal-level coordination</text>
+  <text x="52" y="222" class="body">• Split commitments &amp; checks</text>
+  <text x="52" y="246" class="body">• Coordinate dependencies</text>
+  <rect x="50" y="268" width="224" height="42" rx="6" class="note"/>
+  <text x="60" y="286" class="note-text">✕ Chief cannot join a commitment</text>
+  <text x="60" y="303" class="note-text">  or submit completion claims</text>
+
+  <!-- Row 2 Center: Cadre Kernel -->
+  <rect x="326" y="138" width="308" height="190" rx="10" class="kernel"/>
+  <text x="346" y="168" class="h1-accent">Cadre Kernel</text>
+  <text x="346" y="191" class="sub">Deterministic · Zero LLM · SQLite Ledger</text>
+  <text x="346" y="222" class="body">• Ledger: append-only hash chain</text>
+  <text x="346" y="246" class="body">• Brief: compiled handoff packets</text>
+  <text x="346" y="270" class="body">• Gate: clean Git SHA &amp; receipts</text>
+  <text x="346" y="294" class="body">• Approval: gated effects queue</text>
+
+  <!-- Row 2 Right: Operators -->
+  <rect x="670" y="138" width="256" height="190" rx="10" class="card"/>
+  <text x="688" y="168" class="h1">Operator × N</text>
+  <text x="688" y="191" class="sub">Parallel isolated execution</text>
+  <text x="688" y="222" class="body">• Isolated Git worktrees &amp; branches</text>
+  <text x="688" y="246" class="body">• External host or cadre serve</text>
+  <text x="688" y="270" class="body">• Run checks &amp; submit claims</text>
+  <text x="688" y="306" class="mono">brief → checkpoint → run → claim</text>
+
+  <!-- Row 3 Bottom: Repository Checks -->
+  <rect x="34" y="366" width="892" height="54" rx="10" class="dashed"/>
+  <text x="54" y="399" class="h1">Repository Checks</text>
+  <text x="236" y="399" class="sub">Makefile / justfile / cantus verify · Project tests &amp; static gates invoked via --check</text>
+
+  <!-- Arrows -->
+  <path d="M 350 88 L 350 112 L 162 112 L 162 134" class="edge" marker-end="url(#arr-accent-en)"/>
+  <text x="256" y="105" text-anchor="middle" class="label-text">Define Goal</text>
+
+  <path d="M 480 138 L 480 92" class="edge-warn" marker-end="url(#arr-warn-en)"/>
+  <text x="494" y="118" class="label-text"><tspan class="warn-mark">!</tspan> Approvals &amp; exceptions</text>
+
+  <path d="M 290 233 L 322 233" class="edge" marker-end="url(#arr-accent-en)"/>
+
+  <path d="M 634 212 L 666 212" class="edge" marker-end="url(#arr-accent-en)"/>
+  <path d="M 670 256 L 638 256" class="edge" marker-end="url(#arr-accent-en)"/>
+
+  <path d="M 798 328 L 798 362" class="edge-muted" marker-end="url(#arr-muted-en)"/>
+  <text x="786" y="351" text-anchor="end" class="mono">cadre run -- 'make verify'</text>
+</svg>

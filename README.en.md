@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="docs/assets/logo.svg" width="80" height="80" alt="cadre">
+
 # cadre
 
-**Deterministic Multi-Agent Organization Kernel**
+**A deterministic runtime for coordinating coding agents**
 
-*You define goals and boundaries. A team of agents delivers in parallel with verifiable receipts, interrupting you only on irreversible decisions.*
+Turn parallel coding agents from opaque background chat threads into a visible, resumable delivery team—with commit-bound verification and explicit approvals.
 
 <p>
   <a href="README.md">简体中文</a> ·
@@ -12,147 +14,146 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Rust-1.85%2B-3D5A80?style=flat-square" alt="Rust 1.85+" />
-  <img src="https://img.shields.io/badge/Kernel-Zero%20LLM%20%C2%B7%20Deterministic-2E7D5B?style=flat-square" alt="Deterministic Zero-LLM Kernel" />
-  <img src="https://img.shields.io/badge/Storage-SQLite%20Append--Only%20Ledger-475569?style=flat-square" alt="SQLite Ledger" />
-  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-3D5A80?style=flat-square" alt="License" /></a>
+  <img src="https://img.shields.io/badge/Rust-stable-3D5A80?style=flat-square" alt="Rust stable" />
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/License-MIT%20%7C%20Apache--2.0-3D5A80?style=flat-square" alt="License MIT or Apache-2.0" /></a>
 </p>
 
 <p>
-  <a href="#core-design--differentiators">Core Design</a> ·
-  <a href="#boundary-orthogonal-to-repo-verification--cantus">Boundary</a> ·
-  <a href="#four-core-concepts">Core Concepts</a> ·
-  <a href="#real-world-example">Example</a> ·
+  <a href="#what-you-get">What You Get</a> ·
+  <a href="#how-it-works">How It Works</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="docs/cases/README.md">Case Reviews</a>
+  <a href="#core-concepts">Core Concepts</a> ·
+  <a href="#status--documentation">Status &amp; Docs</a>
 </p>
 
 </div>
 
 ---
 
-`cadre` is a **single-binary Rust organization kernel with zero LLM calls**. It does not replace Claude Code, Codex, Cursor, or T3 Code, nor is it a Kanban board or chat room. It encodes proven principles from modern management, deterministic systems engineering, and real multi-agent postmortems into an append-only ledger and hard runtime boundaries.
+`cadre` is a single-binary Rust CLI with zero LLM calls. It uses a local append-only SQLite ledger to coordinate coding agents (Claude Code, Codex, Cursor, T3 Code, and others) without replacing your existing tools.
 
-<p align="center">
-  <img src="docs/assets/architecture.svg" alt="Cadre Architecture" width="100%" />
-</p>
+## What You Get
 
-## Core Design & Differentiators
+When running multiple coding agents concurrently, two failure modes show up fast: **agents drift and rework** (coordinators dive into low-level debugging, sessions lose context on handoff, work is marked done without clean checks), and **humans lose visibility** (scrolling through long chat threads without knowing real progress, cost, or risk).
 
-Most multi-agent tools stop at task boards, prompt personas, or framework-specific agent loops. Grounded in **modern management** ([management.md](docs/rationale/management.md)), **deterministic systems engineering**, and **real-world multi-agent case studies** ([cases](docs/cases/README.md)), `cadre` differs in three fundamental ways:
+`cadre` improves both sides at once:
 
-1. **External Ledger & Deterministic Handoff**
-   > Inspired by Blackboard Architecture, Team Topologies (cognitive load), and clinical SBAR handoffs.
-   
-   An LLM context window is a degrading cache, not organizational memory. `cadre` stores all progress, decisions, and evidence in an append-only local SQLite ledger; agent sessions are disposable compute. Kill any session or switch model families at any time—the kernel deterministically compiles a concise handoff packet (`brief`) so the next shift resumes in place.
+| Perspective | Concrete Outcome |
+|---|---|
+| **For Humans (Immediate Visibility)** | Skip chat archaeology. One `cadre status` shows every workstream and next step; one `cadre report` summarizes verified deliverables and spend; `!` surfaces only gated actions waiting on your approval. |
+| **For Agents (Reliable Parallel Delivery)** | `chief` is kernel-constrained to decompose and coordinate; `operator` sessions run in isolated Git worktrees, resume cleanly across restarts or model swaps via `brief`, and pass a deterministic receipt gate bound to clean Git commits. |
 
-2. **Verified Receipt & Completion Gate**
-   > Inspired by Separation of Duties, Checklist Gates, and Management by Exception.
-   
-   Self-reported completion is unreliable—agents routinely claim "all tests pass" on dirty working trees or after weakening assertions, or flood chat with noisy logs of routine checks. In `cadre`, verification commands are executed directly by the kernel, bound to a clean Git commit SHA and exit code, and evaluated by a deterministic gate. Passing checks is the silent baseline; reports surface only progress, gaps, and decisions requiring human action.
+**What you actually see day to day** (passing work stays quiet; only items needing attention carry `!`):
 
-3. **Enforced Seat Boundary & Door Triage**
-   > Inspired by Andy Grove's Managerial Leverage, Mission Command, and Amazon's One-Way / Two-Way Doors.
-   
-   LLMs exhibit strong **Execution Bias**—even when prompted as a coordinator, they drift into fixing scripts, debugging details, or deploying changes themselves, wasting parallel capacity. `cadre` enforces boundaries in code: coordinators (`chief`) decompose goals and dispatch work at the goal level, while the kernel rejects attempts by a `chief` to claim individual implementation commitments or submit completion claims on their behalf. Two-way decisions are logged autonomously; irreversible side effects (merges, releases) pause at an explicit approval gate.
+```text
+$ cadre status
+cadre  1 goal · 1 active · 1 open · 2 verified · 1 session running
 
-## Boundary: Orthogonal to Repo Verification & `cantus`
+G-1  Refactor single-store operations system                               open
+  ✓ C-1  Backend catalog and ledger APIs                         verified · 8m ago
+  ✓ C-2  Frontend work-order and intake UI                       verified · 4m ago
+  ● C-3  Incremental legacy data import                S-5 · epoch 1 · 16m left
+         Next: add idempotent re-import test and run make verify
+  ○ C-4  End-to-end independent QA suite                                      open
 
-`cadre` governs **how an agent organization executes and proves delivery**, not **how a repository defines its internal architecture or check suite**:
-
-| Layer | Responsibility | Typical Home |
-|---|---|---|
-| **Code Truth & Verification Suite** | Architecture contracts, dependency/import rules, evolving stage-specific test & regression suites, pre-edit hooks | Project `Makefile` / `justfile`, or a code-truth CLI such as [`cantus`](https://github.com/wty92911/cantus) (`cantus check` / `cantus verify`) |
-| **Execution Organization & Governance (`cadre`)** | Goal decomposition, seat boundaries & parallel dispatch, cross-session handoff ledger, commit-bound receipt gates, one-way approvals & briefings | `cadre` |
-
-**Zero hard coupling.** `cadre` has no dependency on `cantus` or any test runner. When used together:
-- The **repository layer** consolidates its evolving baseline checks into one concise command (e.g. `make verify` or `cantus verify`);
-- **`cadre`** attaches that single entrypoint to `--check` on commitments, locking clean-commit receipts via `cadre run` + `cadre claim`.
-
-## Four Core Concepts
-
-Deliberately kept to four concepts, each mapping directly to CLI commands and enforcement points:
-
-| Concept | Role & Management Basis | Primary Commands |
-|---|---|---|
-| **Goal & Commitment** | **Mission Command**: humans define intent and end state (`Goal`); coordinators split parallel, branch-isolated deliverables with acceptance checks (`Commitment`) | `cadre goal new/list/close`<br>`cadre commit new` |
-| **Ledger & Brief** | **Blackboard + SBAR Handoff**: SQLite ledger is the single source of truth; shifts write structured checkpoints and resume from deterministic briefs | `cadre init` · `cadre brief`<br>`cadre checkpoint` · `cadre release`<br>`cadre show` |
-| **Seat & Dispatch** | **Managerial Leverage + Separation of Duties**: `chief` / `steward` coordinate at the goal level; `operator` executes in isolated worktrees; `auditor` verifies read-only | `cadre join` (attach any host)<br>`cadre serve` (auto-dispatch) |
-| **Receipt Gate & Door Triage** | **Checklist Gate + One/Two-Way Doors + Management by Exception**: kernel-executed receipts pass the gate; reversible decisions log via `decide`; irreversible effects wait for `approve` | `cadre run` · `cadre evidence`<br>`cadre claim` · `cadre decide`<br>`cadre approve` / `reject`<br>`cadre status` / `report` |
-
-> Short IDs (`G-1`, `C-1`, `R-1`, `E-1`) are auto-generated for copy-paste inspection—no need to memorize every prefix. Lease epoch fencing, loop detection, and crash-site salvage run silently underneath as safety nets.
-
-## Who Runs What
-
-Humans typically run only **3 commands** (`goal new`, `status`/`report`, `approve`); agents or the dispatcher handle the rest:
-
-| Actor | Focus | Typical Commands |
-|---|---|---|
-| **Principal (You)** | Set goals, monitor exceptions, approve one-way gates | `cadre goal new` · `cadre status` / `cadre report` · `cadre approve` / `reject` |
-| **Chief / Steward** | Decompose commitments, define boundaries, coordinate concurrency | `cadre join --seat chief --scope G-1` · `cadre commit new` · `cadre message` |
-| **Operator** | Deliver in an isolated worktree and prove completion | `cadre join --seat operator --scope C-1` → `brief` → `checkpoint` → `run` → `claim` → `release` |
-
-## Real-World Example
-
-Consider refactoring a full-stack business application (Rust backend, Web UI, incremental legacy data import, end-to-end regression suite)—see the sanitized postmortem in [Case 001](docs/cases/001-chief-overreach-and-cantus-boundary.md):
-
-- **Without hard boundaries**: A single coordinator agent succumbs to execution bias—diving into import script errors, patching UI fields, and attempting deployments single-threaded while parallel capacity sits idle and chat fills with ad-hoc test logs.
-- **With `cadre`**:
-
-```sh
-# 1. Principal defines the end state (main system delivery first; release requires approval)
-cadre init
-cadre goal new --project . \
-  --title "Ship full single-store operations system" \
-  --intent "Complete catalog, intake, work orders, billing, and stocktake; support incremental legacy import; require human approval for release"
-
-# 2. Chief stays at the goal level and splits non-overlapping commitments
-#    (Kernel rejects `join --seat chief --scope C-1` or chief-submitted `claim`)
-cadre join --seat chief --scope G-1
-cadre brief
-cadre commit new --goal G-1 --title "Backend catalog and ledger APIs" --check "make verify"
-cadre commit new --goal G-1 --title "Frontend work-order and intake UI" --check "make verify"
-cadre commit new --goal G-1 --title "Incremental legacy data import" --check "make verify"
-cadre commit new --goal G-1 --title "End-to-end independent QA suite" --check "make verify"
-
-# 3. Operators execute concurrently in isolated worktrees (via host subagents or `cadre serve`)
-cadre join --seat operator --scope C-1
-cadre brief
-# ... implement and commit cleanly ...
-cadre run -- 'make verify'                  # Records commit-bound receipt R-1
-cadre claim --commitment C-1 --receipt R-1  # Deterministic gate -> verified
-cadre release --situation "Gate passed" --next "Ready for independent review and merge"
+! E-1 awaiting approval: C-1 requests git.merge (change/12 · sha a1b2c3d · base main) · cadre show E-1
+→ cadre show C-3  # inspect progress
 ```
 
-You check overall progress and approve only irreversible actions with `cadre status`, `cadre report`, and `cadre approve E-1`.
+```text
+$ cadre report --since 7d
+Progress: 2 commitments verified, 0 claims rejected
+Spend: 4 sessions; $1.84; 96k input, 12k output tokens
+! Action needed: 1 pending approval (E-1 · git.merge · approve: cadre approve E-1)
+```
+
+## How It Works
+
+<p align="center">
+  <img src="docs/assets/architecture.en.svg" alt="Cadre architecture: Principal defines goals and approves gated effects; Chief or Steward splits commitments; the deterministic kernel coordinates parallel Operators through the SQLite ledger, handoff briefs, receipt gate, and approval queue" width="100%" />
+</p>
+
+1. **External Ledger & Deterministic Briefs**: All progress, decisions, and receipts live in a local hash-chained SQLite ledger. When a session ends or switches models, the next agent runs `cadre brief` to restore goal intent, active decisions, and the latest checkpoint.
+2. **Kernel-Executed Receipts & Completion Gate**: Verification commands run through `cadre run`, recording the clean working tree, Git commit SHA, and exit code. `cadre claim` marks a commitment `verified` only when every check is satisfied by a matching receipt.
+3. **Role Boundaries & Approval Queue**: `chief` coordinates goals and splits commitments, while the kernel rejects `chief` attempts to join individual commitments or submit completion claims (`steward` may claim unheld commitments under its goal). Plugin-mediated side effects such as `git.merge` wait in the approval queue for `cadre approve` / `reject`.
+
+> **Design Foundations**: Informed by modern management (Mission Command, Grove's Managerial Leverage, One-Way / Two-Way Doors, Separation of Duties, Management by Exception), systems engineering (Blackboard Architecture, checklist gates), and multi-agent case studies. See [Management Inspirations](docs/rationale/management.md) and [Case Reviews](docs/cases/README.md).
 
 ## Quick Start
 
-Requires **Rust 1.85+**.
+Requires **Rust stable**:
 
 ```sh
 cargo install --git https://github.com/wty92911/cadre cadre
 ```
 
-### Mode A: Pair with your existing host (Claude Code / Codex / Cursor / T3 Code — recommended)
+### Mode 1: Attach Existing Agent Sessions (Claude Code / Codex / Cursor / T3 Code)
 
-Create goals and commitments via CLI, then let agents join with `cadre join` (or via stdio MCP using `cadre mcp`) and follow `brief → checkpoint → run → claim → release`. Run `cadre describe` for the full command inventory; every command supports `--json`.
+Run each role in its own terminal or agent session (`cadre join` also prints a `cadre mcp` stdio config snippet for MCP-capable hosts):
 
-### Mode B: Unattended Dispatch
+```sh
+# 1. Principal: initialize ledger and define the goal
+cadre init
+cadre goal new --project . \
+  --title "Refactor single-store operations system" \
+  --intent "Complete catalog, intake, work orders, billing, and stocktake with incremental legacy import"
+```
 
-Requires `claude` or `codex` CLI installed locally:
+```sh
+# 2. Coordinator (Chief): split parallel commitments at the goal level
+cadre join --seat chief --scope G-1
+# Export CADRE_SESSION_TOKEN and CADRE_DB printed above
+
+cadre brief
+cadre commit new --goal G-1 --title "Backend catalog and ledger APIs" --check "make verify"
+cadre commit new --goal G-1 --title "Frontend work-order and intake UI" --check "make verify"
+cadre commit new --goal G-1 --title "Incremental legacy data import" --check "make verify"
+```
+
+```sh
+# 3. Operator (in an isolated worktree for C-1): implement, verify, and claim
+cadre join --seat operator --scope C-1
+# Export CADRE_SESSION_TOKEN and CADRE_DB printed above
+
+cadre brief
+# ... implement and commit cleanly; run `cadre checkpoint` along the way ...
+cadre run -- 'make verify'                  # Records commit-bound receipt R-1
+cadre claim --commitment C-1 --receipt R-1  # Deterministic gate -> verified
+cadre release --situation "APIs and regression suite passed" --next "Ready for review and merge"
+```
+
+```sh
+# 4. Principal: check status, reports, and approve gated actions
+cadre status
+cadre report --since 7d
+cadre approve E-1
+```
+
+> **About `--check`**: `cadre` does not manage repository-internal test lists or architecture contracts. Expose your evolving checks as one project command (e.g. `make verify`, `cargo test`, or `cantus verify` if using [`cantus`](https://github.com/wty92911/cantus)) and pass it to `--check`.
+
+### Mode 2: Automated Dispatch (`cadre serve`)
+
+With `claude` or `codex` CLI installed locally, `cadre serve` provisions isolated Git worktrees, runs bounded shifts, and preserves dirty worktrees on abnormal exit:
 
 ```sh
 cadre serve --runner claude-code --max-concurrency 2
 ```
 
-The dispatcher provisions isolated Git worktrees per open commitment, runs bounded shifts, records usage, and salvages dirty worktrees locally on crash.
+## Core Concepts
 
-## Status, Roadmap & Continuous Subtraction
+| Concept | Purpose | Commands |
+|---|---|---|
+| **Goal & Commitment** | Principal defines intent and end state; coordinators split parallel, branch-isolated deliverables with checks | `goal new/list/close` · `commit new` |
+| **Ledger & Brief** | SQLite ledger holds durable state; checkpoints save progress and briefs restore context across shifts | `init` · `brief` · `checkpoint` · `release` · `show` |
+| **Seat & Dispatch** | Separates coordination (`chief` / `steward`), execution (`operator`), and review (`auditor`) | `join` · `serve` · `message` · `mcp` |
+| **Receipt Gate & Approval** | Kernel-executed receipts satisfy completion gates; reversible choices log via `decide`; gated effects wait for `approve` | `run` · `evidence` · `claim` · `decide` · `approve` / `reject` · `status` / `report` |
 
-- **Available today**: Append-only SQLite ledger with hash-chain verification (`verify`), deterministic handoff compiler (`brief`) with seat-boundary injection, kernel-enforced Chief boundaries, kernel-executed receipts (`run`) & gate (including JSON numeric assertions, `[fails_on_base]` counter-proofs, and external read-only `evidence`), `serve` dispatcher with runner allowlists and crash-site salvage, first-party GitHub plugin loop, `status` / `show` / `report` / `approve` / `reject` / `mcp`.
-- **Planned**: Automated cross-family independent Auditor, Cedar policy engine, OCI container sandboxes, notification plugins (see [Roadmap](docs/roadmap.md)).
-- **Subtraction-first evolution**: We track real-world friction in [docs/cases/README.md](docs/cases/README.md), asking what can be simplified, merged, or retired before adding new concepts.
+Use `cadre show C-1` to inspect any object and its event stream, and `cadre describe` for all commands; every command supports `--json`.
+
+## Status & Documentation
+
+- **Implemented**: Hash-chained SQLite ledger (`verify`), deterministic briefs (`brief`), kernel-enforced Chief boundaries, verified receipts (`run`, external read-only `evidence`, JSON numeric assertions, `[fails_on_base]` counter-proofs), `serve` dispatcher with runner allowlists and worktree recovery, first-party GitHub plugin loop, `status` / `show` / `report` / `approve` / `reject` / `mcp`.
+- **Roadmap**: Automated cross-family Auditor, Cedar policy engine, OCI container sandboxes, and notification plugins—see [Roadmap](docs/roadmap.md).
 
 <details>
 <summary><strong>Workspace Crates</strong></summary>
@@ -162,29 +163,15 @@ The dispatcher provisions isolated Git worktrees per open commitment, runs bound
 | `cadre-types` | Shared domain types: events, goals, commitments, checkpoints, receipts, neutral plugin protocol |
 | `cadre-kernel` | Deterministic kernel: ledger, leases, seat boundaries, completion gate, plugin wiring (zero LLM) |
 | `cadre-packet` | Deterministic handoff packet compiler and organization protocol |
-| `cadre-runner` | Runners (`claude-code`, `codex`, `script`), worktree sandboxes, allowlists, crash salvage |
+| `cadre-runner` | Runners (`claude-code`, `codex`, `script`), worktree sandboxes, allowlists, worktree recovery |
 | `cadre-plugin` / `cadre-plugin-github` | Platform-neutral plugin host and first-party GitHub reference plugin |
-| `cadre-sim` | Pathological-agent adversarial simulation and chaos drills |
+| `cadre-sim` | Agent failure simulations and chaos drills |
 | `cadre` | CLI, `serve` dispatcher, `report` briefings, stdio MCP server |
 
 </details>
 
-## Documentation
-
-*(Design and rationale docs are currently maintained in Simplified Chinese.)*
-
-- **Foundations & Case Reviews**: [Management Inspirations](docs/rationale/management.md) · [Agent Pathologies](docs/rationale/agent-pathologies.md) · [Case Reviews & Subtraction](docs/cases/README.md) · [ADRs](docs/rationale/decisions.md) · [Prior Art & Tool Boundaries](docs/rationale/prior-art.md)
 - **Design**: [Architecture](docs/design/01-architecture.md) · [Ledger & Continuity](docs/design/02-ledger-and-continuity.md) · [Seats](docs/design/03-seats.md) · [Protocol & Interfaces](docs/design/04-protocol.md) · [Governance](docs/design/05-governance.md) · [Design Language](docs/design/09-design-language.md)
-- **Plugins & Defaults**: [GitHub Plugin](docs/plugins/github.md) · [GitHub Trial Guide](docs/plugins/github-trial.md) · [Default Seats](defaults/seats.toml) · [Default Constitution](defaults/constitution.md)
-
-## Development
-
-See [AGENTS.md](AGENTS.md). Before committing, run:
-
-```sh
-cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
-```
-
-## License
+- **Rationale & Cases**: [Management Inspirations](docs/rationale/management.md) · [Agent Pathologies](docs/rationale/agent-pathologies.md) · [ADRs](docs/rationale/decisions.md) · [Case Reviews](docs/cases/README.md) · [Prior Art](docs/rationale/prior-art.md)
+- **Plugins & Contributing**: [GitHub Plugin](docs/plugins/github.md) · [GitHub Trial Guide](docs/plugins/github-trial.md) · [Contributing](AGENTS.md)
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
