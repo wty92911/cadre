@@ -2407,3 +2407,44 @@ fn h1_recheck_denies_when_target_kind_now_mismatches() {
     assert_eq!(re.record.gate_source, "recheck:target-kind-mismatch");
     assert!(k.awaiting_effects().unwrap().is_empty());
 }
+
+#[test]
+fn chief_cannot_join_commitment_or_claim_directly() {
+    let (k, _) = setup();
+    let g = goal(&k);
+    // Chief 可以在目标层加入、拆承诺、发消息、写决定，用于全局统筹与派工。
+    let (_, chief) = join_as(&k, Seat::Chief, &g.id).unwrap();
+    let c = k
+        .open_commitment(
+            &chief,
+            new_commit(&g.id, &["cargo test"]),
+            WriteOpts::default(),
+        )
+        .unwrap();
+
+    // Chief 不能直接认领单个承诺，也不能替承诺直接提交完成声明（ADR-016）。
+    assert_eq!(
+        code(join_as(&k, Seat::Chief, &c.id)),
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        code(k.claim(
+            &chief,
+            NewClaim {
+                commitment: c.id.clone(),
+                sha: SHA.into(),
+                base: None,
+                receipts: vec![],
+                notes: "chief 代交".into(),
+            },
+            WriteOpts::default(),
+        )),
+        ErrorCode::InvalidInput
+    );
+
+    // 单个承诺交给独立 Operator 正常跑凭证并过闸门。
+    let (_, op) = join_as(&k, Seat::Operator, &c.id).unwrap();
+    let r = rec(&k, &op, "cargo test", 0);
+    let claimed = claim_with(&k, &op, &c.id, SHA, &[&r]);
+    assert!(claimed.gate.passed, "{:?}", claimed.gate.failures);
+}

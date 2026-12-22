@@ -267,9 +267,24 @@ fn who_section_has_session_and_epoch() {
     let p = compile(&world(), &req("C-1", 8000)).unwrap();
     let who = &section(&p, "你是谁").content;
     assert!(who.contains("席位：operator"));
+    assert!(who.contains("职责：在独立工作区完成指定承诺"));
     assert!(who.contains("范围：C-1「实现解析器」"));
     assert!(who.contains("会话：S-9"));
     assert!(who.contains("租约 epoch：4"));
+
+    let chief = compile(
+        &world(),
+        &PacketRequest {
+            seat: Seat::Chief,
+            scope: "G-1".into(),
+            budget_tokens: 8000,
+            session: None,
+        },
+    )
+    .unwrap();
+    let chief_who = &section(&chief, "你是谁").content;
+    assert!(chief_who.contains("席位：chief"));
+    assert!(chief_who.contains("不下场写业务代码"));
 }
 
 #[test]

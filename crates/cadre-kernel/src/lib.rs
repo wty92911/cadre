@@ -472,6 +472,15 @@ impl Kernel {
                         "选一个 open 的目标或承诺",
                     ));
                 }
+                Scope::Commitment(c) if input.seat == Seat::Chief => {
+                    return Err(invalid(
+                        format!("chief 席位不能直接认领单个承诺 {}", c.id),
+                        format!(
+                            "chief 负责在目标范围（{}）统筹拆解、并发派工与进度；实现承诺请用 `--seat operator --scope {}` 派给独立执行者",
+                            c.goal, c.id
+                        ),
+                    ));
+                }
                 Scope::Commitment(c)
                     if !matches!(c.status, CommitmentStatus::Open | CommitmentStatus::Active) =>
                 {
@@ -1033,6 +1042,15 @@ impl Kernel {
             }
             Self::fence(cx.conn, &s)?;
             let c = q::commitment(cx.conn, &input.commitment)?;
+            if s.seat == Seat::Chief {
+                return Err(invalid(
+                    format!("chief 席位不能直接提交承诺 {} 的完成声明", c.id),
+                    format!(
+                        "由负责 {} 的 operator 在独立工作区运行 `cadre run` 拿凭证并提交 claim；chief 负责全局统筹、协调与验收",
+                        c.id
+                    ),
+                ));
+            }
             if s.scope != c.id && s.scope != c.goal {
                 return Err(invalid(
                     format!("会话 {} 的范围是 {}，不能声明承诺 {}", s.id, s.scope, c.id),

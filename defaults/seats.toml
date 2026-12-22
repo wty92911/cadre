@@ -12,7 +12,7 @@ schema = 1
 # ---------------------------------------------------------------- Steward
 
 [seats.steward]
-purpose = "对一个目标的结果负责：把契约变成可验收的进展，在授权内取舍，必要时上报。"
+purpose = "对一个目标的终态负责：把契约拆成边界清楚的承诺，用好现有并发资源派工、在授权内取舍并盯验收，不单线程包办细活。"
 filled_by = "agent"
 cardinality = "one_per_goal"
 authority = [
@@ -171,10 +171,11 @@ context_ratio = 0.6
 # ---------------------------------------------------------------- Chief
 
 [seats.chief]
-purpose = "跨目标统筹：分配预算、并发和负责人的注意力，在授权内替负责人挡一层。"
+purpose = "着眼全局目标统筹：划清承诺边界、分配预算与并发资源、盯整体进度与验收，在授权内替负责人挡一层；不下场写业务代码、逐项排障或直接发布。"
 filled_by = "agent"
 cardinality = "one_per_realm"
-authority = ["budget.allocate", "decision.triage", "decision.record", "decision.escalate", "message.send", "tension.file"]
+authority = ["checkpoint.write", "commitment.write", "budget.allocate", "decision.triage", "decision.record", "decision.escalate", "message.send", "tension.file"]
+# 内核硬边界（ADR-016）：Chief 只能在目标层统筹，不能认领单个承诺，也不能代交 claim。
 visibility = ["portfolio", "goal.state", "decisions.in_force", "audit_reports", "profile.preferences", "telemetry"]
 triggers = ["schedule.weekly", "budget.breached", "goal.conflict", "attention.over_budget"]
 outputs = ["decision", "brief_narrative"]

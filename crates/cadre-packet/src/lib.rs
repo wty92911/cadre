@@ -307,6 +307,26 @@ fn pct(budget: usize, p: usize) -> usize {
     budget * p / 100
 }
 
+/// 每个席位的一句话职责边界（确定性，不依赖外部配置或大模型）。
+fn seat_role(seat: Seat) -> &'static str {
+    match seat {
+        Seat::Chief => {
+            "着眼全局目标、资源并发与进度：划清边界并拆承诺派给执行者，不下场写业务代码、逐项排障或直接发布"
+        }
+        Seat::Steward => {
+            "对目标终态负责：拆承诺、定验收、协调并行推进与取舍；多线工作优先派给执行者，不单线程包办细活"
+        }
+        Seat::Operator => {
+            "在独立工作区完成指定承诺，按要求写检查点，用 cadre run 拿凭证并提交 claim"
+        }
+        Seat::Auditor => {
+            "独立只读核验声明与验收：亲自复现检查、找漏测和削弱验收的手脚，不直接改业务代码"
+        }
+        Seat::Challenger => "挑刺前提与计划：找反例、盲点和失效场景，给出可证伪的检查",
+        Seat::Curator => "复盘真实案例、沉淀有效做法、清理多余规则与过时机制",
+    }
+}
+
 pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
     let scope = req.scope.as_str();
     let commitment = if scope.starts_with("C-") {
@@ -346,8 +366,9 @@ pub fn compile(model: &dyn ReadModel, req: &PacketRequest) -> Result<Packet> {
         None => session.as_ref().map(|s| s.epoch),
     };
     let who = vec![Item::plain(format!(
-        "- 席位：{}\n- 范围：{scope}「{scope_title}」\n- 会话：{}\n- 租约 epoch：{}",
+        "- 席位：{}\n- 职责：{}\n- 范围：{scope}「{scope_title}」\n- 会话：{}\n- 租约 epoch：{}",
         req.seat.as_str(),
+        seat_role(req.seat),
         req.session.as_deref().unwrap_or("无"),
         epoch.map_or("无".to_string(), |e| e.to_string()),
     ))];
