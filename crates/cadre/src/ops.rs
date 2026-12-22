@@ -31,8 +31,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "关闭目标（Principal）；有会话持有租约或有未完结承诺时拒绝，--force 强行关闭",
     ),
     (
-        "cadre goal list [--all] | cadre status [--all]",
-        "目标、承诺、租约、运行中的会话",
+        "cadre goal list [--all] | cadre status [--all] [--html [文件]] [--open]",
+        "目标、承诺、租约、运行中的会话（支持生成单文件 HTML 视图）",
     ),
     (
         "cadre commit new --goal G --title T [--check \"<cmd>\"]… [--criterion …]… [--risk low|medium|high] [--traces …]… [--branch B]",
@@ -72,8 +72,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "查看任意对象或它的事件",
     ),
     (
-        "cadre report [--since 7d] [--until <UTC 时间>]",
-        "负责人简报：进展、花费、待拍板，同一时间窗输出不变",
+        "cadre report [--since 7d] [--until <UTC 时间>] [--html [文件]] [--open]",
+        "负责人简报：进展、花费、待拍板，同一时间窗输出不变（支持单文件 HTML 视图）",
     ),
     ("cadre tick | cadre verify", "手动 tick；校验哈希链"),
     (
@@ -783,7 +783,8 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     if with_sessions {
         summary.push(format!("{sessions} 个会话运行中"));
     }
-    let _ = writeln!(h, "{}  {}", st.brand("cadre"), summary.join(" · "));
+    let _ = writeln!(h, "{}  {}", st.brand("cadre"), st.dim(&summary.join(" · ")));
+    let _ = writeln!(h, "{}", st.rule());
 
     if shown.is_empty() {
         let _ = writeln!(h);
@@ -800,21 +801,42 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     let mut first_open: Option<String> = None;
     for g in &shown {
         let goal = &g["goal"];
+        let cs = g["commitments"].as_array().cloned().unwrap_or_default();
+        let done = cs
+            .iter()
+            .filter(|c| c["commitment"]["status"].as_str() == Some("verified"))
+            .count();
         let _ = writeln!(h);
-        let right = lease_right(&g["lease"], t)
+        let base_right = lease_right(&g["lease"], t)
             .unwrap_or_else(|| goal["status"].as_str().unwrap_or("").to_string());
-        let _ = writeln!(
-            h,
-            "{}",
-            st.row(
-                0,
-                &pad(goal["id"].as_str().unwrap_or(""), goal_w),
-                goal["title"].as_str().unwrap_or(""),
-                &right
-            )
-        );
-        for c in g["commitments"].as_array().cloned().unwrap_or_default() {
-            commitment_rows(st, &mut h, &c, t, commit_w);
+        let plain_bar = if cs.is_empty() {
+            None
+        } else {
+            let filled = ((done * 6) + (cs.len() / 2)) / cs.len();
+            let filled = filled.min(6);
+            Some(format!(
+                "{}{} {done}/{}",
+                "━".repeat(filled),
+                "─".repeat(6 - filled),
+                cs.len()
+            ))
+        };
+        let right = match &plain_bar {
+            Some(bar) => format!("{bar} · {base_right}"),
+            None => base_right,
+        };
+        let gid = goal["id"].as_str().unwrap_or("");
+        let gtitle = goal["title"].as_str().unwrap_or("");
+        let mut row = st.row(0, &pad(gid, goal_w), gtitle, &right);
+        if st.color {
+            row = row.replacen(gid, &st.bold(gid), 1);
+            if let Some(bar) = &plain_bar {
+                row = row.replacen(bar, &st.progress(done, cs.len(), 6), 1);
+            }
+        }
+        let _ = writeln!(h, "{row}");
+        for c in &cs {
+            commitment_rows(st, &mut h, c, t, commit_w);
             let id = c["commitment"]["id"].as_str().unwrap_or("").to_string();
             match c["commitment"]["status"].as_str().unwrap_or("") {
                 "active" | "claimed" if focus.is_none() => focus = Some(id),
@@ -824,6 +846,7 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
         }
     }
     let mut tail = Vec::new();
+    let mut alerts = Vec::new();
     if hidden > 0 {
         tail.push(st.dim(&format!(
             "另有 {hidden} 个已关闭的目标未显示 · cadre {} --all",
@@ -839,10 +862,10 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     if let Some(n) = next {
         tail.push(st.next(&n));
     }
-    // 需要你的事放最后，一件一行。
+    // 需要你的事单独分组放最后，一件一行。
     for e in data["awaiting"].as_array().into_iter().flatten() {
         let id = str_of(&e["record"]["id"]);
-        tail.push(st.attention(&format!(
+        alerts.push(st.attention(&format!(
             "{} 等你拍板：{} 申请 {}（{}{}）· cadre show {id}",
             id,
             str_of(&e["record"]["scope"]),
@@ -854,7 +877,7 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
     let unrouted = data["unrouted"]["count"].as_u64().unwrap_or(0);
     if unrouted > 0 {
         let r = &data["unrouted"]["latest"]["record"];
-        tail.push(st.attention(&format!(
+        alerts.push(st.attention(&format!(
             "未路由 {unrouted} 条，最近：{} {} {}（{}）· cadre report 看明细",
             str_of(&r["source"]),
             str_of(&r["type"]),
@@ -862,8 +885,12 @@ fn overview_human(st: &Style, data: &Value, with_sessions: bool, all: bool) -> S
             str_of(&r["reason"]),
         )));
     }
-    if !tail.is_empty() {
+    if !alerts.is_empty() || !tail.is_empty() {
         let _ = writeln!(h);
+        let _ = writeln!(h, "{}", st.rule());
+        for a in alerts {
+            let _ = writeln!(h, "{a}");
+        }
         for l in tail {
             let _ = writeln!(h, "{l}");
         }
@@ -880,9 +907,32 @@ pub fn goal_list(ctx: &Ctx, all: bool) -> CliResult<Reply> {
     Ok(Reply::new(&data, human))
 }
 
-pub fn status(ctx: &Ctx, all: bool) -> CliResult<Reply> {
+pub fn status(ctx: &Ctx, all: bool, html: Option<PathBuf>, open: bool) -> CliResult<Reply> {
     let k = ctx.kernel()?;
-    let data = overview_data(&k)?;
+    let mut data = overview_data(&k)?;
+    if html.is_some() || open {
+        let html_text = crate::html::render_status(&data, all, &ctx.db.display().to_string());
+        if html.as_deref() == Some(std::path::Path::new("-")) {
+            if open {
+                return Err(CliError::invalid(
+                    "--html - 输出到标准输出，不能与 --open 同时使用",
+                    "去掉 --open，或指定一个文件路径（例如 --html status.html --open）",
+                ));
+            }
+            return Ok(Reply::new(&data, html_text));
+        }
+        let explicit = html.filter(|p| !p.as_os_str().is_empty());
+        let target = crate::html::resolve_path(&ctx.db, explicit, "status.html");
+        let abs = crate::html::write_and_maybe_open(&target, &html_text, open)?;
+        data["html_path"] = json!(abs.display().to_string());
+        let st = Style::stdout();
+        let human = format!(
+            "{} 已生成 HTML 视图  {}",
+            st.mark(Mark::Verified),
+            st.dim(&abs.display().to_string())
+        );
+        return Ok(Reply::new(&data, human));
+    }
     Ok(Reply::new(
         &data,
         overview_human(&Style::stdout(), &data, true, all),
@@ -2026,7 +2076,13 @@ fn find_other(k: &Kernel, id: &str) -> CliResult<Value> {
 // ------------------------------------------------------------------ 维护
 
 /// `cadre report`：负责人简报。`--until` 缺省为现在；给定 `--until` 时输出只取决于账本。
-pub fn report(ctx: &Ctx, since: &str, until: Option<&str>) -> CliResult<Reply> {
+pub fn report(
+    ctx: &Ctx,
+    since: &str,
+    until: Option<&str>,
+    html: Option<PathBuf>,
+    open: bool,
+) -> CliResult<Reply> {
     let until = match until {
         None => now(),
         Some(raw) => crate::report::parse_iso(raw).ok_or_else(|| {
@@ -2051,6 +2107,30 @@ pub fn report(ctx: &Ctx, since: &str, until: Option<&str>) -> CliResult<Reply> {
     let k = ctx.kernel()?;
     let events = k.events(None, None, ALL_EVENTS)?;
     let r = crate::report::build(&events, crate::report::Window { since, until }, iso_utc);
+    if html.is_some() || open {
+        let html_text = crate::html::render_report(&r);
+        if html.as_deref() == Some(std::path::Path::new("-")) {
+            if open {
+                return Err(CliError::invalid(
+                    "--html - 输出到标准输出，不能与 --open 同时使用",
+                    "去掉 --open，或指定一个文件路径（例如 --html report.html --open）",
+                ));
+            }
+            return Ok(Reply::new(&r, html_text));
+        }
+        let explicit = html.filter(|p| !p.as_os_str().is_empty());
+        let target = crate::html::resolve_path(&ctx.db, explicit, "report.html");
+        let abs = crate::html::write_and_maybe_open(&target, &html_text, open)?;
+        let mut data = serde_json::to_value(&r).unwrap_or_else(|_| json!({}));
+        data["html_path"] = json!(abs.display().to_string());
+        let st = Style::stdout();
+        let human = format!(
+            "{} 已生成 HTML 简报  {}",
+            st.mark(Mark::Verified),
+            st.dim(&abs.display().to_string())
+        );
+        return Ok(Reply::new(&data, human));
+    }
     let human = crate::report::render(&r, &Style::stdout());
     let next = crate::report::next_steps(&r);
     Ok(Reply::new(&r, human).with_next(next))

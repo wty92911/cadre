@@ -3,6 +3,7 @@
 mod cli;
 mod ctx;
 mod git;
+mod html;
 mod mcp;
 mod ops;
 mod output;
@@ -191,7 +192,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
                 },
             ),
         },
-        Cmd::Status(a) => status(ctx, a.all),
+        Cmd::Status(a) => status(ctx, a.all, a.html, a.open),
         Cmd::Commit { action } => match action {
             CommitCmd::New(a) => commit_new(
                 ctx,
@@ -264,7 +265,7 @@ fn dispatch(ctx: &Ctx, cmd: Cmd) -> CliResult<Reply> {
         ),
         Cmd::Approve(a) => effect_resolve(ctx, &a.effect, true, a.note),
         Cmd::Reject(a) => effect_resolve(ctx, &a.effect, false, a.reason),
-        Cmd::Report(a) => report(ctx, &a.since, a.until.as_deref()),
+        Cmd::Report(a) => report(ctx, &a.since, a.until.as_deref(), a.html, a.open),
         Cmd::Tick => tick(ctx),
         Cmd::Verify => verify(ctx),
         Cmd::Run { .. } | Cmd::Evidence(_) | Cmd::Serve(_) | Cmd::Mcp => {

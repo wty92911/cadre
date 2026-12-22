@@ -1734,7 +1734,8 @@ fn report_is_byte_identical_for_the_same_window_and_json_is_the_same_projection(
     let b = env.exec(None, &env.repo, &args);
     assert_eq!(a.code, 0, "{}", a.stderr);
     assert_eq!(a.stdout, b.stdout);
-    assert!(a.stdout.starts_with("进展："), "{}", a.stdout);
+    assert!(a.stdout.starts_with("cadre  简报"), "{}", a.stdout);
+    assert!(a.stdout.contains("进展："), "{}", a.stdout);
     assert!(a.stdout.contains("token 和美元成本拿不到"), "{}", a.stdout);
     let j1 = env.p(&args);
     let j2 = env.p(&args);
@@ -1796,4 +1797,56 @@ fn checkpoint_artifact_without_remote_does_not_suggest_git_push() {
             .any(|n| n.as_str().unwrap_or("").contains("git push origin")),
         "local-only repo should not suggest git push origin: {notices:?}"
     );
+}
+
+#[test]
+fn status_and_report_render_self_contained_html() {
+    let env = Env::new();
+    let (_, c) = env.goal_and_commitment(&["true"]);
+    let token = env.join(&c);
+    let r = env.s(&token, &["run", "--", "true"]).json()["data"]["receipt"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = env.s(&token, &["claim", "--commitment", &c, "--receipt", &r]);
+
+    let status_file = env._dir.path().join("out-status.html");
+    let out = env.exec(
+        None,
+        &env.repo,
+        &["status", "--html", status_file.to_str().unwrap()],
+    );
+    assert_eq!(out.code, 0, "stderr={}", out.stderr);
+    let status_html = std::fs::read_to_string(&status_file).unwrap();
+    assert!(status_html.starts_with("<!doctype html>"));
+    assert!(status_html.contains("cadre status"));
+    assert!(status_html.contains(&c));
+
+    // `--html -` 直接输出到 stdout
+    let stdout_html = env.exec(None, &env.repo, &["status", "--html", "-"]);
+    assert_eq!(stdout_html.code, 0, "stderr={}", stdout_html.stderr);
+    assert_eq!(stdout_html.stdout.trim(), status_html.trim());
+
+    let report_file = env._dir.path().join("out-report.html");
+    let rout = env.exec(
+        None,
+        &env.repo,
+        &[
+            "report",
+            "--since",
+            "2000-01-01",
+            "--until",
+            "2100-01-01",
+            "--html",
+            report_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(rout.code, 0, "stderr={}", rout.stderr);
+    let report_html = std::fs::read_to_string(&report_file).unwrap();
+    assert!(report_html.contains("cadre report"));
+    assert!(report_html.contains("完成项与凭证"));
+
+    // `--html -` 不能与 `--open` 同用
+    let bad = env.p(&["status", "--html", "-", "--open"]);
+    assert_error(&bad, "INVALID_INPUT");
 }

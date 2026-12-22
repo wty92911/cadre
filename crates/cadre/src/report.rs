@@ -642,7 +642,7 @@ fn more(h: &mut String, st: &Style, total: usize, cmd: &str) {
     }
 }
 
-/// 人看的简报（Markdown）。顶部三行是结论，其余按待拍板、完成项、被拒、打转与抢救、花费明细排。
+/// 人看的简报。顶部是品牌头、时间窗和三行结论，其余按待拍板、完成项、被拒、打转与抢救、花费明细排。
 pub fn render(r: &Report, st: &Style) -> String {
     let mut h = String::new();
     let window = format!("{} 至 {}", r.window.since_iso, r.window.until_iso);
@@ -650,6 +650,11 @@ pub fn render(r: &Report, st: &Style) -> String {
         let _ = writeln!(h, "{window} 之间账本里没有事件，也没有等你拍板的事。");
         return h;
     }
+    let header = st
+        .row(0, "cadre", "简报", &window)
+        .replacen("cadre", &st.brand("cadre"), 1);
+    let _ = writeln!(h, "{header}");
+    let _ = writeln!(h, "{}", st.rule());
     let _ = writeln!(h, "{}", r.headline.progress);
     let _ = writeln!(h, "{}", r.headline.spend);
     if r.pending.is_empty() {
@@ -657,7 +662,6 @@ pub fn render(r: &Report, st: &Style) -> String {
     } else {
         let _ = writeln!(h, "{}", st.attention(&r.headline.asks));
     }
-    let _ = writeln!(h, "{}", st.dim(&format!("简报 · {window}")));
 
     let until = r.window.until;
     let json_cmd = format!(
@@ -666,7 +670,7 @@ pub fn render(r: &Report, st: &Style) -> String {
     );
     let max_w = st.width;
     if !r.pending.is_empty() {
-        let _ = writeln!(h, "\n## 待拍板\n");
+        let _ = writeln!(h, "\n{}\n", st.section("待拍板"));
         let idw = crate::style::max_width(r.pending.iter().map(|p| p.effect.as_str()));
         for p in r.pending.iter().take(LIST_CAP) {
             let right = format!("{} · 等了 {}", p.scope, before(p.asked_at, until));
@@ -680,14 +684,14 @@ pub fn render(r: &Report, st: &Style) -> String {
                 format!("推荐：{}", p.recommendation),
                 format!("选错的代价：{}", p.cost_if_wrong),
             ] {
-                let _ = writeln!(h, "  {}", crate::style::truncate(&line, max_w - 2));
+                let _ = writeln!(h, "  {}", st.dim(&crate::style::truncate(&line, max_w - 2)));
             }
         }
         more(&mut h, st, r.pending.len(), &json_cmd);
     }
 
     if !r.approved.is_empty() {
-        let _ = writeln!(h, "\n## 已批准待执行\n");
+        let _ = writeln!(h, "\n{}\n", st.section("已批准待执行"));
         let idw = crate::style::max_width(r.approved.iter().map(|a| a.effect.as_str()));
         for a in r.approved.iter().take(LIST_CAP) {
             let what = format!("{}（{}）", a.kind, a.target.as_deref().unwrap_or("无目标"));
@@ -702,7 +706,7 @@ pub fn render(r: &Report, st: &Style) -> String {
     }
 
     if !r.verified.is_empty() {
-        let _ = writeln!(h, "\n## 完成项与凭证\n");
+        let _ = writeln!(h, "\n{}\n", st.section("完成项与凭证"));
         let idw = crate::style::max_width(r.verified.iter().map(|v| v.commitment.as_str()));
         for v in r.verified.iter().take(LIST_CAP) {
             let mut right = vec![v.claim.clone()];
@@ -729,7 +733,7 @@ pub fn render(r: &Report, st: &Style) -> String {
     }
 
     if !r.rejected.is_empty() {
-        let _ = writeln!(h, "\n## 被拒的声明\n");
+        let _ = writeln!(h, "\n{}\n", st.section("被拒的声明"));
         let idw = crate::style::max_width(r.rejected.iter().map(|x| x.commitment.as_str()));
         for x in r.rejected.iter().take(LIST_CAP) {
             let mut right = vec![x.claim.clone()];
@@ -764,7 +768,7 @@ pub fn render(r: &Report, st: &Style) -> String {
     }
 
     if !r.loops.is_empty() || !r.salvages.is_empty() {
-        let _ = writeln!(h, "\n## 打转与抢救\n");
+        let _ = writeln!(h, "\n{}\n", st.section("打转与抢救"));
         let idw = crate::style::max_width(
             r.loops
                 .iter()
@@ -792,7 +796,7 @@ pub fn render(r: &Report, st: &Style) -> String {
     }
 
     if !r.unrouted.is_empty() {
-        let _ = writeln!(h, "\n## 未路由\n");
+        let _ = writeln!(h, "\n{}\n", st.section("未路由"));
         let idw = crate::style::max_width(r.unrouted.iter().map(|u| u.event_id.as_str()));
         for u in r.unrouted.iter().take(LIST_CAP) {
             let right = format!("{} · {}前", u.source, before(u.at, until));
@@ -819,7 +823,7 @@ pub fn render(r: &Report, st: &Style) -> String {
 
     // 一个会话都没有用量记录时，第二行已经说了拿不到，不再逐个列。
     if r.spend.with_usage > 0 {
-        let _ = writeln!(h, "\n## 花费明细\n");
+        let _ = writeln!(h, "\n{}\n", st.section("花费明细"));
         let w = crate::style::max_width(r.spend.per_session.iter().map(|x| x.session.as_str()));
         for x in r.spend.per_session.iter().take(LIST_CAP) {
             let used = match (&x.usage, x.cost_cents) {
@@ -1213,7 +1217,7 @@ mod tests {
         assert_eq!(r.unrouted[0].event_id, "gh-event:1");
         assert_eq!(r.unrouted[0].candidates, vec!["C-1", "C-2"]);
         let out = render(&r, &Style::plain(120));
-        assert!(out.contains("## 未路由"), "{out}");
+        assert!(out.contains("未路由 ─"), "{out}");
         assert!(out.contains("gh-event:1"), "{out}");
         assert!(out.contains("候选 C-1、C-2"), "{out}");
         assert!(!out.contains("old"), "{out}");
@@ -1261,10 +1265,10 @@ mod tests {
         assert_eq!(r.approved[0].approved_at, 3_500);
         assert_eq!(r.headline.asks, "要你做：1 件事等你拍板");
         let out = render(&r, &Style::plain(80));
-        assert!(out.contains("## 已批准待执行"), "{out}");
+        assert!(out.contains("已批准待执行 ─"), "{out}");
         assert!(out.contains("● E-3"), "{out}");
         assert!(!out.contains("E-4"), "{out}");
-        assert!(out.find("## 待拍板") < out.find("## 已批准待执行"), "{out}");
+        assert!(out.find("待拍板 ─") < out.find("已批准待执行 ─"), "{out}");
 
         // 终点在批准之前：E-3、E-4 都还在待拍板。
         let r = build(
@@ -1363,7 +1367,7 @@ mod tests {
         assert!(r.headline.spend.contains("拿不到"));
         let out = render(&r, &Style::plain(80));
         assert!(out.contains("token 和美元成本拿不到"));
-        assert!(!out.contains("## 花费明细"), "都拿不到时不逐个列：{out}");
+        assert!(!out.contains("花费明细 ─"), "都拿不到时不逐个列：{out}");
     }
 
     #[test]
@@ -1389,16 +1393,18 @@ mod tests {
         let a = render(&build(&ledger(), w, iso), &Style::plain(80));
         let b = render(&build(&ledger(), w, iso), &Style::plain(80));
         assert_eq!(a, b);
-        let top: Vec<&str> = a.lines().take(3).collect();
-        assert!(top[0].starts_with("进展："));
-        assert!(top[1].starts_with("花费："));
-        assert!(top[2].starts_with("! 要你做："));
+        let lines: Vec<&str> = a.lines().collect();
+        assert!(lines[0].starts_with("cadre"), "{a}");
+        assert!(lines[1].starts_with("───"), "{a}");
+        assert!(lines[2].starts_with("进展："), "{a}");
+        assert!(lines[3].starts_with("花费："), "{a}");
+        assert!(lines[4].starts_with("! 要你做："), "{a}");
         let order = [
-            "## 待拍板",
-            "## 完成项与凭证",
-            "## 被拒的声明",
-            "## 打转与抢救",
-            "## 花费明细",
+            "待拍板 ─",
+            "完成项与凭证 ─",
+            "被拒的声明 ─",
+            "打转与抢救 ─",
+            "花费明细 ─",
         ];
         let pos: Vec<usize> = order.iter().map(|s| a.find(s).expect(s)).collect();
         assert!(pos.windows(2).all(|p| p[0] < p[1]), "{a}");

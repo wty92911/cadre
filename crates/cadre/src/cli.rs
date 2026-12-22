@@ -101,10 +101,29 @@ pub struct ReportArgs {
     /// 时间窗终点（UTC 时间，不含）；缺省为现在
     #[arg(long)]
     pub until: Option<String>,
+    /// 输出自包含单文件 HTML（不给路径则写到账本旁 views/report.html；给 - 输出到 stdout）
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "文件")]
+    pub html: Option<PathBuf>,
+    /// 生成单文件 HTML 并用默认浏览器打开
+    #[arg(long)]
+    pub open: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct StatusArgs {
+    /// 连已关闭的目标一起显示
+    #[arg(long)]
+    pub all: bool,
+    /// 输出自包含单文件 HTML（不给路径则写到账本旁 views/status.html；给 - 输出到 stdout）
+    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "文件")]
+    pub html: Option<PathBuf>,
+    /// 生成单文件 HTML 并用默认浏览器打开
+    #[arg(long)]
+    pub open: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct GoalListArgs {
     /// 连已关闭的目标一起显示
     #[arg(long)]
     pub all: bool,
@@ -115,7 +134,7 @@ pub enum GoalCmd {
     /// 新建目标
     New(GoalNewArgs),
     /// 列出目标与承诺（默认隐藏已关闭的目标）
-    List(StatusArgs),
+    List(GoalListArgs),
     /// 关闭目标（Principal）；有会话持有租约或有未完结承诺时默认拒绝
     Close(GoalCloseArgs),
 }

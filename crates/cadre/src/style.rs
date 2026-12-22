@@ -125,6 +125,11 @@ impl Style {
         self.paint(&format!("1;{INDIGO}"), s)
     }
 
+    /// 粗体强调（用于目标标题、小节标题）。
+    pub fn bold(&self, s: &str) -> String {
+        self.paint("1", s)
+    }
+
     /// 当前焦点（正在看的那个对象的 ID），主色。
     pub fn focus(&self, s: &str) -> String {
         self.paint(INDIGO, s)
@@ -133,6 +138,41 @@ impl Style {
     /// 次要信息：暗色。
     pub fn dim(&self, s: &str) -> String {
         self.paint(DIM, s)
+    }
+
+    /// 细横线分隔，填满终端宽度。
+    pub fn rule(&self) -> String {
+        self.dim(&"─".repeat(self.width))
+    }
+
+    /// 小节标题：粗体标题 + 右侧暗色细线延伸。
+    pub fn section(&self, title: &str) -> String {
+        let tw = width(title);
+        let fill = self.width.saturating_sub(tw + 1);
+        if fill == 0 {
+            self.bold(title)
+        } else {
+            format!("{} {}", self.bold(title), self.dim(&"─".repeat(fill)))
+        }
+    }
+
+    /// 紧凑进度条：`━━── 2/4`（全满用绿，部分用靛，剩余暗色）。
+    pub fn progress(&self, done: usize, total: usize, slots: usize) -> String {
+        if total == 0 || slots == 0 {
+            return String::new();
+        }
+        let filled = ((done * slots) + (total / 2)) / total;
+        let filled = filled.min(slots);
+        let rest = slots - filled;
+        let bar_done = if filled == 0 {
+            String::new()
+        } else if done >= total {
+            self.paint(GREEN, &"━".repeat(filled))
+        } else {
+            self.paint(INDIGO, &"━".repeat(filled))
+        };
+        let bar_rest = self.dim(&"─".repeat(rest));
+        format!("{bar_done}{bar_rest} {done}/{total}")
     }
 
     /// 上了语义色的记号。`○ ● · →` 不带语义色。

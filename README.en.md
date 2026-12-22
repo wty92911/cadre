@@ -48,23 +48,34 @@ When running multiple coding agents concurrently, two failure modes show up fast
 ```text
 $ cadre status
 cadre  1 goal · 1 active · 1 open · 2 verified · 1 session running
+────────────────────────────────────────────────────────────────────────────────
 
-G-1  Refactor single-store operations system                               open
+G-1  Refactor single-store operations system                 ━━━─── 2/4 · open
   ✓ C-1  Backend catalog and ledger APIs                         verified · 8m ago
   ✓ C-2  Frontend work-order and intake UI                       verified · 4m ago
   ● C-3  Incremental legacy data import                S-5 · epoch 1 · 16m left
          Next: add idempotent re-import test and run make verify
   ○ C-4  End-to-end independent QA suite                                      open
 
+────────────────────────────────────────────────────────────────────────────────
 ! E-1 awaiting approval: C-1 requests git.merge (change/12 · sha a1b2c3d · base main) · cadre show E-1
 → cadre show C-3  # inspect progress
 ```
 
 ```text
 $ cadre report --since 7d
-Progress: 2 commitments verified, 0 claims rejected
+cadre  report                       2026-12-15T00:00:00Z to 2026-12-22T00:00:00Z
+────────────────────────────────────────────────────────────────────────────────
+Progress: 2 commitments verified
 Spend: 4 sessions; $1.84; 96k input, 12k output tokens
-! Action needed: 1 pending approval (E-1 · git.merge · approve: cadre approve E-1)
+! Action needed: 1 pending approval
+```
+
+For a richer visual dashboard or shareable report, pass `--open` (or `--html [file]`) to generate a self-contained single-file HTML view with dark/light theme support, spend bars, and one-click command copy (no server required):
+
+```sh
+cadre status --open
+cadre report --since 7d --open
 ```
 
 ## How It Works
