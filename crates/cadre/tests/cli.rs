@@ -468,7 +468,25 @@ fn join_checkpoint_run_claim_end_to_end() {
     assert!(md.contains("Cadre 组织协议"), "{md}");
     assert_eq!(b["data"]["hash"].as_str().unwrap().len(), 64);
 
-    // checkpoint：没推送的 branch@sha 只提示，不拒绝
+    // checkpoint：配置了远端但没推送的 branch@sha 只提示，不拒绝
+    let bare = env._dir.path().join("origin.git");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "--bare", bare.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["remote", "add", "origin", bare.to_str().unwrap()])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
     let artifact = format!("cadre/G-1/C-1@{}", env.head());
     let cp = env.s(
         &token,
@@ -1740,4 +1758,42 @@ fn json_output_has_no_color_even_when_forced() {
         .output()
         .unwrap();
     assert!(!String::from_utf8_lossy(&o.stdout).contains('\x1b'));
+}
+
+#[test]
+fn checkpoint_artifact_without_remote_does_not_suggest_git_push() {
+    let env = Env::new();
+    let (_, c) = env.goal_and_commitment(&["true"]);
+    let token = env.join(&c);
+    let sha = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let artifact = format!("main@{}", sha.trim());
+    let out = env.s(
+        &token,
+        &[
+            "checkpoint",
+            "--situation",
+            "local commit ready",
+            "--next",
+            "run verify",
+            "--artifact",
+            &artifact,
+        ],
+    );
+    let v = out.json();
+    assert_eq!(v["ok"], Value::Bool(true));
+    let notices = v["notices"].as_array().unwrap();
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("git push origin")),
+        "local-only repo should not suggest git push origin: {notices:?}"
+    );
 }

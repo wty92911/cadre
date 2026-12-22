@@ -1022,13 +1022,26 @@ pub fn brief(ctx: &Ctx, i: BriefIn) -> CliResult<Reply> {
 }
 
 /// 检查点里的 `branch@sha` 是否已在远端；没推送就提示（不拒绝）。
+/// 仓库未配置任何远端时，只校验本地提交是否存在，不误导执行 `git push origin`。
 fn push_notices(artifacts: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    let has_remote = git::git(&["remote"])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     for a in artifacts {
         let Some((branch, sha)) = a.rsplit_once('@') else {
             continue;
         };
         if branch.is_empty() || sha.len() < 7 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !has_remote {
+            let spec = format!("{sha}^{{commit}}");
+            if let Err(e) = git::git(&["rev-parse", "--verify", "--quiet", &spec]) {
+                out.push(format!(
+                    "无法在本地仓库找到产物 {a}（{e}）。在仓库目录里运行，并确认 sha 存在"
+                ));
+            }
             continue;
         }
         match git::git(&["branch", "-r", "--contains", sha]) {
