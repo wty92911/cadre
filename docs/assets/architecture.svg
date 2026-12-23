@@ -1,52 +1,32 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 446" width="960" height="446" role="img" aria-labelledby="arch-zh-title arch-zh-desc">
-  <title id="arch-zh-title">Cadre 架构与工作流</title>
-  <desc id="arch-zh-desc">负责人定义目标并审批关键操作；Chief 或 Steward 在目标层拆解承诺；Cadre 确定性内核通过 SQLite 账本、交接包、凭证闸门与审批队列协调多个在独立工作区并行工作的 Operator，并接入仓库统一检查命令。</desc>
+  <title id="arch-zh-title">Cadre Git 原生架构与对账闭环</title>
+  <desc id="arch-zh-desc">Team Lead 通过 cadre plan 扫描仓库热点并拆分业务切片写入 .cadre/work；通过 cadre brief 产出任务书交给 T3 Code、Orca 等 ADE 并发派工；子 Agent 在独立 worktree 执行仓库检查并运行 cadre done 绑定代码树指纹；cadre status 实时对比计划与 Git 改动暴露越界与需重验。</desc>
   <defs>
     <style>
       :root {
-        --canvas-bg: #F8FAFC;
-        --canvas-stroke: #CBD5E1;
-        --card-bg: #FFFFFF;
-        --card-stroke: #CBD5E1;
-        --kernel-bg: #F1F5F9;
-        --accent: #3D5A80;
-        --text-main: #0F172A;
-        --text-muted: #475569;
-        --text-mono: #1E293B;
-        --note-bg: #FEF2F2;
-        --note-stroke: #FECACA;
-        --note-text: #991B1B;
-        --warn: #B87314;
-        --muted-line: #64748B;
+        --canvas-bg: #F8FAFC; --canvas-stroke: #CBD5E1;
+        --card-bg: #FFFFFF; --card-stroke: #CBD5E1;
+        --kernel-bg: #F1F5F9; --accent: #3D5A80;
+        --text-main: #0F172A; --text-muted: #475569; --text-mono: #1E293B;
+        --warn: #B87314; --muted-line: #64748B;
       }
       @media (prefers-color-scheme: dark) {
         :root {
-          --canvas-bg: #0F172A;
-          --canvas-stroke: #334155;
-          --card-bg: #1E293B;
-          --card-stroke: #475569;
-          --kernel-bg: #172536;
-          --accent: #7FA3C9;
-          --text-main: #F8FAFC;
-          --text-muted: #CBD5E1;
-          --text-mono: #E2E8F0;
-          --note-bg: #3B181C;
-          --note-stroke: #7F1D1D;
-          --note-text: #FCA5A5;
-          --warn: #F59E0B;
-          --muted-line: #94A3B8;
+          --canvas-bg: #0F172A; --canvas-stroke: #334155;
+          --card-bg: #1E293B; --card-stroke: #475569;
+          --kernel-bg: #172536; --accent: #7FA3C9;
+          --text-main: #F8FAFC; --text-muted: #CBD5E1; --text-mono: #E2E8F0;
+          --warn: #F59E0B; --muted-line: #94A3B8;
         }
       }
       .canvas { fill: var(--canvas-bg); stroke: var(--canvas-stroke); stroke-width: 1.5; }
       .card { fill: var(--card-bg); stroke: var(--card-stroke); stroke-width: 1.4; }
       .kernel { fill: var(--kernel-bg); stroke: var(--accent); stroke-width: 2; }
       .dashed { fill: var(--card-bg); stroke: var(--muted-line); stroke-width: 1.4; stroke-dasharray: 6 4; }
-      .note { fill: var(--note-bg); stroke: var(--note-stroke); stroke-width: 1; }
       .h1 { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 17px; font-weight: 700; fill: var(--text-main); }
       .h1-accent { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 18px; font-weight: 700; fill: var(--accent); }
       .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 14px; font-weight: 600; fill: var(--text-muted); }
       .body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 14px; fill: var(--text-main); }
-      .note-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 12.5px; font-weight: 600; fill: var(--note-text); }
       .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; fill: var(--text-mono); }
       .edge { fill: none; stroke: var(--accent); stroke-width: 1.8; }
       .edge-warn { fill: none; stroke: var(--warn); stroke-width: 1.8; }
@@ -54,74 +34,67 @@
       .label-text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", sans-serif; font-size: 13px; font-weight: 600; fill: var(--text-main); }
       .warn-mark { fill: var(--warn); font-weight: 800; }
     </style>
-    <marker id="arr-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arr-a" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
     </marker>
-    <marker id="arr-warn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arr-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--warn)"/>
     </marker>
-    <marker id="arr-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arr-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--muted-line)"/>
     </marker>
   </defs>
 
   <rect x="8" y="8" width="944" height="430" rx="14" class="canvas"/>
 
-  <!-- Top: Principal -->
-  <rect x="290" y="24" width="380" height="64" rx="10" class="card"/>
-  <text x="480" y="50" text-anchor="middle" class="h1">Principal · 负责人</text>
-  <text x="480" y="74" text-anchor="middle" class="sub">定义目标 · 查看进度简报 · 审批关键操作</text>
+  <!-- Top: Team Lead -->
+  <rect x="280" y="24" width="400" height="64" rx="10" class="card"/>
+  <text x="480" y="50" text-anchor="middle" class="h1">Team Lead（人）</text>
+  <text x="480" y="74" text-anchor="middle" class="sub">定业务切片边界 · 看实时偏差雷达 · 拍板集成与复核</text>
 
-  <!-- Row 2 Left: Chief / Steward -->
+  <!-- Row 2 Left: .cadre/ Git-Native Plan -->
   <rect x="34" y="138" width="256" height="190" rx="10" class="card"/>
-  <text x="52" y="168" class="h1">Chief / Steward</text>
-  <text x="52" y="191" class="sub">目标层统筹</text>
-  <text x="52" y="222" class="body">• 拆解承诺与验收命令</text>
-  <text x="52" y="246" class="body">• 协调依赖与并行进度</text>
-  <rect x="50" y="268" width="224" height="42" rx="6" class="note"/>
-  <text x="60" y="286" class="note-text">✕ Chief 不可认领单个承诺</text>
-  <text x="60" y="303" class="note-text">  或代交完成声明</text>
+  <text x="52" y="168" class="h1">.cadre/ 仓内计划</text>
+  <text x="52" y="191" class="sub">随 Git 提交 · 零 SQLite</text>
+  <text x="52" y="222" class="body">• plan.md：writes / risk / verify</text>
+  <text x="52" y="246" class="body">• slices/&lt;id&gt;.md：一文件一写者</text>
+  <text x="52" y="270" class="body">• 不存状态字段，并行合并零冲突</text>
+  <text x="52" y="306" class="mono">plan --scan / --check · brief</text>
 
-  <!-- Row 2 Center: Cadre Kernel -->
+  <!-- Row 2 Center: Cadre Reconciler -->
   <rect x="326" y="138" width="308" height="190" rx="10" class="kernel"/>
-  <text x="346" y="168" class="h1-accent">Cadre Kernel</text>
-  <text x="346" y="191" class="sub">确定性内核 · 零 LLM · SQLite 账本</text>
-  <text x="346" y="222" class="body">• Ledger：只追加事件与哈希链</text>
-  <text x="346" y="246" class="body">• Brief：确定性编译交接包</text>
-  <text x="346" y="270" class="body">• Gate：核验干净提交 SHA 与凭证</text>
-  <text x="346" y="294" class="body">• Approval：审批队列与策略判定</text>
+  <text x="346" y="168" class="h1-accent">Cadre 对账引擎</text>
+  <text x="346" y="191" class="sub">纯 Rust 单二进制 · 零 LLM · 不切分支</text>
+  <text x="346" y="222" class="body">• 任务书：确定性编译边界与禁区</text>
+  <text x="346" y="246" class="body">• 证据指纹：去 .cadre/ 的代码树哈希</text>
+  <text x="346" y="270" class="body">• 实时雷达：扫分支与本机 worktree</text>
+  <text x="346" y="294" class="body">• 偏差预警：越界修改 / 重叠 / 需重验</text>
 
-  <!-- Row 2 Right: Operators -->
+  <!-- Row 2 Right: ADE & Parallel Agents -->
   <rect x="670" y="138" width="256" height="190" rx="10" class="card"/>
-  <text x="688" y="168" class="h1">Operator × N</text>
-  <text x="688" y="191" class="sub">独立工作区并行执行</text>
-  <text x="688" y="222" class="body">• 独立 Git worktree 与分支</text>
-  <text x="688" y="246" class="body">• 接入现有宿主或由 serve 调度</text>
-  <text x="688" y="270" class="body">• 执行验收并提交完成声明</text>
-  <text x="688" y="306" class="mono">brief → checkpoint → run → claim</text>
+  <text x="688" y="168" class="h1">ADE 并发 Agent</text>
+  <text x="688" y="191" class="sub">T3 Code / Orca / Cursor 等</text>
+  <text x="688" y="222" class="body">• 宿主负责拉起与多 worktree 并发</text>
+  <text x="688" y="246" class="body">• 按 brief 任务书在独立分支交付</text>
+  <text x="688" y="270" class="body">• 收尾只需 1 条命令产出证据</text>
+  <text x="688" y="306" class="mono">cadre done &lt;slice&gt;</text>
 
   <!-- Row 3 Bottom: Repository Checks -->
   <rect x="34" y="366" width="892" height="54" rx="10" class="dashed"/>
-  <text x="54" y="399" class="h1">仓库检查</text>
-  <text x="150" y="399" class="sub">Makefile / justfile / cantus verify · 维护项目测试与静态门禁，通过 --check 接入</text>
+  <text x="54" y="399" class="h1">仓库检查层</text>
+  <text x="166" y="399" class="sub">Makefile / justfile / cantus verify · 维护项目测试、架构契约与静态门禁</text>
 
-  <!-- Arrows in dedicated whitespace corridors -->
-  <!-- Principal -> Chief/Steward -->
-  <path d="M 350 88 L 350 112 L 162 112 L 162 134" class="edge" marker-end="url(#arr-accent)"/>
-  <text x="256" y="105" text-anchor="middle" class="label-text">定义目标 Goal</text>
+  <!-- Arrows -->
+  <path d="M 350 88 L 350 112 L 162 112 L 162 134" class="edge" marker-end="url(#arr-a)"/>
+  <text x="256" y="105" text-anchor="middle" class="label-text">写分工计划</text>
 
-  <!-- Kernel -> Principal -->
-  <path d="M 480 138 L 480 92" class="edge-warn" marker-end="url(#arr-warn)"/>
-  <text x="494" y="118" class="label-text"><tspan class="warn-mark">!</tspan> 审批与异常</text>
+  <path d="M 480 138 L 480 92" class="edge-warn" marker-end="url(#arr-w)"/>
+  <text x="494" y="118" class="label-text"><tspan class="warn-mark">!</tspan> 越界、重叠与待集成雷达</text>
 
-  <!-- Chief -> Kernel -->
-  <path d="M 290 233 L 322 233" class="edge" marker-end="url(#arr-accent)"/>
+  <path d="M 290 233 L 322 233" class="edge" marker-end="url(#arr-a)"/>
+  <path d="M 634 212 L 666 212" class="edge" marker-end="url(#arr-a)"/>
+  <path d="M 670 256 L 638 256" class="edge" marker-end="url(#arr-a)"/>
 
-  <!-- Kernel <-> Operator -->
-  <path d="M 634 212 L 666 212" class="edge" marker-end="url(#arr-accent)"/>
-  <path d="M 670 256 L 638 256" class="edge" marker-end="url(#arr-accent)"/>
-
-  <!-- Operator -> Repository Checks -->
-  <path d="M 798 328 L 798 362" class="edge-muted" marker-end="url(#arr-muted)"/>
-  <text x="786" y="351" text-anchor="end" class="mono">cadre run -- 'make verify'</text>
+  <path d="M 798 328 L 798 362" class="edge-muted" marker-end="url(#arr-m)"/>
+  <text x="786" y="351" text-anchor="end" class="mono">verify = "cantus verify"</text>
 </svg>

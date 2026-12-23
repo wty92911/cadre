@@ -1,27 +1,20 @@
-[workspace]
-resolver = "3"
-members = ["crates/*"]
-
-[workspace.package]
-version = "0.0.1"
+[package]
+name = "cadre"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/wty92911/cadre"
+description = "Git-native multi-agent coordination, task briefs, and plan-vs-reality reconciliation CLI"
 
-[workspace.dependencies]
-cadre-types = { path = "crates/cadre-types" }
-cadre-kernel = { path = "crates/cadre-kernel" }
-cadre-packet = { path = "crates/cadre-packet" }
-cadre-plugin = { path = "crates/cadre-plugin" }
-cadre-runner = { path = "crates/cadre-runner" }
-serde = { version = "1", features = ["derive"] }
-# float_roundtrip：浮点数解析后再序列化必须逐字节一致，否则哈希链校验会误报（审计 2026-12-17 第 2 项）。
-serde_json = { version = "1", features = ["float_roundtrip"] }
-thiserror = "2"
+[dependencies]
 anyhow = "1"
-rusqlite = { version = "0.37", features = ["bundled"] }
 blake3 = "1"
-ulid = "1"
-clap = { version = "4", features = ["derive", "env"] }
-tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+terminal_size = "0.4"
 toml = "0.9"
+unicode-width = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -4,9 +4,9 @@
 
 # cadre
 
-**A deterministic runtime for coordinating coding agents**
+**Git-native multi-agent planning, dispatch briefs, and plan-vs-reality reconciliation**
 
-Turn parallel coding agents from opaque background chat threads into a visible, resumable delivery team—with commit-bound verification and explicit approvals.
+Let any local or cloud agent clone a repo and pick up cleanly; give the Team Lead a live radar showing how actual Git changes compare against planned slice boundaries.
 
 <p>
   <a href="README.md">简体中文</a> ·
@@ -22,73 +22,60 @@ Turn parallel coding agents from opaque background chat threads into a visible, 
   <a href="#what-you-get">What You Get</a> ·
   <a href="#how-it-works">How It Works</a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="#core-concepts">Core Concepts</a> ·
-  <a href="#status--documentation">Status &amp; Docs</a>
+  <a href="#five-commands-three-files">Commands &amp; Files</a> ·
+  <a href="#docs--roadmap">Docs</a>
 </p>
 
 </div>
 
 ---
 
-`cadre` is a single-binary Rust CLI with zero LLM calls. It uses a local append-only SQLite ledger to coordinate coding agents (Claude Code, Codex, Cursor, T3 Code, and others) without replacing your existing tools.
+`cadre` is a single-binary Rust CLI with zero LLM calls and zero SQLite databases. It does not launch agents or duplicate the orchestration built into modern ADEs (T3 Code, Orca, Cursor); instead, it stores **work plans, dispatch briefs, code-tree-bound verification proofs, and handoffs** as plain files inside `.cadre/`, moving with Git across machines and sessions.
 
 ## What You Get
 
-When running multiple coding agents concurrently, two failure modes show up fast: **agents drift and rework** (coordinators dive into low-level debugging, sessions lose context on handoff, work is marked done without clean checks), and **humans lose visibility** (scrolling through long chat threads without knowing real progress, cost, or risk).
+When running parallel agents in an ADE, two failure modes recur: **arbitrary task splits collide on hotspot files**, and **humans lose track of who drifted outside scope or modified code after tests ran**.
 
-`cadre` improves both sides at once:
-
-| Perspective | Concrete Outcome |
+| Perspective | Direct Outcome |
 |---|---|
-| **For Humans (Immediate Visibility)** | Skip chat archaeology. One `cadre status` shows every workstream and next step; one `cadre report` summarizes verified deliverables and spend; `!` surfaces only gated actions waiting on your approval. |
-| **For Agents (Reliable Parallel Delivery)** | `chief` is kernel-constrained to decompose and coordinate; `operator` sessions run in isolated Git worktrees, resume cleanly across restarts or model swaps via `brief`, and pass a deterministic receipt gate bound to clean Git commits. |
+| **Team Lead (Live Radar)** | One `cadre status` (or `--open` in a browser) inspects `main`, slice branches, and active local worktrees without switching branches—surfacing **out-of-scope edits, sibling overlaps, stale proofs, and unverified merges on `main`**. |
+| **Agents (Low Friction, Portable)** | `cadre plan --scan` reveals Git hotspots and co-change clusters before splitting; `cadre brief <slice>` compiles a ready-to-dispatch prompt; each agent runs just **one extra command** (`cadre done <slice>`); any new session or cloud agent resumes directly from Git. |
 
-**What you actually see day to day** (passing work stays quiet; only items needing attention carry `!`):
+**What `cadre status` shows you** (quiet by default; drift and risk surface at the top with `!`):
 
 ```text
 $ cadre status
-cadre  1 goal · 1 active · 1 open · 2 verified · 1 session running
-────────────────────────────────────────────────────────────────────────────────
+purchase-history  Purchase history lookup  3 slices · 1 integrated · 1 ready · 1 active
+────────────────────────────────────────────────────────────────────────────────────────
+! search-ui  modified out-of-scope file: src/server.rs (overlaps with import)
+  → revert the edit or adjust writes in plan.md
+! main  slices merged without a full main verification
+  → run `cadre done --main --work purchase-history`
 
-G-1  Refactor single-store operations system                 ━━━─── 2/4 · open
-  ✓ C-1  Backend catalog and ledger APIs                         verified · 8m ago
-  ✓ C-2  Frontend work-order and intake UI                       verified · 4m ago
-  ● C-3  Incremental legacy data import                S-5 · epoch 1 · 16m left
-         Next: add idempotent re-import test and run make verify
-  ○ C-4  End-to-end independent QA suite                                      open
+✓ import      Historical import & idempotency                                integrated
+◐ price-hint  Same-plate price hints               ready · local check · not reviewed
+● search-ui   Purchase filter UI                     active · 18m ago · needs import
 
-────────────────────────────────────────────────────────────────────────────────
-! E-1 awaiting approval: C-1 requests git.merge (change/12 · sha a1b2c3d · base main) · cadre show E-1
-→ cadre show C-3  # inspect progress
+→ cadre brief price-hint --work purchase-history  # compile dispatch brief
 ```
 
-```text
-$ cadre report --since 7d
-cadre  report                       2026-12-15T00:00:00Z to 2026-12-22T00:00:00Z
-────────────────────────────────────────────────────────────────────────────────
-Progress: 2 commitments verified
-Spend: 4 sessions; $1.84; 96k input, 12k output tokens
-! Action needed: 1 pending approval
-```
-
-For a richer visual dashboard or shareable report, pass `--open` (or `--html [file]`) to generate a self-contained single-file HTML view with dark/light theme support, spend bars, and one-click command copy (no server required):
+Pass `--open` (or `--html [file|-]`) for a self-contained single-file HTML view with an inline slice dependency & boundary graph:
 
 ```sh
 cadre status --open
-cadre report --since 7d --open
 ```
 
 ## How It Works
 
 <p align="center">
-  <img src="docs/assets/architecture.en.svg" alt="Cadre architecture: Principal defines goals and approves gated effects; Chief or Steward splits commitments; the deterministic kernel coordinates parallel Operators through the SQLite ledger, handoff briefs, receipt gate, and approval queue" width="100%" />
+  <img src="docs/assets/architecture.en.svg" alt="Cadre Git-native architecture: Team Lead writes .cadre/work/plan.md, cadre brief compiles briefs for parallel ADE agents, agents run cadre done for code-tree-hashed proof, and cadre status reconciles planned boundaries against live branches and worktrees" width="100%" />
 </p>
 
-1. **External Ledger & Deterministic Briefs**: All progress, decisions, and receipts live in a local hash-chained SQLite ledger. When a session ends or switches models, the next agent runs `cadre brief` to restore goal intent, active decisions, and the latest checkpoint.
-2. **Kernel-Executed Receipts & Completion Gate**: Verification commands run through `cadre run`, recording the clean working tree, Git commit SHA, and exit code. `cadre claim` marks a commitment `verified` only when every check is satisfied by a matching receipt.
-3. **Role Boundaries & Approval Queue**: `chief` coordinates goals and splits commitments, while the kernel rejects `chief` attempts to join individual commitments or submit completion claims (`steward` may claim unheld commitments under its goal). Plugin-mediated side effects such as `git.merge` wait in the approval queue for `cadre approve` / `reject`.
+1. **Split by Real Conflict Surface, Not Role-Play**: `cadre plan --scan` mines recent Git hotspots and co-change pairs (plus `cantus.toml` modules if present). Every slice declares **what paths it writes (`writes`), its primary failure risk (`risk`), how to verify (`verify`), and dependencies (`needs`)**; `cadre plan --check` statically rejects parallel path overlaps and dependency cycles.
+2. **No Status Fields in `.cadre/`, Zero Parallel Merge Conflicts**: One file, one writer—the Lead edits `plan.md`, and each agent creates only `slices/<slice>.md` and `slices/<slice>.evidence.json` on its own branch. Slice states (`not_started`, `active`, `ready`, `needs_reverify`, `integrated`) are derived live from Git and worktrees, eliminating stale trackers and merge conflicts.
+3. **Proofs Bound to Code-Tree Hash (Excluding `.cadre/`)**: `cadre done` runs `verify` on a clean business working tree and hashes the Git tree without `.cadre/`. Updating handoff notes never invalidates proof; changing a single byte of code immediately marks the slice `needs_reverify`; edits to test or verification paths (`verify_paths`) are flagged explicitly.
 
-> **Design Foundations**: Informed by modern management (Mission Command, Grove's Managerial Leverage, One-Way / Two-Way Doors, Separation of Duties, Management by Exception), systems engineering (Blackboard Architecture, checklist gates), and multi-agent case studies. See [Management Inspirations](docs/rationale/management.md) and [Case Reviews](docs/cases/README.md).
+> **Clear Toolchain Boundaries**: Your ADE (T3 Code, Orca, Cursor) handles agent execution and worktrees; your repository (`Makefile`, `justfile`, or [`cantus`](https://github.com/wty92911/cantus)) owns long-lived contracts and test suites; `cadre` owns **per-goal slice boundaries, portable handoffs, and plan-vs-reality reconciliation**. See [Management Inspirations](docs/rationale/management.md) and [Case Reviews](docs/cases/README.md).
 
 ## Quick Start
 
@@ -98,91 +85,51 @@ Requires **Rust stable**:
 cargo install --git https://github.com/wty92911/cadre cadre
 ```
 
-### Mode 1: Attach Existing Agent Sessions (Claude Code / Codex / Cursor / T3 Code)
+### Right-Sized Ceremony
 
-Run each role in its own terminal or agent session (`cadre join` also prints a `cadre mcp` stdio config snippet for MCP-capable hosts):
-
-```sh
-# 1. Principal: initialize ledger and define the goal
-cadre init
-cadre goal new --project . \
-  --title "Refactor single-store operations system" \
-  --intent "Complete catalog, intake, work orders, billing, and stocktake with incremental legacy import"
-```
+- **Single-agent quick fix**: skip `cadre` altogether.
+- **Parallel slices (hours) or multi-day / cross-machine work**:
 
 ```sh
-# 2. Coordinator (Chief): split parallel commitments at the goal level
-cadre join --seat chief --scope G-1
-# Export CADRE_SESSION_TOKEN and CADRE_DB printed above
+# 1. Lead: scan hotspots, initialize plan, edit slices, validate boundaries
+cadre plan --scan
+cadre plan --init purchase-history --title "Purchase history lookup" --verify "make verify"
+cadre plan --check purchase-history
+git add .cadre && git commit -m "cadre: add purchase-history plan"
 
-cadre brief
-cadre commit new --goal G-1 --title "Backend catalog and ledger APIs" --check "make verify"
-cadre commit new --goal G-1 --title "Frontend work-order and intake UI" --check "make verify"
-cadre commit new --goal G-1 --title "Incremental legacy data import" --check "make verify"
+# 2. Lead: compile briefs and dispatch to parallel subagents in T3 Code / Orca
+cadre brief import --work purchase-history
+cadre brief search-ui --work purchase-history
+
+# 3. Subagent (on its isolated worktree / branch cadre/purchase-history/<slice>):
+#    after committing business code, run one command
+cadre done import --summary "Idempotent import with duplicate regression tests"
+git add .cadre && git commit -m "cadre: finish import"
+
+# 4. Lead: track drift live, verify main after merging, then archive
+cadre status --open
+cadre done --main --work purchase-history
+cadre close purchase-history
 ```
 
-```sh
-# 3. Operator (in an isolated worktree for C-1): implement, verify, and claim
-cadre join --seat operator --scope C-1
-# Export CADRE_SESSION_TOKEN and CADRE_DB printed above
+## Five Commands, Three Files
 
-cadre brief
-# ... implement and commit cleanly; run `cadre checkpoint` along the way ...
-cadre run -- 'make verify'                  # Records commit-bound receipt R-1
-cadre claim --commitment C-1 --receipt R-1  # Deterministic gate -> verified
-cadre release --situation "APIs and regression suite passed" --next "Ready for review and merge"
-```
-
-```sh
-# 4. Principal: check status, reports, and approve gated actions
-cadre status
-cadre report --since 7d
-cadre approve E-1
-```
-
-> **About `--check`**: `cadre` does not manage repository-internal test lists or architecture contracts. Expose your evolving checks as one project command (e.g. `make verify`, `cargo test`, or `cantus verify` if using [`cantus`](https://github.com/wty92911/cantus)) and pass it to `--check`.
-
-### Mode 2: Automated Dispatch (`cadre serve`)
-
-With `claude` or `codex` CLI installed locally, `cadre serve` provisions isolated Git worktrees, runs bounded shifts, and preserves dirty worktrees on abnormal exit:
-
-```sh
-cadre serve --runner claude-code --max-concurrency 2
-```
-
-## Core Concepts
-
-| Concept | Purpose | Commands |
+| Command | Actor | Purpose |
 |---|---|---|
-| **Goal & Commitment** | Principal defines intent and end state; coordinators split parallel, branch-isolated deliverables with checks | `goal new/list/close` · `commit new` |
-| **Ledger & Brief** | SQLite ledger holds durable state; checkpoints save progress and briefs restore context across shifts | `init` · `brief` · `checkpoint` · `release` · `show` |
-| **Seat & Dispatch** | Separates coordination (`chief` / `steward`), execution (`operator`), and review (`auditor`) | `join` · `serve` · `message` · `mcp` |
-| **Receipt Gate & Approval** | Kernel-executed receipts satisfy completion gates; reversible choices log via `decide`; gated effects wait for `approve` | `run` · `evidence` · `claim` · `decide` · `approve` / `reject` · `status` / `report` |
+| `cadre plan --scan / --init / --check` | Team Lead | Scan hotspots & co-changes, scaffold `plan.md`, validate overlaps/cycles/hotspots |
+| `cadre brief <slice>` | Team Lead → Agent | Compile dispatch brief with goal intent, allowed writes, sibling no-touch zones, and handoffs |
+| `cadre done <slice>` / `--main` | Agent / Lead | Verify clean business tree, run check command, write code-tree-hashed proof & handoff doc |
+| `cadre status [--open / --repos]` | Team Lead | Reconcile plan against live branches and worktrees; flag drift, overlaps, and stale proofs |
+| `cadre close <slug>` | Team Lead | Collapse an integrated plan into `.cadre/archive/<slug>.md` and remove `.cadre/work/<slug>/` |
 
-Use `cadre show C-1` to inspect any object and its event stream, and `cadre describe` for all commands; every command supports `--json`.
+Only three file types live in `.cadre/`: `config.toml`, `work/<slug>/plan.md`, and `work/<slug>/slices/<slice>.{md,evidence.json}`. Every command supports `--json`.
 
-## Status & Documentation
+## Docs & Roadmap
 
-- **Implemented**: Hash-chained SQLite ledger (`verify`), deterministic briefs (`brief`), kernel-enforced Chief boundaries, verified receipts (`run`, external read-only `evidence`, JSON numeric assertions, `[fails_on_base]` counter-proofs), `serve` dispatcher with runner allowlists and worktree recovery, first-party GitHub plugin loop, `status` / `show` / `report` / `approve` / `reject` / `mcp`.
-- **Roadmap**: Automated cross-family Auditor, Cedar policy engine, OCI container sandboxes, and notification plugins—see [Roadmap](docs/roadmap.md).
+*(Design and rationale docs are maintained in Simplified Chinese.)*
 
-<details>
-<summary><strong>Workspace Crates</strong></summary>
-
-| Crate | Purpose |
-|---|---|
-| `cadre-types` | Shared domain types: events, goals, commitments, checkpoints, receipts, neutral plugin protocol |
-| `cadre-kernel` | Deterministic kernel: ledger, leases, seat boundaries, completion gate, plugin wiring (zero LLM) |
-| `cadre-packet` | Deterministic handoff packet compiler and organization protocol |
-| `cadre-runner` | Runners (`claude-code`, `codex`, `script`), worktree sandboxes, allowlists, worktree recovery |
-| `cadre-plugin` / `cadre-plugin-github` | Platform-neutral plugin host and first-party GitHub reference plugin |
-| `cadre-sim` | Agent failure simulations and chaos drills |
-| `cadre` | CLI, `serve` dispatcher, `report` briefings, stdio MCP server |
-
-</details>
-
-- **Design**: [Architecture](docs/design/01-architecture.md) · [Ledger & Continuity](docs/design/02-ledger-and-continuity.md) · [Seats](docs/design/03-seats.md) · [Protocol & Interfaces](docs/design/04-protocol.md) · [Governance](docs/design/05-governance.md) · [Design Language](docs/design/09-design-language.md)
-- **Rationale & Cases**: [Management Inspirations](docs/rationale/management.md) · [Agent Pathologies](docs/rationale/agent-pathologies.md) · [ADRs](docs/rationale/decisions.md) · [Case Reviews](docs/cases/README.md) · [Prior Art](docs/rationale/prior-art.md)
-- **Plugins & Contributing**: [GitHub Plugin](docs/plugins/github.md) · [GitHub Trial Guide](docs/plugins/github-trial.md) · [Contributing](AGENTS.md)
+- **Design & ADRs**: [Architecture](docs/design/01-architecture.md) · [Roadmap](docs/roadmap.md) · [ADRs (ADR-017)](docs/rationale/decisions.md) · [Design Language](docs/design/09-design-language.md)
+- **Foundations & Reviews**: [Management Inspirations](docs/rationale/management.md) · [Agent Pathologies](docs/rationale/agent-pathologies.md) · [Case Reviews](docs/cases/README.md) · [Prior Art](docs/rationale/prior-art.md)
+- **Archive & Contributing**: The previous SQLite ledger + dispatcher codebase is preserved at Git tag `archive/v0-ledger`. See [AGENTS.md](AGENTS.md).
 
 Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
