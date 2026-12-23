@@ -256,7 +256,12 @@ pub fn scan_history(repo: &Path, limit: usize) -> Result<ScanReport> {
         let files: Vec<String> = block
             .lines()
             .map(norm_path)
-            .filter(|f| !f.is_empty() && f != CADRE_DIR && !f.starts_with(&format!("{CADRE_DIR}/")))
+            .filter(|f| {
+                !f.is_empty()
+                    && f != CADRE_DIR
+                    && !f.starts_with(&format!("{CADRE_DIR}/"))
+                    && repo.join(f).exists()
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();

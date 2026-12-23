@@ -1,0 +1,10 @@
+# Cadre 仓库配置（随 Git 提交，所有本地/云端 Agent 共享）
+base = "main"
+branch_prefix = "cadre"
+verify = "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test"
+# 高频修改的热点文件，必须在并行计划中指定唯一写入者
+hotspots = []
+# 忽略越界检查的锁文件或生成文件
+ignore = ["Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "yarn.lock"]
+# 改动以下路径时在 status 中单独提醒（只提示不拦截）
+verify_paths = ["tests/", ".github/", "cantus.toml", "Makefile", "justfile"]
