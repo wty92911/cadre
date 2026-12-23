@@ -240,7 +240,7 @@ pub fn render_status_html(works: &[WorkStatus]) -> String {
     let mut body = String::new();
     if works.is_empty() {
         body.push_str(
-            r#"<div class="card"><div class="row"><div class="row-main">当前没有活跃计划。运行 <code>cadre plan init &lt;名称&gt;</code> 新建计划。</div></div></div>"#,
+            r#"<div class="card"><div class="row"><div class="row-main">当前没有活跃计划。运行 <code>cadre plan --init &lt;名称&gt;</code> 新建计划。</div></div></div>"#,
         );
     }
 

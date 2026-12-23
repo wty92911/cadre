@@ -413,7 +413,7 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
     let now = now_unix();
     if works.is_empty() {
         let _ = writeln!(h, "{}  当前没有活跃计划。", st.brand("cadre"));
-        let _ = writeln!(h, "{} cadre plan init <名称>  # 新建计划", st.dim("→"));
+        let _ = writeln!(h, "{} cadre plan --init <名称>  # 新建计划", st.dim("→"));
         return h;
     }
 

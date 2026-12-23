@@ -233,7 +233,7 @@ pub fn check_plans(repo: &Path, target_slug: Option<&str>) -> Result<CheckResult
         None => list_work_slugs(repo)?,
     };
     if slugs.is_empty() {
-        bail!("未找到任何活跃计划（.cadre/work/*/plan.md）；可用 `cadre plan init <名称>` 新建");
+        bail!("未找到任何活跃计划（.cadre/work/*/plan.md）；可用 `cadre plan --init <名称>` 新建");
     }
 
     let mut findings = Vec::new();
@@ -440,7 +440,9 @@ pub fn resolve_slug(repo: &Path, explicit: Option<&str>) -> Result<String> {
     let slugs = list_work_slugs(repo)?;
     match slugs.len() {
         0 => {
-            bail!("当前仓库没有活跃计划（.cadre/work/*/plan.md）；先运行 `cadre plan init <名称>`")
+            bail!(
+                "当前仓库没有活跃计划（.cadre/work/*/plan.md）；先运行 `cadre plan --init <名称>`"
+            )
         }
         1 => Ok(slugs.into_iter().next().unwrap()),
         _ => bail!(
