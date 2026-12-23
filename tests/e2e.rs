@@ -329,3 +329,110 @@ fn three_parallel_worktrees_merge_without_conflict_and_detect_drift() {
     assert!(repo.join(".cadre/archive/demo.md").exists());
     assert!(!repo.join(".cadre/work/demo").exists());
 }
+
+#[test]
+fn plan_check_enforces_hotspots_and_allows_serial_overlap() {
+    let (_tmp, repo) = init_repo();
+    std::fs::create_dir_all(repo.join(".cadre/work/hot/slices")).unwrap();
+    std::fs::write(
+        repo.join(".cadre/config.toml"),
+        "base = \"main\"\nhotspots = [\"src/alpha/mod.rs\"]\n",
+    )
+    .unwrap();
+    // 两个并行切片同时覆盖热点目录 → 必须报错
+    std::fs::write(
+        repo.join(".cadre/work/hot/plan.md"),
+        r#"+++
+title = "热点冲突"
+base = "main"
+verify = "true"
+
+[[slice]]
+id = "s1"
+writes = ["src/alpha/"]
+risk = "r1"
+
+[[slice]]
+id = "s2"
+writes = ["src/alpha/mod.rs"]
+risk = "r2"
++++
+"#,
+    )
+    .unwrap();
+    let (code, out, _) = cadre(&repo, &["plan", "--check", "hot"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        out.contains("热点文件") || out.contains("写入路径重叠"),
+        "{out}"
+    );
+
+    // 加上串行依赖 `needs = ["s1"]` 后，允许先后修改同一路径 → 校验通过
+    std::fs::write(
+        repo.join(".cadre/work/hot/plan.md"),
+        r#"+++
+title = "串行共享热点"
+base = "main"
+verify = "true"
+
+[[slice]]
+id = "s1"
+writes = ["src/alpha/"]
+risk = "r1"
+
+[[slice]]
+id = "s2"
+writes = ["src/alpha/mod.rs"]
+needs = ["s1"]
+risk = "r2"
++++
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = cadre(&repo, &["plan", "--check", "hot"]);
+    assert_eq!(code, 0, "out={out} err={err}");
+}
+
+#[test]
+fn plan_scan_skips_deleted_and_status_aggregates_repos() {
+    let (_tmp1, repo1) = init_repo();
+    let (_tmp2, repo2) = init_repo();
+
+    // 在 repo1 删除一个历史改过的文件，确认 plan --scan 不再将其列为热点
+    std::fs::write(repo1.join("src/alpha/temp.rs"), "pub fn t() {}\n").unwrap();
+    git(&repo1, &["add", "."]);
+    git(&repo1, &["commit", "-m", "add temp"]);
+    std::fs::remove_file(repo1.join("src/alpha/temp.rs")).unwrap();
+    git(&repo1, &["add", "-A"]);
+    git(&repo1, &["commit", "-m", "delete temp"]);
+
+    let (code, scan_json, err) = cadre(&repo1, &["--json", "plan", "--scan"]);
+    assert_eq!(code, 0, "err={err}");
+    assert!(
+        !scan_json.contains("temp.rs"),
+        "已删文件不应进热点：{scan_json}"
+    );
+
+    // 两个仓库各建一个计划，用 `--repos` 一次汇总
+    assert_eq!(cadre(&repo1, &["plan", "--init", "w1"]).0, 0);
+    assert_eq!(cadre(&repo2, &["plan", "--init", "w2"]).0, 0);
+    let (code, multi_json, err) = cadre(
+        &repo1,
+        &[
+            "--json",
+            "status",
+            "--repos",
+            repo1.to_str().unwrap(),
+            repo2.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "err={err}");
+    let v: Value = serde_json::from_str(&multi_json).unwrap();
+    let slugs: Vec<&str> = v["works"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["slug"].as_str())
+        .collect();
+    assert_eq!(slugs, vec!["w1", "w2"]);
+}
