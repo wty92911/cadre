@@ -17,7 +17,8 @@
 |---|---|---|---|
 | [dogfood-001](../dogfood/001-first-run.md) | 首次用 cadre 开发 cadre（3 目标 8 承诺） | 崩溃后 worktree 占分支、并行改同文件、重复排障 | 补现场抢救（CON-8）；检查点约束改协议，不增新概念 |
 | [001](001-chief-overreach-and-cantus-boundary.md) | 全栈业务系统多 Agent 重构 | Chief 自己下场干细活不派工；汇报刷屏动态检查；README 概念和字母编号过载且没立住独特性；与代码契约工具边界模糊 | README 收敛为 3 条独特设计 + 4 个带中英对照的核心概念 + 管理学与实战教训；降级低频机制；内核加 2 条最小 Chief 护栏；明确与 `cantus` / `Makefile` 正交切分 |
-| [002](002-live-ledger-trial.md) | 841 事件真实账本只读试用 | 管道 `Broken pipe` panic；外部宿主模式 `report` 报“拿不到用量”；跨项目目标混屏；宿主子 Agent 退化为主线程串行补打卡 | 静默处理 `BrokenPipe`；区分 `manual` 外部宿主用量提示；`status` 增加 `--project` 过滤与 HTML 项目标签；宿主接入摩擦留待下轮评估 |
+| [002](002-live-ledger-trial.md) | 841 事件真实账本只读试用 | 管道 `Broken pipe` panic；外部宿主模式 `report` 报“拿不到用量”；跨项目目标混屏；宿主子 Agent 退化为主线程串行补打卡 | 静默处理 `BrokenPipe`；区分 `manual` 外部宿主用量提示；`status` 增加 `--project` 过滤与 HTML 项目标签；宿主接入摩擦推动转向 Git 原生重设计 |
+| [003](003-git-native-bootstrap.md) | Git 原生重构与本仓双 worktree 自举 | 热点扫描混入历史已删文件；验证 5 命令单 crate 闭环 | 归档旧 8-crate SQLite 内核（tag `archive/v0-ledger`）；过滤已删热点；双 worktree 零冲突合并与主干整体验收闭环通过 |
 
 ## 案例模板（固定 5 段，不超过 1 页）
 
