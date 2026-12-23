@@ -1,0 +1,14 @@
+{
+  "slice": "doc-align",
+  "work": "self-bootstrap",
+  "commit": "d6da40eda4fda7d9a8aabae57e0562b9fabcf33a",
+  "code_tree_hash": "ef18a662d6c8f5e1ec04a327cc27dece863ce8cba962582f7beec357a9957021",
+  "command": "cargo test",
+  "exit_code": 0,
+  "passed": true,
+  "duration_ms": 9797,
+  "trust": "local",
+  "recorded_at": 1797996593,
+  "touched_verify_paths": [],
+  "out_of_scope": []
+}
