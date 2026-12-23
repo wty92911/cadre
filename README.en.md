@@ -4,9 +4,9 @@
 
 # cadre
 
-**Git-native multi-agent planning, dispatch briefs, and plan-vs-reality reconciliation**
+**Git-native multi-agent coordination protocol and live reconciliation**
 
-Let any local or cloud agent clone a repo and pick up cleanly; give the Team Lead a live radar showing how actual Git changes compare against planned slice boundaries.
+Help one Lead guide a team of agents toward project goals: clean splits, right-sized dispatch, seamless handoffs, and live visibility.
 
 <p>
   <a href="README.md">简体中文</a> ·
@@ -116,13 +116,13 @@ cadre close purchase-history
 
 | Command | Actor | Purpose |
 |---|---|---|
-| `cadre plan --scan / --init / --check` | Team Lead | Scan hotspots & co-changes, scaffold `plan.md`, validate overlaps/cycles/hotspots |
-| `cadre brief <slice>` | Team Lead → Agent | Compile dispatch brief with goal intent, allowed writes, sibling no-touch zones, and handoffs |
-| `cadre done <slice>` / `--main` | Agent / Lead | Verify clean business tree, run check command, write code-tree-hashed proof & handoff doc |
-| `cadre status [--open / --repos]` | Team Lead | Reconcile plan against live branches and worktrees; flag drift, overlaps, and stale proofs |
-| `cadre close <slug>` | Team Lead | Collapse an integrated plan into `.cadre/archive/<slug>.md` and remove `.cadre/work/<slug>/` |
+| `cadre plan --scan / --init / --check` | Lead | Scan hotspots & co-changes, scaffold `plan.md`, validate overlaps/cycles/hotspots |
+| `cadre brief <slice> [--review]` | Lead → Agent / Reviewer | Compile execution brief (writes, no-touch zone, tier) or read-only cross-family review brief |
+| `cadre done <slice> [--main / --review]` | Agent / Lead | Run checks for code-tree-hashed proof or record independent review (preserving handoff notes) |
+| `cadre status [--open / --repos]` | Lead / Principal | Reconcile plan against live branches/worktrees; list dispatchable slices, drift, and escalations |
+| `cadre close <slug>` | Lead | Collapse an integrated plan into `.cadre/archive/<slug>.md` and remove `.cadre/work/<slug>/` |
 
-Only three file types live in `.cadre/`: `config.toml`, `work/<slug>/plan.md`, and `work/<slug>/slices/<slice>.{md,evidence.json}`. Every command supports `--json`.
+Only three file types live in `.cadre/`: `config.toml`, `work/<slug>/plan.md` (slices carry `tier` and `review`), and `work/<slug>/slices/<slice>.{md,evidence.json}`. See the one-page Lead protocol in [skills/cadre-lead/SKILL.md](skills/cadre-lead/SKILL.md). Every command supports `--json`.
 
 ## Docs & Roadmap
 

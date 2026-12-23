@@ -70,10 +70,14 @@ verify = "{verify_cmd}"
 id = "example"
 title = "第一个工作切片（按真实写冲突面修改）"
 writes = ["src/"]
+tier = "standard"
+review = false
 risk = "填写最可能出错的具体业务场景"
 verify = "{verify_cmd}"
 needs = []
 +++
+
+服务目标与阶段：见 `docs/goal.md`（当前阶段：填写阶段名，短期独立任务可留空）
 
 ## 要达到什么
 

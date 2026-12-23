@@ -1,4 +1,4 @@
-//! `cadre status`：Team Lead 视角的实时对账雷达（零切分支，全部状态由 Git 与本机 worktree 实时推导）。
+//! `cadre status`：Team Lead 实时对账与派工指挥屏（零切分支，状态由 Git 与本机 worktree 实时推导）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -9,7 +9,8 @@ use serde::Serialize;
 
 use crate::git;
 use crate::model::{
-    CADRE_DIR, Config, Evidence, Plan, is_ignored_path, list_work_slugs, norm_path, path_matches,
+    CADRE_DIR, Config, Evidence, ModelTier, Plan, is_ignored_path, list_work_slugs, norm_path,
+    path_matches,
 };
 use crate::style::{Style, ago, now_unix, pad, width};
 
@@ -52,25 +53,39 @@ pub struct Alert {
     pub hint: Option<String>,
 }
 
+/// 当前可立即并发派出的切片（未开始 + 所有依赖已集成 + 分支与 worktree 均不存在）。
+#[derive(Debug, Clone, Serialize)]
+pub struct DispatchItem {
+    pub slice: String,
+    pub tier: ModelTier,
+    pub review: bool,
+    pub brief_cmd: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SliceStatus {
     pub id: String,
     pub title: String,
     pub branch: String,
+    pub tier: ModelTier,
+    pub review: bool,
     pub writes: Vec<String>,
     pub needs: Vec<String>,
     pub risk: String,
     pub verify: String,
     pub state: SliceState,
+    pub branch_exists: bool,
     pub worktree: Option<String>,
     pub commits_ahead: usize,
     pub dirty_code_files: Vec<String>,
     pub changed_files: Vec<String>,
     pub out_of_scope: Vec<String>,
-    pub overlaps_with: Vec<(String, String)>, // (file, other_slice)
+    pub overlaps_with: Vec<(String, String)>,
     pub last_commit_at: Option<u64>,
     pub evidence: Option<Evidence>,
     pub trust_note: String,
+    pub awaiting_review: bool,
+    pub for_lead: Option<String>,
     pub remote_only: bool,
     pub stale_hint: Option<String>,
 }
@@ -84,6 +99,7 @@ pub struct WorkStatus {
     pub base: String,
     pub slices: Vec<SliceStatus>,
     pub alerts: Vec<Alert>,
+    pub dispatchable: Vec<DispatchItem>,
     pub unplanned_branches: Vec<String>,
     pub main_verified: bool,
 }
@@ -132,16 +148,19 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
             && git::blob_exists(repo, &plan.base, &doc_rel);
         if integrated {
             let ev = read_evidence_from_git(repo, &plan.base, &ev_rel);
-            let trust_note = evidence_trust_note(ev.as_ref());
+            let (trust_note, awaiting_review) = evidence_trust_note(ev.as_ref(), spec.review);
             slices.push(SliceStatus {
                 id: spec.id.clone(),
                 title: spec.title.clone(),
                 branch,
+                tier: spec.tier,
+                review: spec.review,
                 writes: spec.writes.clone(),
                 needs: spec.needs.clone(),
                 risk: spec.risk.clone(),
                 verify: plan.verify_for(spec),
                 state: SliceState::Integrated,
+                branch_exists: false,
                 worktree: wt_path.map(|p| p.display().to_string()),
                 commits_ahead: 0,
                 dirty_code_files: Vec::new(),
@@ -151,6 +170,8 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
                 last_commit_at: None,
                 evidence: ev,
                 trust_note,
+                awaiting_review,
+                for_lead: None,
                 remote_only: false,
                 stale_hint: None,
             });
@@ -184,11 +205,14 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
                 id: spec.id.clone(),
                 title: spec.title.clone(),
                 branch,
+                tier: spec.tier,
+                review: spec.review,
                 writes: spec.writes.clone(),
                 needs: spec.needs.clone(),
                 risk: spec.risk.clone(),
                 verify: plan.verify_for(spec),
                 state: SliceState::NotStarted,
+                branch_exists: false,
                 worktree: wt_path.map(|p| p.display().to_string()),
                 commits_ahead: 0,
                 dirty_code_files,
@@ -198,6 +222,8 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
                 last_commit_at: None,
                 evidence: None,
                 trust_note: String::new(),
+                awaiting_review: false,
+                for_lead: None,
                 remote_only: false,
                 stale_hint: None,
             });
@@ -240,6 +266,13 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
             }
         }
 
+        // 读切片交接文档中的「需要 Lead 处理」
+        let doc_text = wt_path
+            .as_ref()
+            .and_then(|wt| std::fs::read_to_string(wt.join(&doc_rel)).ok())
+            .or_else(|| git::show_file(repo, &ref_name, &doc_rel));
+        let for_lead = doc_text.as_deref().and_then(extract_for_lead);
+
         // 读证据（优先活跃 worktree 本地文件，再读分支 Git 对象）
         let ev = wt_path
             .as_ref()
@@ -273,13 +306,20 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
                 (SliceState::Ready, None)
             }
         } else {
-            // 无证据但有工作：进行中；超过 2 小时无提交给温和提示
             let idle = last_commit_at.and_then(|ts| {
                 let mins = now.saturating_sub(ts) / 60;
                 (mins >= 120).then(|| format!("已 {mins} 分钟无新提交（需查看）"))
             });
             (SliceState::Active, idle)
         };
+
+        if let Some(ask) = &for_lead {
+            alerts.push(Alert {
+                scope: spec.id.clone(),
+                message: format!("需要 Lead 处理：{ask}"),
+                hint: Some(format!("处理后清空 `{doc_rel}` 对应段落再合入")),
+            });
+        }
 
         if !out_of_scope.is_empty() {
             let mut msg = format!("改了计划外的文件：{}", out_of_scope.join("、"));
@@ -305,20 +345,37 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
                     "改动了测试或验收路径：{}",
                     ev_ref.touched_verify_paths.join("、")
                 ),
-                hint: Some("合并前请人工或只读复核确认未削弱验收".into()),
+                hint: Some(format!(
+                    "派只读复核确认未削弱验收：`cadre brief {} --work {} --review`",
+                    spec.id, plan.slug
+                )),
             });
         }
 
-        let trust_note = evidence_trust_note(ev.as_ref());
+        let (trust_note, awaiting_review) = evidence_trust_note(ev.as_ref(), spec.review);
+        if state == SliceState::Ready && awaiting_review {
+            alerts.push(Alert {
+                scope: spec.id.clone(),
+                message: "验收已通过，待独立只读复核".into(),
+                hint: Some(format!(
+                    "运行 `cadre brief {} --work {} --review` 派跨模型复核",
+                    spec.id, plan.slug
+                )),
+            });
+        }
+
         slices.push(SliceStatus {
             id: spec.id.clone(),
             title: spec.title.clone(),
             branch,
+            tier: spec.tier,
+            review: spec.review,
             writes: spec.writes.clone(),
             needs: spec.needs.clone(),
             risk: spec.risk.clone(),
             verify: plan.verify_for(spec),
             state,
+            branch_exists: true,
             worktree: wt_path.map(|p| p.display().to_string()),
             commits_ahead: ahead,
             dirty_code_files,
@@ -328,16 +385,39 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
             last_commit_at,
             evidence: ev,
             trust_note,
+            awaiting_review,
+            for_lead,
             remote_only,
             stale_hint,
         });
     }
 
-    // 主干合并后整体验收检查
-    let integrated_count = slices
+    // 计算当前可立即并发派出的切片：未开始 + 所有依赖已集成 + 分支与 worktree 均不存在
+    let integrated_ids: BTreeSet<&str> = slices
         .iter()
         .filter(|s| s.state == SliceState::Integrated)
-        .count();
+        .map(|s| s.id.as_str())
+        .collect();
+    let dispatchable: Vec<DispatchItem> = slices
+        .iter()
+        .filter(|s| {
+            s.state == SliceState::NotStarted
+                && !s.branch_exists
+                && s.worktree.is_none()
+                && s.needs
+                    .iter()
+                    .all(|dep| integrated_ids.contains(dep.as_str()))
+        })
+        .map(|s| DispatchItem {
+            slice: s.id.clone(),
+            tier: s.tier,
+            review: s.review,
+            brief_cmd: format!("cadre brief {} --work {}", s.id, plan.slug),
+        })
+        .collect();
+
+    // 主干合并后整体验收检查
+    let integrated_count = integrated_ids.len();
     let main_ev =
         read_evidence_from_git(repo, &plan.base, &plan.main_evidence_rel()).or_else(|| {
             std::fs::read_to_string(repo.join(plan.main_evidence_rel()))
@@ -367,7 +447,6 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
         if planned_branches.contains(&b) {
             continue;
         }
-        // 只报告本 slug 下的计划外分支，或属于不存在 slug 的分支
         if let Some(rest) = b.strip_prefix(&format!("{}/", plan.branch_prefix))
             && let Some((br_slug, _)) = rest.split_once('/')
             && (br_slug == plan.slug || !all_active_slugs.contains(br_slug))
@@ -384,9 +463,43 @@ pub fn inspect_work(repo: &Path, plan: &Plan, cfg: &Config) -> Result<WorkStatus
         base: plan.base.clone(),
         slices,
         alerts,
+        dispatchable,
         unplanned_branches,
         main_verified,
     })
+}
+
+/// 解析 `<slice>.md` 中的 `## 需要 Lead 处理` 段落；空或“无”时返回 None。
+fn extract_for_lead(doc: &str) -> Option<String> {
+    let mut in_sec = false;
+    let mut lines = Vec::new();
+    for line in doc.lines() {
+        let t = line.trim();
+        if t == "## 需要 Lead 处理" {
+            in_sec = true;
+            continue;
+        }
+        if in_sec {
+            if line.starts_with("## ") || line.starts_with("# ") {
+                break;
+            }
+            if !t.is_empty() {
+                lines.push(t);
+            }
+        }
+    }
+    let body = lines.join("；");
+    let clean = body.trim().trim_end_matches(['。', '.', '！', '!']).trim();
+    if clean.is_empty()
+        || matches!(
+            clean.to_lowercase().as_str(),
+            "无" | "暂无" | "none" | "n/a" | "-"
+        )
+    {
+        None
+    } else {
+        Some(body)
+    }
 }
 
 fn read_evidence_from_git(repo: &Path, rev: &str, rel: &str) -> Option<Evidence> {
@@ -394,17 +507,21 @@ fn read_evidence_from_git(repo: &Path, rev: &str, rel: &str) -> Option<Evidence>
     serde_json::from_str(&raw).ok()
 }
 
-fn evidence_trust_note(ev: Option<&Evidence>) -> String {
+fn evidence_trust_note(ev: Option<&Evidence>, requires_review: bool) -> (String, bool) {
     let Some(ev) = ev else {
-        return String::new();
+        return (String::new(), false);
     };
     if !ev.passed {
-        return format!("验收未过（退出码 {}）", ev.exit_code);
+        return (format!("验收未过（退出码 {}）", ev.exit_code), false);
     }
     match ev.trust.as_str() {
-        "ci" => "CI 验收通过".into(),
-        "review" => "已独立复核".into(),
-        _ => "本机验收通过 · 未独立复核".into(),
+        "ci" => ("CI 验收通过".into(), false),
+        "review" => {
+            let who = ev.reviewer.as_deref().unwrap_or("独立复核");
+            (format!("已复核（{who}）"), false)
+        }
+        _ if requires_review => ("本机验收通过 · 待复核".into(), true),
+        _ => ("本机验收通过".into(), false),
     }
 }
 
@@ -435,7 +552,7 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
         let _ = writeln!(h, "{head_left}  {}", st.dim(&parts.join(" · ")));
         let _ = writeln!(h, "{}", st.rule());
 
-        // 顶部预警区（越界、需复核、主干未整体验收）
+        // 顶部预警区（需要 Lead 处理、越界、待复核、主干未整体验收）
         if !w.alerts.is_empty() {
             for a in &w.alerts {
                 let _ = writeln!(h, "{} {}  {}", st.amber("!"), st.bold(&a.scope), a.message);
@@ -446,11 +563,12 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
             let _ = writeln!(h);
         }
 
-        // 切片列表（不画虚百分比，只给真实状态与事实）
+        // 切片列表（带档位与真实状态，不画虚百分比）
         let idw = w.slices.iter().map(|s| width(&s.id)).max().unwrap_or(0);
         for s in &w.slices {
             let mark_colored = match s.state {
                 SliceState::Integrated => st.green(s.state.mark()),
+                SliceState::Ready if s.awaiting_review => st.amber(s.state.mark()),
                 SliceState::Ready => st.indigo(s.state.mark()),
                 SliceState::NeedsReverify => st.amber(s.state.mark()),
                 SliceState::Active => st.bold(s.state.mark()),
@@ -462,13 +580,18 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
             } else {
                 s.title.clone()
             };
-            let mut right_parts = vec![s.state.label().to_string()];
+            let mut right_parts = vec![
+                format!("[{}]", s.tier.as_str()),
+                s.state.label().to_string(),
+            ];
             if s.state == SliceState::Ready && !s.trust_note.is_empty() {
                 right_parts.push(s.trust_note.clone());
             } else if let Some(ts) = s.last_commit_at
                 && matches!(s.state, SliceState::Active | SliceState::NeedsReverify)
             {
                 right_parts.push(format!("{}有改动", ago(ts, now)));
+            } else if s.state == SliceState::NotStarted && s.branch_exists {
+                right_parts.push("分支已建".into());
             }
             if !s.needs.is_empty() && matches!(s.state, SliceState::NotStarted | SliceState::Active)
             {
@@ -494,6 +617,21 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
             }
         }
 
+        // 本波可并发派出的切片清单（直接驱动派工）
+        if !w.dispatchable.is_empty() {
+            let _ = writeln!(h, "\n{}", st.section("本波可派"));
+            for d in &w.dispatchable {
+                let rev = if d.review { " · 需复核" } else { "" };
+                let _ = writeln!(
+                    h,
+                    "{} {}  {}",
+                    st.dim("→"),
+                    d.brief_cmd,
+                    st.dim(&format!("# 档位 {}{rev}", d.tier.as_str()))
+                );
+            }
+        }
+
         if !w.unplanned_branches.is_empty() {
             let _ = writeln!(
                 h,
@@ -502,22 +640,6 @@ pub fn render_status(works: &[WorkStatus], st: &Style) -> String {
                 st.dim(&w.unplanned_branches.join("、"))
             );
         }
-    }
-
-    if let Some(first_open) = works
-        .iter()
-        .flat_map(|w| w.slices.iter().map(move |s| (w.slug.as_str(), s)))
-        .find(|(_, s)| s.state != SliceState::Integrated)
-    {
-        let _ = writeln!(h);
-        let _ = writeln!(
-            h,
-            "{} cadre brief {} --work {}  {}",
-            st.dim("→"),
-            first_open.1.id,
-            first_open.0,
-            st.dim("# 编译派工任务书")
-        );
     }
 
     h

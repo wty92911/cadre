@@ -83,6 +83,9 @@ struct BriefArgs {
     /// 所属计划短名（仅有一个活跃计划时可省略）
     #[arg(long, value_name = "名称")]
     work: Option<String>,
+    /// 生成独立只读复核任务书（以核心风险为攻击目标，不改代码）
+    #[arg(long)]
+    review: bool,
 }
 
 #[derive(Args, Debug)]
@@ -95,7 +98,10 @@ struct DoneCliArgs {
     /// 在主干合并切片后运行整体验收
     #[arg(long)]
     main: bool,
-    /// 写入切片交接文档的「结果」摘要
+    /// 记录独立只读复核通过（传入复核者标识，如模型名或评审人；需配 --summary 且与 --main 互斥）
+    #[arg(long, value_name = "复核者")]
+    review: Option<String>,
+    /// 写入切片交接文档的「结果」或复核结论摘要（配合 --review 时必填）
     #[arg(long)]
     summary: Option<String>,
     /// 写入切片交接文档的「未验证的部分」
@@ -189,7 +195,11 @@ fn run() -> Result<i32> {
         }
         Cmd::Brief(a) => {
             let repo = resolve_repo(cli.repo)?;
-            let out = brief::compile_brief(&repo, a.work.as_deref(), &a.slice)?;
+            let out = if a.review {
+                brief::compile_review_brief(&repo, a.work.as_deref(), &a.slice)?
+            } else {
+                brief::compile_brief(&repo, a.work.as_deref(), &a.slice)?
+            };
             if cli.json {
                 write_stdout(&serde_json::to_string_pretty(&out)?);
             } else {
@@ -205,6 +215,7 @@ fn run() -> Result<i32> {
                     slice: a.slice,
                     work: a.work,
                     main_check: a.main,
+                    reviewer: a.review,
                     summary: a.summary,
                     unverified: a.unverified,
                     for_lead: a.for_lead,

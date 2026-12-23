@@ -4,9 +4,9 @@
 
 # cadre
 
-**Git 原生的多 Agent 分工计划与实时对账工具**
+**Git 原生的多 Agent 组织协议与实时对账工具**
 
-让任何本地或云端 Agent 拉下仓库就能接手分工；让负责人以 Team Lead 视角，一眼看清“计划分工”与“Git 实际改动”之间的偏差。
+让一个 Lead 带着一队 Agent 持续推进项目目标：拆得开、派得准、接得上、看得清。
 
 <p>
   <a href="README.md"><strong>简体中文</strong></a> ·
@@ -52,11 +52,12 @@ purchase-history  进货历史可查  3 个切片 · 1 已集成 · 1 待集成 
 ! main  合并切片后 `main` 尚未运行整体验收
   → 在主干运行 `cadre done --main --work purchase-history`
 
-✓ import      历史导入与幂等校验                                                  已集成
-◐ price-hint  同牌报价提示                                待集成 · 本机验收通过 · 未独立复核
-● search-ui   进货单筛选界面                        进行中 · 18 分钟前有改动 · 依赖 import
+✓ import      历史导入与幂等校验                                        [heavy] · 已集成
+◐ price-hint  同牌报价提示                              [standard] · 待集成 · 本机验收通过
+● search-ui   进货单筛选界面                    [fast] · 进行中 · 18 分钟前有改动 · 依赖 import
 
-→ cadre brief price-hint --work purchase-history  # 编译派工任务书
+本波可派 ───────────────────────────────────────────────────────────────────────────────
+→ cadre brief export --work purchase-history  # 档位 fast
 ```
 
 需要依赖关系与写入边界可视化时，直接加上 `--open`（或 `--html [文件|-]`）打开零服务器单文件 HTML 雷达：
@@ -119,13 +120,13 @@ cadre close purchase-history
 
 | 命令 | 角色 | 用途 |
 |---|---|---|
-| `cadre plan --scan / --init / --check` | Team Lead | 扫描热点与共变文件簇、初始化计划、校验路径重叠/循环依赖/热点归属 |
-| `cadre brief <slice>` | Team Lead → 执行者 | 编译可直接派给子 Agent 的任务书（意图原文、允许写路径、并行禁区、上游交接） |
-| `cadre done <slice>` / `--main` | 执行者 / Lead | 核对工作区干净、执行验收命令、写入绑定代码树指纹的证据与交接骨架 |
-| `cadre status [--open / --repos]` | Team Lead | 实时对账雷达：推导切片状态，暴露越界修改、兄弟重叠、需重验与主干未验收 |
-| `cadre close <slug>` | Team Lead | 全部切片合入主干后压缩成一页 `.cadre/archive/<slug>.md` 并清理工作目录 |
+| `cadre plan --scan / --init / --check` | Lead | 扫描热点与共变文件簇、初始化计划、校验路径重叠/循环依赖/热点归属 |
+| `cadre brief <slice> [--review]` | Lead → 执行者 / 复核者 | 编译执行任务书（含允许写路径、并行禁区、推荐档位）或独立只读复核任务书 |
+| `cadre done <slice> [--main / --review]` | 执行者 / Lead | 执行验收并写入代码树指纹证据，或记录独立只读复核结论（无损保留手写交接） |
+| `cadre status [--open / --repos]` | Lead / 负责人 | 实时对账与派工屏：算本波可派切片与档位，置顶越界修改、待复核与「需要 Lead 处理」 |
+| `cadre close <slug>` | Lead | 全部切片合入主干后压缩成一页 `.cadre/archive/<slug>.md` 并清理工作目录 |
 
-仓库内只产生三种 `.cadre/` 文件：`config.toml`（仓库默认配置）、`work/<slug>/plan.md`（分工计划）、`work/<slug>/slices/<slice>.{md,evidence.json}`（各切片交接与证据）。所有命令均支持 `--json`。
+仓库内只产生三种 `.cadre/` 文件：`config.toml`（仓库默认配置）、`work/<slug>/plan.md`（分工计划，切片带 `tier` 档位与 `review` 标记）、`work/<slug>/slices/<slice>.{md,evidence.json}`（各切片交接与证据）。配套一页通用组织协议见 [skills/cadre-lead/SKILL.md](skills/cadre-lead/SKILL.md)，所有命令均支持 `--json`。
 
 ## 文档与路线图
 

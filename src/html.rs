@@ -285,11 +285,20 @@ pub fn render_status_html(works: &[WorkStatus]) -> String {
         body.push_str(r#"<div class="card"><ul class="rows">"#);
         for s in &w.slices {
             let brief_cmd = format!("cadre brief {} --work {}", s.id, w.slug);
+            let review_cmd = format!("cadre brief {} --work {} --review", s.id, w.slug);
             let done_cmd = format!("cadre done {} --work {}", s.id, w.slug);
             let out_badge = if !s.out_of_scope.is_empty() {
                 format!(
                     r#"<span class="badge danger">! 越界 {} 处</span>"#,
                     s.out_of_scope.len()
+                )
+            } else {
+                String::new()
+            };
+            let review_btn = if s.awaiting_review {
+                format!(
+                    r#"<button type="button" class="btn" data-cmd="{}" onclick="copyCmd(this)">review</button>"#,
+                    esc(&review_cmd)
                 )
             } else {
                 String::new()
@@ -301,6 +310,7 @@ pub fn render_status_html(works: &[WorkStatus]) -> String {
     <div class="row-top">
       <span class="badge {bcls}">{mark} {label}</span>
       <span class="id">{id}</span>
+      <span class="badge open">{tier}</span>
       <strong>{title}</strong>
       {out_badge}
     </div>
@@ -309,6 +319,7 @@ pub fn render_status_html(works: &[WorkStatus]) -> String {
   </div>
   <div style="display:flex;gap:6px;flex-shrink:0">
     <button type="button" class="btn" data-cmd="{bcmd}" onclick="copyCmd(this)">brief</button>
+    {review_btn}
     <button type="button" class="btn" data-cmd="{dcmd}" onclick="copyCmd(this)">done</button>
   </div>
 </li>"#,
@@ -316,6 +327,7 @@ pub fn render_status_html(works: &[WorkStatus]) -> String {
                 mark = esc(s.state.mark()),
                 label = esc(s.state.label()),
                 id = esc(&s.id),
+                tier = esc(s.tier.as_str()),
                 title = esc(&s.title),
                 branch = esc(&s.branch),
                 writes = esc(&s.writes.join("、")),

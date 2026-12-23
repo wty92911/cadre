@@ -56,6 +56,26 @@ impl Config {
     }
 }
 
+/// 切片模型档位：`fast`（轻量快速）/ `standard`（主力）/ `heavy`（高推理）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTier {
+    Fast,
+    #[default]
+    Standard,
+    Heavy,
+}
+
+impl ModelTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ModelTier::Fast => "fast",
+            ModelTier::Standard => "standard",
+            ModelTier::Heavy => "heavy",
+        }
+    }
+}
+
 /// `.cadre/work/<slug>/plan.md` 的 TOML frontmatter。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanFrontmatter {
@@ -83,6 +103,11 @@ pub struct SliceSpec {
     pub needs: Vec<String>,
     #[serde(default)]
     pub risk: String,
+    #[serde(default)]
+    pub tier: ModelTier,
+    /// 是否要求独立只读复核（与 `tier` 脱钩，按业务后果决定）。
+    #[serde(default)]
+    pub review: bool,
     #[serde(default)]
     pub verify: Option<String>,
     #[serde(default)]
@@ -228,8 +253,13 @@ pub struct Evidence {
     pub exit_code: i32,
     pub passed: bool,
     pub duration_ms: u64,
+    /// `local`（执行者本机验收）| `review`（独立只读复核通过）| `ci`
     pub trust: String,
     pub recorded_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_note: Option<String>,
     #[serde(default)]
     pub touched_verify_paths: Vec<String>,
     #[serde(default)]
@@ -409,6 +439,8 @@ mod tests {
                 writes: vec!["src/a.rs".into()],
                 needs: vec![],
                 risk: "r".into(),
+                tier: ModelTier::Standard,
+                review: false,
                 verify: None,
                 branch: None,
             },
@@ -418,6 +450,8 @@ mod tests {
                 writes: vec!["src/b.rs".into()],
                 needs: vec!["a".into()],
                 risk: "r".into(),
+                tier: ModelTier::Standard,
+                review: false,
                 verify: None,
                 branch: None,
             },

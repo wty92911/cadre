@@ -436,3 +436,159 @@ fn plan_scan_skips_deleted_and_status_aggregates_repos() {
         .collect();
     assert_eq!(slugs, vec!["w1", "w2"]);
 }
+
+#[test]
+fn dispatch_waves_for_lead_handoff_preserve_and_review_invalidation() {
+    let (tmp, repo) = init_repo();
+    std::fs::create_dir_all(repo.join(".cadre/work/org/slices")).unwrap();
+    std::fs::write(
+        repo.join(".cadre/config.toml"),
+        "base = \"main\"\nbranch_prefix = \"cadre\"\nverify = \"true\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".cadre/work/org/plan.md"),
+        r#"+++
+title = "分波派工与独立复核"
+base = "main"
+verify = "true"
+
+[[slice]]
+id = "core"
+title = "核心数据"
+writes = ["src/alpha/"]
+tier = "heavy"
+review = true
+risk = "并发状态错乱"
+
+[[slice]]
+id = "ui"
+title = "界面层"
+writes = ["src/beta/"]
+tier = "fast"
+needs = ["core"]
+risk = "字段对齐"
++++
+
+## 要达到什么
+分两波推进，核心切片走跨模型复核。
+"#,
+    )
+    .unwrap();
+    git(&repo, &["add", ".cadre"]);
+    git(&repo, &["commit", "-m", "add org plan"]);
+
+    // 1. 初始状态：依赖未集成的 ui 不可派，只有 core 可派
+    let (_, st0, _) = cadre(&repo, &["--json", "status", "org"]);
+    let v0: Value = serde_json::from_str(&st0).unwrap();
+    let disp0: Vec<&str> = v0["works"][0]["dispatchable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["slice"].as_str())
+        .collect();
+    assert_eq!(disp0, vec!["core"], "ui 依赖未集成，不应进入本波可派：{v0}");
+
+    // 2. 已建分支但尚未有提交的 core 不应重复出现在本波可派
+    let wt_core = tmp.path().join("wt-core");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "cadre/org/core",
+            wt_core.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let (_, st1, _) = cadre(&repo, &["--json", "status", "org"]);
+    let v1: Value = serde_json::from_str(&st1).unwrap();
+    assert!(
+        v1["works"][0]["dispatchable"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "分支已建不应重复派工：{v1}"
+    );
+
+    // 3. 手写交接段落（含“试过但不通的路”和“需要 Lead 处理”），跑 done --summary 不覆盖手写段落，且 status 置顶提示
+    std::fs::write(
+        wt_core.join("src/alpha/mod.rs"),
+        "pub fn a() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    git(&wt_core, &["add", "src/alpha/mod.rs"]);
+    git(&wt_core, &["commit", "-m", "core impl"]);
+    std::fs::create_dir_all(wt_core.join(".cadre/work/org/slices")).unwrap();
+    std::fs::write(
+        wt_core.join(".cadre/work/org/slices/core.md"),
+        "# 切片交接：org / core\n\n## 结果\n\n初稿。\n\n## 试过但不通的路\n\n试过方案 X，内存超标。\n\n## 需要 Lead 处理\n\n需要确认是否开放外部接口。\n",
+    )
+    .unwrap();
+    let (code, _, err) = cadre(&wt_core, &["done", "core", "--summary", "实现核心返回 42"]);
+    assert_eq!(code, 0, "err={err}");
+    let doc_after =
+        std::fs::read_to_string(wt_core.join(".cadre/work/org/slices/core.md")).unwrap();
+    assert!(doc_after.contains("实现核心返回 42"), "{doc_after}");
+    assert!(
+        doc_after.contains("试过方案 X，内存超标"),
+        "done 不应覆盖手写段落：{doc_after}"
+    );
+
+    let (_, st2, _) = cadre(&repo, &["--json", "status", "org"]);
+    let v2: Value = serde_json::from_str(&st2).unwrap();
+    let alerts2 = v2["works"][0]["alerts"].as_array().unwrap();
+    assert!(
+        alerts2.iter().any(|a| a["message"]
+            .as_str()
+            .unwrap()
+            .contains("需要确认是否开放外部接口")),
+        "status 必须置顶展示需要 Lead 处理：{v2}"
+    );
+    assert!(
+        alerts2
+            .iter()
+            .any(|a| a["message"].as_str().unwrap().contains("待独立只读复核")),
+        "review=true 的切片验收后应提示待复核：{v2}"
+    );
+
+    // 4. 编译复核任务书 + 记录复核通过 + 改代码后复核自动失效
+    let (code, rev_brief, err) = cadre(&repo, &["brief", "core", "--work", "org", "--review"]);
+    assert_eq!(code, 0, "err={err}");
+    assert!(rev_brief.contains("并发状态错乱"), "{rev_brief}");
+
+    let (code, _, err) = cadre(
+        &wt_core,
+        &[
+            "done",
+            "core",
+            "--review",
+            "claude-opus",
+            "--summary",
+            "已核对并发边界与反例，无问题",
+        ],
+    );
+    assert_eq!(code, 0, "err={err}");
+    let (_, st3, _) = cadre(&repo, &["--json", "status", "org"]);
+    let v3: Value = serde_json::from_str(&st3).unwrap();
+    let core_s = &v3["works"][0]["slices"][0];
+    assert_eq!(core_s["state"], "ready");
+    assert_eq!(core_s["awaiting_review"], false);
+    assert_eq!(core_s["evidence"]["trust"], "review");
+
+    // 复核后再改业务代码并提交 → 复核与证据立即失效变为 needs_reverify
+    std::fs::write(
+        wt_core.join("src/alpha/mod.rs"),
+        "pub fn a() -> u32 { 99 }\n",
+    )
+    .unwrap();
+    git(&wt_core, &["add", "src/alpha/mod.rs"]);
+    git(&wt_core, &["commit", "-m", "post-review edit"]);
+    let (_, st4, _) = cadre(&repo, &["--json", "status", "org"]);
+    let v4: Value = serde_json::from_str(&st4).unwrap();
+    assert_eq!(
+        v4["works"][0]["slices"][0]["state"], "needs_reverify",
+        "复核后修改代码必须自动失效"
+    );
+}
