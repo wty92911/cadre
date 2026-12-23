@@ -1,0 +1,14 @@
+{
+  "slice": "_main",
+  "work": "self-bootstrap",
+  "commit": "4cb65800c07bb2bccfb4ca1c4b0a952894deff4a",
+  "code_tree_hash": "0d223d02f04cc0c7559c60b9ede3a95c8e6ae8481c0d3f9175c6957856798ee4",
+  "command": "cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test",
+  "exit_code": 0,
+  "passed": true,
+  "duration_ms": 3457,
+  "trust": "local",
+  "recorded_at": 1797996598,
+  "touched_verify_paths": [],
+  "out_of_scope": []
+}
